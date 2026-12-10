@@ -1,6 +1,7 @@
 // The daemon updating itself (docs/daemon.md "自动更新", CYC-538): what it takes from the channel and what it refuses,
 // how it builds the next version from the installed files and the channel, when it switches, and how a switch is undone.
 // The channel is served on a loopback port; the folders are temporary.
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -9,6 +10,8 @@ import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { blobName, daemonManifestName, daemonSignatureName } from "../src/channel.ts";
 import { pathsFor } from "../src/config.ts";
+import { dbPath } from "../src/data-dir.ts";
+import { CycleDb } from "../src/db.ts";
 import { Daemon } from "../src/index.ts";
 import { RELEASE_KEYS, type ReleaseKeys, verifySignature } from "../src/release-keys.ts";
 import {
@@ -719,4 +722,57 @@ test("a stale daemon.lock from a dead pid does not block starting a new daemon",
     await running.close();
   }
   expect(existsSync(startLockPath(paths.dataDir))).toBe(false);
+});
+
+test("daemon startup retries when cycle.db is temporarily locked and succeeds once released", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  CycleDb.open(paths.dataDir).close();
+  const holder = new Database(dbPath(paths.dataDir));
+  holder.exec(
+    "BEGIN EXCLUSIVE; INSERT INTO kv_state (namespace, key, value_json, revision) VALUES ('_test', 'lock', '1', 1);",
+  );
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    holder.exec("ROLLBACK");
+    holder.close();
+  };
+  const timer = setTimeout(release, 60);
+  let running: Awaited<ReturnType<typeof serve>> | undefined;
+  try {
+    running = await serve(paths, { dbOpen: { timeoutMs: 1_000, backoffMs: 15 } });
+    expect(running.joined).toBeUndefined();
+    expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("db_open_recovered");
+    expect(log).not.toContain("start_failed");
+  } finally {
+    clearTimeout(timer);
+    release();
+    await running?.close();
+  }
+});
+
+test("daemon startup fails with reason and elapsed time logged when cycle.db stays locked past the limit", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  CycleDb.open(paths.dataDir).close();
+  const holder = new Database(dbPath(paths.dataDir));
+  holder.exec(
+    "BEGIN EXCLUSIVE; INSERT INTO kv_state (namespace, key, value_json, revision) VALUES ('_test', 'lock', '1', 1);",
+  );
+  try {
+    await expect(serve(paths, { dbOpen: { timeoutMs: 120, backoffMs: 15 } })).rejects.toThrow(
+      /database is locked/i,
+    );
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("db_open_locked_timeout");
+    expect(log).toContain('reason="database is locked"');
+    expect(log).toMatch(/elapsedMs=\d+/);
+    expect(log).toContain("timeoutMs=120");
+    expect(log).toContain("start_failed");
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
 });

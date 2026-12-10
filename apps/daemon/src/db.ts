@@ -7,6 +7,7 @@ import * as CS from "./connectors/store.ts";
 import * as dd from "./data-dir.ts";
 import { logUnavailable } from "./errors.ts";
 import type { LogRecord, LogStore, NewRecord, ReadRange, SessionLog } from "./log/types.ts";
+import { errorText, type Logger } from "./logger.ts";
 import { isUserMessage } from "./turns.ts";
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -369,6 +370,50 @@ const SQL_SESS_PUT =
 const SQL_REC_INS =
   "INSERT INTO session_records (session_id, seq, ts, kind, merged, data_json) VALUES (?, ?, ?, ?, ?, ?)";
 
+export const DEFAULT_DB_BUSY_TIMEOUT_MS = 5_000;
+export const DEFAULT_DB_OPEN_TIMEOUT_MS = 5_000;
+export const DEFAULT_DB_OPEN_BACKOFF_MS = 50;
+export const DEFAULT_DB_OPEN_MAX_BACKOFF_MS = 250;
+
+export type CycleDbOpenOptions = {
+  busyTimeoutMs?: number;
+};
+
+export type CycleDbRetryOptions = {
+  timeoutMs?: number;
+  backoffMs?: number;
+  maxBackoffMs?: number;
+  busyTimeoutMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  log?: Logger;
+};
+
+export const isDatabaseLockedError = (error: unknown): boolean => {
+  if (!(error instanceof Error)) return false;
+  const { code, errno } = error as Error & { code?: unknown; errno?: unknown };
+  if (typeof code === "string" && code.startsWith("SQLITE_BUSY")) return true;
+  if (errno === 5) return true;
+  return error.message.toLowerCase().includes("database is locked");
+};
+
+export class DatabaseLockedTimeoutError extends Error {
+  readonly elapsedMs: number;
+  readonly timeoutMs: number;
+  readonly attempts: number;
+
+  constructor(elapsedMs: number, timeoutMs: number, attempts: number, cause: unknown) {
+    super(
+      `database is locked after ${elapsedMs}ms (${attempts} attempts, limit ${timeoutMs}ms): ${errorText(cause)}`,
+      { cause },
+    );
+    this.name = "DatabaseLockedTimeoutError";
+    this.elapsedMs = elapsedMs;
+    this.timeoutMs = timeoutMs;
+    this.attempts = attempts;
+  }
+}
+
 export class CycleDb {
   readonly sqlite: Database;
   readonly dataDir: string | undefined;
@@ -389,7 +434,7 @@ export class CycleDb {
     return st;
   }
 
-  static open(dataDirOrMemory = ":memory:"): CycleDb {
+  static open(dataDirOrMemory = ":memory:", options?: CycleDbOpenOptions): CycleDb {
     if (dataDirOrMemory === ":memory:") {
       const sqlite = new Database(":memory:");
       CycleDb.#initSchema(sqlite);
@@ -397,10 +442,14 @@ export class CycleDb {
     }
     fs.mkdirSync(dataDirOrMemory, { recursive: true, mode: 0o700 });
     const file = dd.dbPath(dataDirOrMemory);
+    const busyTimeoutMs = Math.max(
+      0,
+      Math.floor(options?.busyTimeoutMs ?? DEFAULT_DB_BUSY_TIMEOUT_MS),
+    );
     const sqlite = new Database(file, { create: true });
     try {
       sqlite.exec(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+        `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`,
       );
       secureSqliteFiles(file);
       CycleDb.#initSchema(sqlite);
@@ -411,6 +460,55 @@ export class CycleDb {
     } catch (e) {
       sqlite.close();
       throw e;
+    }
+  }
+
+  static async openWithRetry(
+    dataDirOrMemory = ":memory:",
+    options: CycleDbRetryOptions = {},
+  ): Promise<CycleDb> {
+    if (dataDirOrMemory === ":memory:") return CycleDb.open(":memory:");
+    const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_DB_OPEN_TIMEOUT_MS);
+    const baseBackoffMs = Math.max(1, options.backoffMs ?? DEFAULT_DB_OPEN_BACKOFF_MS);
+    const maxBackoffMs = Math.max(
+      baseBackoffMs,
+      options.maxBackoffMs ?? DEFAULT_DB_OPEN_MAX_BACKOFF_MS,
+    );
+    const runtimeBusyTimeoutMs = Math.max(
+      0,
+      Math.floor(options.busyTimeoutMs ?? DEFAULT_DB_BUSY_TIMEOUT_MS),
+    );
+    const now = options.now ?? Date.now;
+    const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+    const startedAt = now();
+    let attempts = 0;
+    let delay = baseBackoffMs;
+    for (;;) {
+      attempts++;
+      try {
+        const db = CycleDb.open(dataDirOrMemory, { busyTimeoutMs: 0 });
+        db.sqlite.exec(`PRAGMA busy_timeout = ${runtimeBusyTimeoutMs};`);
+        if (attempts > 1) {
+          options.log?.info("db_open_recovered", { attempts, elapsedMs: now() - startedAt });
+        }
+        return db;
+      } catch (e) {
+        if (!isDatabaseLockedError(e)) throw e;
+        const elapsedMs = now() - startedAt;
+        const remainingMs = timeoutMs - elapsedMs;
+        if (remainingMs <= 0) {
+          options.log?.error("db_open_locked_timeout", {
+            reason: "database is locked",
+            attempts,
+            elapsedMs,
+            timeoutMs,
+            error: errorText(e),
+          });
+          throw new DatabaseLockedTimeoutError(elapsedMs, timeoutMs, attempts, e);
+        }
+        await sleep(Math.min(delay, remainingMs));
+        delay = Math.min(delay * 2, maxBackoffMs);
+      }
     }
   }
 

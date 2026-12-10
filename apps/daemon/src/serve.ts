@@ -6,6 +6,7 @@ import { CYCLE_PROTOCOL_VERSION, type DaemonUpdateState } from "@cycle/protocol"
 import { builtinPlugins, hostExtensions, sessionPlugins } from "./builtin-plugins.ts";
 import * as cfg from "./config.ts";
 import { Daemon, defaultTerminals } from "./daemon.ts";
+import type { CycleDbRetryOptions } from "./db.ts";
 import { ExecutorClient } from "./executor-client.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";
 import { errorText, type FileLogger, fileLogger, silentLogger } from "./logger.ts";
@@ -22,6 +23,7 @@ export type ServeOptions = {
   idleExit?: () => void;
   sweepMs?: number;
   switched?: () => void;
+  dbOpen?: CycleDbRetryOptions;
 };
 
 const minutes = (v: number): number | undefined => (v > 0 ? v * 60_000 : undefined);
@@ -134,6 +136,7 @@ const startServe = async (paths: cfg.Paths, options: ServeOptions = {}): Promise
       ...(config.executor ? { executor: true } : {}),
       updateState,
       onSettled: () => updater?.nudge(),
+      ...(options.dbOpen ? { dbOpen: options.dbOpen } : {}),
     });
     daemon = started;
     let clients = 0;
