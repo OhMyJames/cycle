@@ -860,6 +860,71 @@ describe("document-ticket pins: pin, read, release, atomic failure, permissions"
       }),
     ]);
 
+    const pinAllCurrentRes = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {},
+    );
+    expect(pinAllCurrentRes.status).toBe(200);
+    const pinAllCurrentBody = (await pinAllCurrentRes.json()) as {
+      pins: TicketDocumentPinRecord[];
+    };
+    expect(pinAllCurrentBody.pins).toEqual([
+      expect.objectContaining({
+        documentId: intentDoc.id,
+        pinnedVersion: 1,
+        latestVersion: 1,
+        updatedAfterPin: false,
+      }),
+      expect.objectContaining({
+        documentId: specDoc.id,
+        pinnedVersion: 3,
+        latestVersion: 3,
+        updatedAfterPin: false,
+      }),
+    ]);
+
+    const replaceSubsetRes = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [{ documentId: specDoc.id, version: 2 }],
+      },
+    );
+    expect(replaceSubsetRes.status).toBe(200);
+    const replaceSubsetBody = (await replaceSubsetRes.json()) as {
+      pins: TicketDocumentPinRecord[];
+    };
+    expect(replaceSubsetBody.pins).toEqual([
+      expect.objectContaining({
+        documentId: specDoc.id,
+        pinnedVersion: 2,
+        latestVersion: 3,
+        updatedAfterPin: true,
+      }),
+    ]);
+
+    const replaceEmptyRes = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      { pins: [] },
+    );
+    expect(replaceEmptyRes.status).toBe(200);
+    expect(await replaceEmptyRes.json()).toEqual({ pins: [] });
+
+    const repinForDetach = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [{ documentId: specDoc.id, version: 3 }],
+      },
+    );
+    expect(repinForDetach.status).toBe(200);
+
     const detachRes = await call(
       "DELETE",
       `/v1/projects/alpha/tickets/CYC-654/documents/${specDoc.id}`,
@@ -977,6 +1042,33 @@ describe("document-ticket pins: pin, read, release, atomic failure, permissions"
     );
     expect(emptyPinBatch.status).toBe(200);
     expect(await emptyPinBatch.json()).toEqual({ pins: [] });
+
+    const initialPin = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      { pins: [{ documentId: linkedDoc.id, version: 1 }] },
+    );
+    expect(initialPin.status).toBe(200);
+
+    const failedReplace = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-654/documents/pins",
+      token,
+      {
+        pins: [
+          { documentId: linkedDoc2.id, version: 1 },
+          { documentId: unlinkedDoc.id, version: 1 },
+        ],
+      },
+    );
+    expect(failedReplace.status).toBe(409);
+    const preserved = (await (
+      await call("GET", "/v1/projects/alpha/tickets/CYC-654/documents/pins", token)
+    ).json()) as { pins: TicketDocumentPinRecord[] };
+    expect(preserved.pins).toEqual([
+      expect.objectContaining({ documentId: linkedDoc.id, pinnedVersion: 1 }),
+    ]);
   });
 
   test("enforces project permissions, auth, validation, and scope on pin operations", async () => {

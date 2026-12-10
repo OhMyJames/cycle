@@ -680,38 +680,53 @@ export class SqliteGatewayStore {
     scope: DocumentScope,
     projectKey: string,
     ticketKey: string,
-    pins: readonly T.DocumentPinInput[],
+    pins?: readonly T.DocumentPinInput[],
     pinnedBy?: string,
   ): T.PinTicketDocumentsResult {
     return this.transaction((): T.PinTicketDocumentsResult => {
       if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) {
         return { ok: false, reason: "not_found" };
       }
-      for (const pin of pins) {
-        const linked = this.#get<{ ok: number }>(
-          "SELECT 1 ok FROM document_ticket_links WHERE project_key=? AND ticket_key=? AND document_id=?",
-          projectKey,
-          ticketKey,
-          pin.documentId,
-        );
-        if (!linked) return { ok: false, reason: "not_linked", documentId: pin.documentId };
-        const ver = this.#get<{ ok: number }>(
-          "SELECT 1 ok FROM document_versions WHERE document_id=? AND version=?",
-          pin.documentId,
-          pin.version,
-        );
-        if (!ver) {
-          return {
-            ok: false,
-            reason: "version_not_found",
-            documentId: pin.documentId,
-            version: pin.version,
-          };
+      const targetPins =
+        pins === undefined
+          ? this.#all<T.DocumentPinInput>(
+              "SELECT d.id documentId,d.latest_version version FROM document_ticket_links l JOIN documents d ON d.id=l.document_id AND d.project_key=l.project_key WHERE l.project_key=? AND l.ticket_key=?",
+              projectKey,
+              ticketKey,
+            )
+          : pins;
+      if (pins !== undefined) {
+        for (const pin of pins) {
+          const linked = this.#get<{ ok: number }>(
+            "SELECT 1 ok FROM document_ticket_links WHERE project_key=? AND ticket_key=? AND document_id=?",
+            projectKey,
+            ticketKey,
+            pin.documentId,
+          );
+          if (!linked) return { ok: false, reason: "not_linked", documentId: pin.documentId };
+          const ver = this.#get<{ ok: number }>(
+            "SELECT 1 ok FROM document_versions WHERE document_id=? AND version=?",
+            pin.documentId,
+            pin.version,
+          );
+          if (!ver) {
+            return {
+              ok: false,
+              reason: "version_not_found",
+              documentId: pin.documentId,
+              version: pin.version,
+            };
+          }
         }
       }
+      this.#chg(
+        "DELETE FROM document_ticket_pins WHERE project_key=? AND ticket_key=?",
+        projectKey,
+        ticketKey,
+      );
       const actor = pinnedBy ?? scope.userId;
       const now = this.#ts();
-      for (const pin of pins) {
+      for (const pin of targetPins) {
         this.#chg(
           "INSERT INTO document_ticket_pins (project_key,ticket_key,document_id,pinned_version,pinned_by,pinned_at) VALUES (?,?,?,?,?,?) ON CONFLICT(project_key,ticket_key,document_id) DO UPDATE SET pinned_version=excluded.pinned_version,pinned_by=excluded.pinned_by,pinned_at=excluded.pinned_at",
           projectKey,

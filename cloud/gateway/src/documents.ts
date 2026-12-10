@@ -61,7 +61,8 @@ const PinTicketDocumentsBodySchema = z.object({
         version: z.number().int().min(1),
       }),
     )
-    .max(200),
+    .max(200)
+    .optional(),
 });
 
 export type DocumentsApi = {
@@ -655,10 +656,12 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     if (parsedJson === "invalid") return badRequest("invalid json body");
     const parsed = PinTicketDocumentsBodySchema.safeParse(parsedJson.value);
     if (!parsed.success) return badRequest("invalid request body");
-    const seen = new Set<string>();
-    for (const pin of parsed.data.pins) {
-      if (seen.has(pin.documentId)) return badRequest("duplicate documentId in pins");
-      seen.add(pin.documentId);
+    if (parsed.data.pins) {
+      const seen = new Set<string>();
+      for (const pin of parsed.data.pins) {
+        if (seen.has(pin.documentId)) return badRequest("duplicate documentId in pins");
+        seen.add(pin.documentId);
+      }
     }
     const pinned = store.pinTicketDocuments(scope, projectKey, checked.ticketKey, parsed.data.pins);
     if (!pinned.ok) {
