@@ -815,4 +815,39 @@ describe("CYC-648 loop_ticket_written analytics", () => {
     ).toBe(false);
     expect(sent).toHaveLength(4);
   });
+
+  test("CYC-653 loop_ticket_document_acted accepts enum actions only and rejects titles, paths, or content", () => {
+    expect(isUiEvent("loop_ticket_document_acted")).toBe(true);
+    const { analytics, sent } = make();
+    for (const action of ["attach", "detach", "create", "view"] as const) {
+      analytics.track("loop_ticket_document_acted", { action });
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent.map((e) => e.properties.action)).toEqual(["attach", "detach", "create", "view"]);
+
+    expect(
+      analytics.trackUnchecked("loop_ticket_document_acted", {
+        action: "create",
+        title: "Secret title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_document_acted", {
+        action: "attach",
+        path: "tickets/CYC-653/spec.md",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_document_acted", {
+        action: "view",
+        content: "Private body",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_document_acted", {
+        action: "delete",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(4);
+  });
 });

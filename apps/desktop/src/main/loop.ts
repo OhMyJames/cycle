@@ -483,7 +483,7 @@ const readTicket = async (
   if (c.kind === "no_server") return NO_SERVER;
   const p = c.kind === "ok" ? LP.LoopTicketDetailSchema.safeParse(c.result) : undefined;
   if (!p?.success) return UNREACHABLE;
-  const { attention, graph, updatedAt, ...rest } = p.data;
+  const { attention, graph, updatedAt, legacyDocuments, ...rest } = p.data;
   return {
     kind: "ok",
     ticket: {
@@ -491,6 +491,7 @@ const readTicket = async (
       ...(attention ? { attention } : {}),
       ...opt("graph", graph),
       ...opt("updatedAt", updatedAt),
+      ...opt("legacyDocuments", legacyDocuments),
     },
   };
 };

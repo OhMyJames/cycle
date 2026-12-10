@@ -1506,6 +1506,14 @@ export type LoopDismissNoticesResult =
   | { kind: "ok"; dismissed: number }
   | { kind: "failed"; reason: LoopDismissNoticesFailure };
 
+export type LoopLegacyDocument = {
+  id: number;
+  title: string;
+  version: number;
+  locked: boolean;
+  archived: boolean;
+};
+
 export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
   actions: LoopAction[];
   chat: LoopChat;
@@ -1517,6 +1525,7 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
   links: string[];
   graph?: LoopGraph;
   updatedAt?: string | null;
+  legacyDocuments?: LoopLegacyDocument[];
 };
 export type LoopTicketAnswer =
   | { kind: "ok"; ticket: LoopTicketDetail }

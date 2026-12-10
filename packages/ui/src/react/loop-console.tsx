@@ -142,6 +142,7 @@ function ConsoleListGroup({
 
 export function LoopConsole({
   projectKey,
+  locationId,
   answer,
   openIdentifier,
   onOpen,
@@ -149,6 +150,7 @@ export function LoopConsole({
   onChatStarted,
 }: {
   projectKey: string;
+  locationId?: string | undefined;
   answer: LoopBoardAnswer | "loading" | undefined;
   openIdentifier: string | undefined;
   onOpen: (identifier: string) => void;
@@ -163,6 +165,7 @@ export function LoopConsole({
     onOpen,
     onBack,
     onChatStarted,
+    locationId,
   );
   const noticesAnswer = useAppState((s) => s.loop.notices[projectKey]);
   const runs = useAppState((s) => s.loop.runs);

@@ -338,6 +338,14 @@ export const LoopTicketAttentionSchema = z.discriminatedUnion("kind", [
   obj({ kind: lit("review"), text: S, prUrl: SN }),
 ]);
 export type LoopTicketAttention = z.infer<typeof LoopTicketAttentionSchema>;
+export const LoopLegacyDocumentSchema = obj({
+  id: N1,
+  title: S,
+  version: N1,
+  locked: B,
+  archived: B,
+});
+export type LoopLegacyDocument = z.infer<typeof LoopLegacyDocumentSchema>;
 export const LoopTicketDetailSchema = obj({
   identifier: S1,
   ...fields("title column body", S),
@@ -348,6 +356,7 @@ export const LoopTicketDetailSchema = obj({
   ...fields("acceptance links", arr(S)),
   graph: LoopGraphSchema.optional(),
   updatedAt: S1N.optional(),
+  legacyDocuments: arr(LoopLegacyDocumentSchema).optional(),
 });
 export type LoopTicketDetail = z.infer<typeof LoopTicketDetailSchema>;
 
