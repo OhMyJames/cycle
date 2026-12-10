@@ -110,6 +110,7 @@ export const EVENTS = {
       "needs_model",
       "no_server",
       "offline",
+      "agents_unavailable",
       "refused",
       "failed",
       "no_folder",
