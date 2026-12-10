@@ -1483,7 +1483,7 @@ export const openProjectChat = async (
     try {
       raw = await deps.agents();
     } catch {
-      return done("offline");
+      return done("agents_unavailable");
     }
     const avail = raw.filter((a) => a.available);
     if (!avail.length || (chosen && !avail.some((a) => a.id === chosen))) return done("no_agent");
