@@ -1094,3 +1094,57 @@ describe("CYC-651 session_tree_clicked analytics", () => {
     expect(sent).toHaveLength(4);
   });
 });
+
+describe("CYC-652 session_turned_into_ticket analytics", () => {
+  test("accepts fixed source and result enums as a UI event and drops free text or extra fields", () => {
+    expect(isUiEvent("session_turned_into_ticket")).toBe(true);
+    const { analytics, sent } = make();
+    for (const source of ["header", "sidebar"] as const) {
+      for (const result of ["success", "failure"] as const) {
+        analytics.track("session_turned_into_ticket", { source, result });
+      }
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent.map((m) => [m.properties.source, m.properties.result])).toEqual([
+      ["header", "success"],
+      ["header", "failure"],
+      ["sidebar", "success"],
+      ["sidebar", "failure"],
+    ]);
+
+    expect(
+      analytics.trackUnchecked("session_turned_into_ticket", {
+        source: "header",
+        result: "success",
+        title: "Secret session title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_turned_into_ticket", {
+        source: "sidebar",
+        result: "failure",
+        error: "daemon rejected prompt",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_turned_into_ticket", {
+        source: "header",
+        result: "success",
+        sessionId: "sess-123",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_turned_into_ticket", {
+        source: "menu",
+        result: "success",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_turned_into_ticket", {
+        source: "header",
+        result: "cancelled",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(4);
+  });
+});

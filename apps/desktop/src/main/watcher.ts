@@ -218,6 +218,15 @@ export class SessionWatcher {
     afterOutage = false,
   ): Promise<U.SessionSummary[]> {
     const [rt, asked, sessions] = [this.#rt, ++conn.asked, [] as U.SessionSummary[]];
+    const enrich = async (list: U.SessionSummary[]): Promise<U.SessionSummary[]> => {
+      const fn = rt.options.enrichSessions;
+      if (!fn) return list;
+      try {
+        return await fn(locationId, list);
+      } catch {
+        return list;
+      }
+    };
     let pages = 0;
     for await (const page of conn.client.sessionPages()) {
       pages++;
@@ -229,20 +238,26 @@ export class SessionWatcher {
         asked === conn.asked &&
         !rt.hasListed(locationId) &&
         rt.isCurrent(locationId, conn)
-      )
-        rt.emit({ type: "sessions", locationId, sessions: [...sessions] });
+      ) {
+        const partial = await enrich([...sessions]);
+        if (asked === conn.asked && !conn.listed && rt.isCurrent(locationId, conn)) {
+          rt.emit({ type: "sessions", locationId, sessions: partial });
+        }
+      }
     }
+    const enriched = await enrich(sessions);
     if (asked < conn.applied) return conn.sessions;
     conn.applied = asked;
-    if (!rt.isCurrent(locationId, conn)) return sessions;
+    if (!rt.isCurrent(locationId, conn)) return enriched;
     const [before, first] = [new Map(conn.sessions.map((s) => [s.sessionId, s])), !conn.listed];
     if (first) rt.track("session_list_loaded", { pages });
     conn.listed = true;
-    conn.sessions = sessions;
-    rt.keepSessions(locationId, sessions);
-    rt.emit({ type: "sessions", locationId, sessions });
-    this.#tell(locationId, before, sessions, afterOutage, first);
-    return sessions;
+    conn.rawSessions = sessions;
+    conn.sessions = enriched;
+    rt.keepSessions(locationId, enriched, sessions);
+    rt.emit({ type: "sessions", locationId, sessions: enriched });
+    this.#tell(locationId, before, enriched, afterOutage, first);
+    return enriched;
   }
 
   #tell(

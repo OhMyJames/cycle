@@ -233,6 +233,18 @@ export const startApp = async (options: AppOptions) => {
   });
   let handoff: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const userData = E.app.getPath("userData");
+  const projectChatStore = Loop.fileProjectChatStore(
+    join(userData, "project-chats.json"),
+    () => account.status().user?.email,
+  );
+  const ticketChatStore = Loop.fileTicketChatStore(
+    join(userData, "ticket-chats.json"),
+    () => account.status().user?.email,
+  );
+  const sessionTicketLinks = Loop.fileSessionTicketLinkStore(
+    join(userData, "session-ticket-links.json"),
+    () => account.status().user?.email,
+  );
   const notifHost = {
     window: () => window,
     create: (n: { title: string; subtitle?: string; body: string }) => new E.Notification(n),
@@ -254,6 +266,19 @@ export const startApp = async (options: AppOptions) => {
       })();
     },
     gatewayAuthNeeded: (id, ev) => void team?.onAuthNeeded(id, ev),
+    enrichSessions: async (_locationId, sessions) =>
+      Loop.applySessionTicketLinks(sessions, await sessionTicketLinks.list()),
+    onTicketChanged: async (locationId, change) => {
+      await Loop.recordTicketCreatedFromSession(
+        {
+          links: sessionTicketLinks,
+          ticketChatStore,
+          sessionOf: (loc, sid) => manager.sessionOf(loc, sid),
+        },
+        locationId,
+        change,
+      );
+    },
     openBrowser: (url) => E.shell.openExternal(url),
     attention: notifyAttention({
       ...notifHost,
@@ -359,14 +384,6 @@ export const startApp = async (options: AppOptions) => {
     track: (action) => track("browser_used", { action }),
   });
 
-  const projectChatStore = Loop.fileProjectChatStore(
-    join(userData, "project-chats.json"),
-    () => account.status().user?.email,
-  );
-  const ticketChatStore = Loop.fileTicketChatStore(
-    join(userData, "ticket-chats.json"),
-    () => account.status().user?.email,
-  );
   const projectChatInFlight = new Map<string, Promise<UA.LoopProjectChatResult>>();
   const ticketChatInFlight = new Map<string, Promise<UA.LoopChatResult>>();
   const chatDeps = (store: Loop.ProjectChatStore) => ({

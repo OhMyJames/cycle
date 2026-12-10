@@ -1,9 +1,21 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { LoopActFailure, LoopAction, LoopTicketWriteFailure } from "@cycle/ui/api";
+import { connectUnix } from "@cycle/client";
+import { Daemon, listenUnix } from "@cycle/daemon";
+import type {
+  AppEvent,
+  LoopActFailure,
+  LoopAction,
+  LoopTicketWriteFailure,
+  SessionSummary,
+} from "@cycle/ui/api";
+import { AppStore, TURN_INTO_TICKET_PROMPT } from "@cycle/ui/store";
+import { buildSessionTree } from "../../../packages/ui/src/session-tree.ts";
+import { fakeBridge, SIGNED_IN } from "../../../packages/ui/test/fake-bridge.ts";
+import { fakeAgent } from "../../daemon/test/fake-agent.ts";
 import {
   actOnGraph,
   actOnMany,
@@ -16,6 +28,7 @@ import {
   answerStats,
   answerTicket,
   answerTimeline,
+  applySessionTicketLinks,
   attachTicketDocument,
   type Called,
   type ChatDeps,
@@ -28,12 +41,14 @@ import {
   dismissNotices,
   extractBodySteps,
   fileProjectChatStore,
+  fileSessionTicketLinkStore,
   fileTicketChatStore,
   type LoopGateway,
   listDocumentTickets,
   listTicketDocuments,
   loopFeed,
   memoryProjectChatStore,
+  memorySessionTicketLinkStore,
   memoryTicketChatStore,
   openProjectChat,
   type ProjectChatDeps,
@@ -41,6 +56,7 @@ import {
   readLoopProjects,
   readLoopRuns,
   readWorkspaceRepo,
+  recordTicketCreatedFromSession,
   repoDisplayName,
   retireKeyFile,
   retryLoopIntents,
@@ -53,6 +69,8 @@ import {
   withOriginChatPrompts,
   writeBodySteps,
 } from "../src/main/loop.ts";
+import { ConnectionManager } from "../src/main/manager.ts";
+import { fileSettings } from "../src/main/settings.ts";
 import { type Answer, type Asked, fakeLoop } from "./loop-server.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "desktop-loop-"));
@@ -4249,5 +4267,660 @@ describe("withOriginChatPrompts (CYC-651 tree-created project/ticket chats)", ()
       ],
     ]);
     expect((await projectChatStore.get("CYC"))?.prompted).toBe(true);
+  });
+});
+
+describe("session-to-ticket association and request flow (CYC-652)", () => {
+  const plainSession = (id: string, extra: Partial<SessionSummary> = {}): SessionSummary => ({
+    locationId: "local",
+    sessionId: id,
+    cwd: "/work/cycle",
+    title: `Chat ${id}`,
+    archived: false,
+    agent: "claude",
+    state: "idle",
+    lastSeq: 4,
+    updatedAt: "2026-12-10T06:00:00.000Z",
+    ...extra,
+  });
+
+  const backlogColumn = (...keys: string[]) => [
+    {
+      id: 1,
+      name: "Backlog",
+      stateType: "backlog",
+      more: false,
+      tickets: keys.map((identifier) => ({
+        identifier,
+        title: `Ticket ${identifier}`,
+        column: "Backlog",
+        type: "Feature",
+        priority: null,
+        labels: [],
+      })),
+    },
+  ];
+  const treeListOptions = { now: new Date("2026-12-10T06:00:00.000Z"), showAll: true };
+
+  test("turnSessionIntoTicket sends a draft-first confirmation prompt in the existing session without auto-creating any ticket or link", async () => {
+    const server = await fakeLoop(() => ({ result: { status: "ok", key: "CYC-999" } }));
+    const links = memorySessionTicketLinkStore();
+    const session = plainSession("sess-1", { agent: "fake" });
+    const script = fakeBridge({ connected: true });
+    script.bridge.sessions = async () => [session];
+    const store = new AppStore(script.bridge);
+
+    try {
+      await store.start();
+      const res = await store.turnSessionIntoTicket(session);
+
+      expect(res).toEqual({ ok: true });
+      expect(script.named("newSession")).toEqual([]);
+      const prompts = script.named("prompt");
+      expect(prompts).toHaveLength(1);
+      const [, loc, sid, blocks] = prompts[0] as [
+        string,
+        string,
+        string,
+        { type: string; text?: string }[],
+      ];
+      expect(loc).toBe("local");
+      expect(sid).toBe("sess-1");
+      const sent = blocks.map((b) => b.text ?? "").join("\n");
+      expect(sent).toBe(TURN_INTO_TICKET_PROMPT);
+      expect(sent).toMatch(/draft/i);
+      expect(sent).toMatch(/title/i);
+      expect(sent).toMatch(/acceptance criteria/i);
+      expect(sent).toMatch(/do not create the ticket yet/i);
+      expect(sent).toMatch(/wait for my explicit confirmation/i);
+      expect(sent).toMatch(/Backlog/);
+      expect(sent).toMatch(/create_ticket/);
+
+      // No server-side ticket creation occurred before human confirmation.
+      expect(server.asked).toHaveLength(0);
+      expect(await links.list()).toEqual([]);
+
+      // Before confirmation, the session remains in "other", not under any ticket in the catalog.
+      const tree = buildSessionTree({
+        projectKey: "CYC",
+        sessions: applySessionTicketLinks([session], await links.list()),
+        columns: backlogColumn("CYC-701"),
+        listOptions: treeListOptions,
+      });
+      expect(tree.other.list.order.map((s) => s.sessionId)).toEqual(["sess-1"]);
+      expect(tree.ticketGroups).toEqual([]);
+    } finally {
+      store.stop();
+      await server.close();
+    }
+  });
+
+  test("turnSessionIntoTicket surfaces explicit failures and leaves session history untouched", async () => {
+    const session = plainSession("sess-1", { agent: "fake" });
+
+    // Location offline
+    {
+      const script = fakeBridge({ connected: false });
+      const store = new AppStore(script.bridge);
+      await store.start();
+      try {
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "location_offline",
+        });
+        expect(store.getState().error).toEqual({
+          key: "session.turnIntoTicketOffline",
+          params: { location: "Local" },
+        });
+        expect(script.named("prompt")).toEqual([]);
+      } finally {
+        store.stop();
+      }
+    }
+
+    // Connected location preconditions
+    {
+      const script = fakeBridge({ connected: true });
+      const store = new AppStore(script.bridge);
+      await store.start();
+      try {
+        // Archived session
+        expect(
+          await store.turnSessionIntoTicket(plainSession("sess-1", { archived: true })),
+        ).toEqual({ ok: false, reason: "archived" });
+        expect(store.getState().error).toEqual({ key: "session.turnIntoTicketArchived" });
+
+        // Missing or unavailable agent
+        expect(await store.turnSessionIntoTicket(plainSession("sess-1", { agent: "" }))).toEqual({
+          ok: false,
+          reason: "no_agent",
+        });
+        expect(
+          await store.turnSessionIntoTicket(plainSession("sess-1", { agent: "missing" })),
+        ).toEqual({ ok: false, reason: "no_agent" });
+
+        // Loop session
+        expect(
+          await store.turnSessionIntoTicket(
+            plainSession("sess-loop", {
+              agent: "fake",
+              origin: { kind: "loop", project: "CYC", run: "CYC-1" },
+            }),
+          ),
+        ).toEqual({ ok: false, reason: "loop_session" });
+
+        // Account offline
+        script.emit({
+          type: "account",
+          account: { ...SIGNED_IN, state: "offline" },
+        });
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "account_offline",
+        });
+
+        // Not signed in
+        script.emit({
+          type: "account",
+          account: { state: "signed-out", open: false, signingIn: false },
+        });
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "not_signed_in",
+        });
+
+        // Ticket tool unavailable (gateway offline)
+        script.emit({
+          type: "account",
+          account: {
+            ...SIGNED_IN,
+            gateway: { state: "offline", syncedLocations: 0, totalLocations: 1 },
+          },
+        });
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "ticket_tool_unavailable",
+        });
+
+        // None of the precondition failures touched session history.
+        expect(script.named("prompt")).toEqual([]);
+
+        // Prompt failure surfaces as send_failed
+        script.emit({ type: "account", account: SIGNED_IN });
+        script.bridge.prompt = async () => {
+          throw new Error("daemon disconnected");
+        };
+        expect(await store.turnSessionIntoTicket(session)).toEqual({
+          ok: false,
+          reason: "send_failed",
+        });
+        expect(store.getState().error).toEqual({
+          key: "session.turnIntoTicketFailed",
+          params: { reason: "daemon disconnected" },
+        });
+      } finally {
+        store.stop();
+      }
+    }
+  });
+
+  test("recording a created ticket links the existing session into the CYC-651 catalog and lets ticket chat resume it", async () => {
+    const links = memorySessionTicketLinkStore();
+    const ticketChatStore = memoryTicketChatStore();
+    const session = plainSession("sess-chat-1");
+
+    // Updated events do not create links.
+    const ignored = await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => session },
+      "local",
+      {
+        sessionId: "sess-chat-1",
+        kind: "updated",
+        project: "CYC",
+        key: "CYC-701",
+        title: "Edited",
+        changedFields: ["title"],
+      },
+    );
+    expect(ignored).toBeUndefined();
+    expect(await links.list()).toEqual([]);
+
+    // Confirmed create_ticket reports ticketChanged (kind: "created") -> link is created.
+    const linked = await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => session },
+      "local",
+      {
+        sessionId: "sess-chat-1",
+        kind: "created",
+        project: "CYC",
+        key: "CYC-701",
+        title: "Turn session into ticket",
+        changedFields: ["title", "type", "body"],
+        type: "Feature",
+      },
+    );
+    expect(linked?.project).toBe("CYC");
+    expect(linked?.ticket).toBe("CYC-701");
+    expect(linked?.sessionId).toBe("sess-chat-1");
+    expect(await links.forTicket("CYC", "CYC-701")).toHaveLength(1);
+    expect(await ticketChatStore.get("CYC/CYC-701")).toEqual({
+      locationId: "local",
+      sessionId: "sess-chat-1",
+      agent: "claude",
+      prompted: true,
+    });
+
+    // Enriched sessions place the session under CYC-701 in Backlog in CYC-651's catalog.
+    const enriched = applySessionTicketLinks([session], await links.list());
+    expect(enriched[0]?.origin).toEqual({ kind: "ticket_chat", project: "CYC", ticket: "CYC-701" });
+    const tree = buildSessionTree({
+      projectKey: "CYC",
+      sessions: enriched,
+      columns: backlogColumn("CYC-701"),
+      listOptions: treeListOptions,
+    });
+    expect(tree.other.list.order).toEqual([]);
+    expect(tree.ticketGroups).toHaveLength(1);
+    expect(tree.ticketGroups[0]?.kind).toBe("backlog");
+    expect(tree.ticketGroups[0]?.tickets[0]?.identifier).toBe("CYC-701");
+    expect(tree.ticketGroups[0]?.tickets[0]?.sessions.map((s) => s.sessionId)).toEqual([
+      "sess-chat-1",
+    ]);
+
+    // Ticket chat can resume the linked session without re-sending the opening prompt.
+    const server = await fakeLoop((asked) => {
+      if (asked.method === "loop/ticket/get") {
+        return {
+          result: {
+            identifier: "CYC-701",
+            title: "Turn session into ticket",
+            column: "Backlog",
+            body: "",
+            priority: null,
+            actions: ["to_todo"],
+            chat: "new",
+            acceptance: [],
+            links: [],
+          },
+        };
+      }
+      return { result: {} };
+    });
+    const prompts: unknown[] = [];
+    try {
+      const ticketRes = await answerTicket(
+        { gateway: server.gateway, actor: () => "" },
+        "CYC",
+        "CYC-701",
+        () => {},
+        { locationId: "local", store: ticketChatStore, sessions: async () => enriched },
+      );
+      expect(ticketRes.kind).toBe("ok");
+      if (ticketRes.kind === "ok") {
+        expect(ticketRes.ticket.chatSession).toEqual({
+          locationId: "local",
+          sessionId: "sess-chat-1",
+        });
+      }
+
+      const resumed = await startTicketChat(
+        { gateway: server.gateway, actor: () => "" },
+        {
+          locationId: "local",
+          cwd: "/work/cycle",
+          agentDefaults: async () => ({ model: "sonnet" }),
+          sessions: async () => enriched,
+          createSession: async () => {
+            throw new Error("must not create a new session");
+          },
+          prompt: async (...args) => {
+            prompts.push(args);
+          },
+          store: ticketChatStore,
+        },
+        "CYC",
+        "CYC-701",
+        () => {},
+      );
+      expect(resumed).toEqual({
+        kind: "resumed",
+        locationId: "local",
+        sessionId: "sess-chat-1",
+      });
+      expect(prompts).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("project_chat and ticket_chat keep their existing origin when creating tickets, and one plain session can create multiple tickets", async () => {
+    const links = memorySessionTicketLinkStore();
+    const ticketChatStore = memoryTicketChatStore();
+    const projSession = plainSession("sess-proj", {
+      origin: { kind: "project_chat", project: "CYC" },
+    });
+    const ticketSession = plainSession("sess-ticket-a", {
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-700" },
+    });
+    const userSession = plainSession("sess-multi");
+
+    const fromProj = await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => projSession },
+      "local",
+      {
+        sessionId: "sess-proj",
+        kind: "created",
+        project: "CYC",
+        key: "CYC-800",
+        title: "From project chat",
+        changedFields: ["title", "type"],
+        type: "Feature",
+      },
+    );
+    expect(fromProj).toBeUndefined();
+    expect(await ticketChatStore.get("CYC/CYC-800")).toBeUndefined();
+
+    // A ticket_chat session for ticket A creating ticket B must not become B's resume target.
+    const fromTicketChat = await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => ticketSession },
+      "local",
+      {
+        sessionId: "sess-ticket-a",
+        kind: "created",
+        project: "CYC",
+        key: "CYC-803",
+        title: "From ticket chat A",
+        changedFields: ["title", "type"],
+        type: "Feature",
+      },
+    );
+    expect(fromTicketChat).toBeUndefined();
+    expect(await links.forTicket("CYC", "CYC-803")).toEqual([]);
+    expect(await ticketChatStore.get("CYC/CYC-803")).toBeUndefined();
+
+    // Plain session turns into two tickets without deduplication across distinct tickets,
+    // even when sessionOf returns the session after applySessionTicketLinks enriched it.
+    let currentUserSession = userSession;
+    await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => currentUserSession },
+      "local",
+      {
+        sessionId: "sess-multi",
+        kind: "created",
+        project: "CYC",
+        key: "CYC-801",
+        title: "First",
+        changedFields: ["title", "type"],
+        type: "Feature",
+      },
+    );
+    [currentUserSession] = applySessionTicketLinks([userSession], await links.list()) as [
+      SessionSummary,
+    ];
+    expect(currentUserSession.origin).toEqual({
+      kind: "ticket_chat",
+      project: "CYC",
+      ticket: "CYC-801",
+    });
+
+    await recordTicketCreatedFromSession(
+      { links, ticketChatStore, sessionOf: () => currentUserSession },
+      "local",
+      {
+        sessionId: "sess-multi",
+        kind: "created",
+        project: "CYC",
+        key: "CYC-802",
+        title: "Second",
+        changedFields: ["title", "type"],
+        type: "Bug",
+      },
+    );
+
+    const sessionLinks = await links.forSession("local", "sess-multi");
+    expect(sessionLinks.map((l) => l.ticket)).toEqual(["CYC-801", "CYC-802"]);
+    expect((await ticketChatStore.get("CYC/CYC-801"))?.sessionId).toBe("sess-multi");
+    expect((await ticketChatStore.get("CYC/CYC-802"))?.sessionId).toBe("sess-multi");
+
+    // Enriched sessions keep project_chat in projectChats and link plain session to its latest ticket.
+    const enriched = applySessionTicketLinks([projSession, userSession], await links.list());
+    expect(enriched[0]?.origin).toEqual({ kind: "project_chat", project: "CYC" });
+    expect(enriched[1]?.origin).toEqual({ kind: "ticket_chat", project: "CYC", ticket: "CYC-802" });
+  });
+
+  test("fileSessionTicketLinkStore isolates per user and serializes concurrent writes", async () => {
+    const file = join(dir, "session-ticket-links.json");
+    let currentUser = "alice@example.com";
+    const store = fileSessionTicketLinkStore(file, () => currentUser);
+
+    await Promise.all([
+      store.link({ locationId: "local", sessionId: "s1", project: "CYC", ticket: "CYC-901" }),
+      store.link({ locationId: "local", sessionId: "s1", project: "CYC", ticket: "CYC-902" }),
+      store.link({ locationId: "local", sessionId: "s2", project: "CYC", ticket: "CYC-901" }),
+    ]);
+
+    expect((await store.forSession("local", "s1")).map((l) => l.ticket).sort()).toEqual([
+      "CYC-901",
+      "CYC-902",
+    ]);
+    expect((await store.forTicket("CYC", "CYC-901")).map((l) => l.sessionId).sort()).toEqual([
+      "s1",
+      "s2",
+    ]);
+
+    currentUser = "bob@example.com";
+    expect(await store.list()).toEqual([]);
+  });
+
+  test("end-to-end: confirmed create_ticket on daemon links plain session in ConnectionManager and moves it under the ticket in CYC-651 catalog", async () => {
+    const e2eDir = mkdtempSync(join(tmpdir(), "desktop-loop-e2e-"));
+    const sock = join(e2eDir, "d.sock");
+    const workspace = join(e2eDir, "ws");
+    mkdirSync(workspace, { recursive: true });
+
+    const fake = fakeAgent({}, { mcpHttp: true });
+    let failCreate = false;
+    const createdInputs: Array<Record<string, unknown>> = [];
+    const daemon = await Daemon.start({
+      dataDir: join(e2eDir, "data"),
+      agents: [fake.definition],
+      ticketsStore: {
+        resolveProject: () => "infra.CYC",
+        listTickets: async () => [],
+        readTicket: async () => undefined,
+        createTicket: async (input) => {
+          if (failCreate) return { status: "failed", reason: "forbidden" } as const;
+          createdInputs.push(input as Record<string, unknown>);
+          return { status: "ok", key: `CYC-${776 + createdInputs.length}` } as const;
+        },
+        updateTicket: async () => ({ status: "failed", reason: "not_found" }) as const,
+      },
+    });
+    const server = await listenUnix({
+      path: sock,
+      onConnection: ({ stream }) => void daemon.accept(stream),
+    });
+    const links = memorySessionTicketLinkStore();
+    const ticketChatStore = memoryTicketChatStore();
+    const events: AppEvent[] = [];
+    const manager = new ConnectionManager({
+      settings: fileSettings(join(e2eDir, "settings.json")),
+      channelFor: () => () => connectUnix(sock),
+      emit: (ev) => events.push(ev),
+      enrichSessions: async (_loc, sessions) =>
+        applySessionTicketLinks(sessions, await links.list()),
+      onTicketChanged: async (locationId, change) => {
+        await recordTicketCreatedFromSession(
+          {
+            links,
+            ticketChatStore,
+            sessionOf: (loc, sid) => manager.sessionOf(loc, sid),
+          },
+          locationId,
+          change,
+        );
+      },
+    });
+
+    try {
+      await manager.init();
+      await manager.connect("local");
+      const sessionId = await manager.createSession("local", { cwd: workspace });
+      if (typeof sessionId !== "string") throw new Error("expected session id");
+      await manager.prompt("local", sessionId, "Let's discuss turning this chat into a ticket");
+
+      // Refresh sessions so ConnectionManager has the plain session cached.
+      const before = await manager.sessions("local");
+      expect(before.find((s) => s.sessionId === sessionId)?.origin).toBeUndefined();
+      const treeBefore = buildSessionTree({
+        projectKey: "infra.CYC",
+        sessions: before,
+        columns: backlogColumn("CYC-777"),
+        listOptions: treeListOptions,
+      });
+      expect(treeBefore.other.list.order.map((s) => s.sessionId)).toContain(sessionId);
+      expect(treeBefore.ticketGroups).toEqual([]);
+
+      const srv = (
+        (fake.log.news[0]?.mcpServers as Array<{
+          type: "http";
+          name: string;
+          url: string;
+          headers: { name: string; value: string }[];
+        }>) ?? []
+      ).find((x) => x.name === "cycle-tickets");
+      expect(srv).toBeDefined();
+
+      const callTool = async (name: string, args: Record<string, unknown>) => {
+        const hdrs = Object.fromEntries((srv?.headers ?? []).map((h) => [h.name, h.value]));
+        const res = await fetch(srv?.url as string, {
+          method: "POST",
+          headers: { ...hdrs, "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        return (await res.json()) as { result?: { isError?: boolean } };
+      };
+
+      // Epic creation is refused; no link created.
+      const epicRes = await callTool("create_ticket", { title: "No epic", type: "Epic" });
+      expect(epicRes.result?.isError).toBe(true);
+      expect(await links.list()).toEqual([]);
+
+      // Failed creation returns error; no link created.
+      failCreate = true;
+      const failRes = await callTool("create_ticket", { title: "Denied ticket" });
+      expect(failRes.result?.isError).toBe(true);
+      expect(await links.list()).toEqual([]);
+
+      // Confirmed create_ticket succeeds in Backlog with Feature type (no Epic/auto/pending labels).
+      failCreate = false;
+      const okRes = await callTool("create_ticket", {
+        title: "Confirmed ticket",
+        body: "## AC\n- works",
+      });
+      expect(okRes.result?.isError).toBeUndefined();
+      expect(createdInputs).toHaveLength(1);
+      expect(createdInputs[0]?.type).toBe("Feature");
+
+      // Wait for ConnectionManager to process TICKET_CHANGED and re-emit enriched sessions.
+      const deadline = Date.now() + 3_000;
+      let latestSessions: SessionSummary[] | undefined;
+      while (Date.now() < deadline) {
+        const sessionEvents = events.filter(
+          (e): e is Extract<AppEvent, { type: "sessions" }> => e.type === "sessions",
+        );
+        const last = sessionEvents.at(-1);
+        if (
+          last?.sessions.some(
+            (s) =>
+              s.sessionId === sessionId &&
+              s.origin?.kind === "ticket_chat" &&
+              s.origin.project === "infra.CYC" &&
+              s.origin.ticket === "CYC-777",
+          )
+        ) {
+          latestSessions = last.sessions;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(latestSessions).toBeDefined();
+
+      // The existing session now appears under CYC-777 in Backlog in CYC-651's catalog.
+      const treeAfter = buildSessionTree({
+        projectKey: "infra.CYC",
+        sessions: latestSessions ?? [],
+        columns: backlogColumn("CYC-777"),
+        listOptions: treeListOptions,
+      });
+      expect(treeAfter.other.list.order.map((s) => s.sessionId)).not.toContain(sessionId);
+      expect(treeAfter.ticketGroups).toHaveLength(1);
+      expect(treeAfter.ticketGroups[0]?.kind).toBe("backlog");
+      expect(treeAfter.ticketGroups[0]?.tickets[0]?.identifier).toBe("CYC-777");
+      expect(treeAfter.ticketGroups[0]?.tickets[0]?.sessions.map((s) => s.sessionId)).toEqual([
+        sessionId,
+      ]);
+      expect(await ticketChatStore.get("infra.CYC/CYC-777")).toMatchObject({
+        locationId: "local",
+        sessionId,
+        prompted: true,
+      });
+
+      // Creating a second ticket from the same plain session still links and records ticketChatStore
+      // even though ConnectionManager already enriched the live session list with CYC-777.
+      const okRes2 = await callTool("create_ticket", {
+        title: "Second confirmed ticket",
+        body: "## AC\n- also works",
+      });
+      expect(okRes2.result?.isError).toBeUndefined();
+      expect(createdInputs).toHaveLength(2);
+
+      const deadline2 = Date.now() + 3_000;
+      let latestSessions2: SessionSummary[] | undefined;
+      while (Date.now() < deadline2) {
+        const sessionEvents = events.filter(
+          (e): e is Extract<AppEvent, { type: "sessions" }> => e.type === "sessions",
+        );
+        const last = sessionEvents.at(-1);
+        if (
+          last?.sessions.some(
+            (s) =>
+              s.sessionId === sessionId &&
+              s.origin?.kind === "ticket_chat" &&
+              s.origin.project === "infra.CYC" &&
+              s.origin.ticket === "CYC-778",
+          )
+        ) {
+          latestSessions2 = last.sessions;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(latestSessions2).toBeDefined();
+      expect((await links.forSession("local", sessionId)).map((l) => l.ticket)).toEqual([
+        "CYC-777",
+        "CYC-778",
+      ]);
+      expect(await ticketChatStore.get("infra.CYC/CYC-777")).toMatchObject({
+        locationId: "local",
+        sessionId,
+        prompted: true,
+      });
+      expect(await ticketChatStore.get("infra.CYC/CYC-778")).toMatchObject({
+        locationId: "local",
+        sessionId,
+        prompted: true,
+      });
+    } finally {
+      await manager.close();
+      await server.close();
+      await daemon.close();
+      rmSync(e2eDir, { recursive: true, force: true });
+    }
   });
 });

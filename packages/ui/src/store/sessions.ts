@@ -20,6 +20,8 @@ import type {
   WorkspaceStatus,
 } from "../api.ts";
 import { againBlocks, promptBlocks, returnedId } from "../draft.ts";
+import type { Params } from "../i18n.ts";
+import type { MessageKey } from "../messages/en-US.ts";
 import {
   applyUpdate,
   applyUpdates,
@@ -97,6 +99,23 @@ const applyToView = (view: SessionView, e: SessionEvent): SessionView => {
 };
 
 export type SessionTarget = { locationId: string; sessionId: string };
+export const TURN_INTO_TICKET_PROMPT = [
+  "Please organize what we have discussed in this session into a ticket draft (title, body, and acceptance criteria) for me to review.",
+  "Do not create the ticket yet; wait for my explicit confirmation first.",
+  "After I confirm, use the built-in cycle-tickets `create_ticket` tool to create it in Backlog with no Epic, no `auto` label, no pending-approval label, and never move columns.",
+].join("\n");
+
+export type TurnIntoTicketFailure =
+  | "location_offline"
+  | "archived"
+  | "no_agent"
+  | "account_offline"
+  | "not_signed_in"
+  | "loop_session"
+  | "ticket_tool_unavailable"
+  | "send_failed";
+
+export type TurnIntoTicketResult = { ok: true } | { ok: false; reason: TurnIntoTicketFailure };
 export type PromoteOptions = {
   stillActive: () => boolean;
   seed?: PromptBlock[] | undefined;
@@ -570,6 +589,67 @@ export class SessionsSlice {
       track("turn_resent", { edited: JSON.stringify(content) !== resending.sent });
     }
   }
+
+  turnIntoTicket = async (session: SessionSummary): Promise<TurnIntoTicketResult> => {
+    const { state, set, bridge } = this.#kit;
+    const s = state();
+    const fail = (
+      reason: TurnIntoTicketFailure,
+      error: { key: MessageKey; params?: Params },
+    ): TurnIntoTicketResult => {
+      set({ error });
+      return { ok: false, reason };
+    };
+    if (s.status[session.locationId]?.state !== "connected") {
+      const location =
+        s.locations.find((h) => h.id === session.locationId)?.name ?? session.locationId;
+      return fail("location_offline", {
+        key: "session.turnIntoTicketOffline",
+        params: { location },
+      });
+    }
+    if (session.archived) {
+      return fail("archived", { key: "session.turnIntoTicketArchived" });
+    }
+    const agentId = session.agent?.trim();
+    const agents = s.agents[session.locationId];
+    if (
+      !agentId ||
+      (agents !== undefined && !agents.some((a) => a.id === agentId && a.available))
+    ) {
+      return fail("no_agent", { key: "session.turnIntoTicketNoAgent" });
+    }
+    if (s.account?.state === "offline") {
+      return fail("account_offline", { key: "session.turnIntoTicketAccountOffline" });
+    }
+    if (s.account !== undefined && (!s.account.open || s.account.state !== "signed-in")) {
+      return fail("not_signed_in", { key: "session.turnIntoTicketSignIn" });
+    }
+    if (session.origin?.kind === "loop") {
+      return fail("loop_session", { key: "session.turnIntoTicketLoopSession" });
+    }
+    if (
+      s.account?.gateway?.state === "offline" ||
+      s.account?.gateway?.state === "error" ||
+      s.loop.connected === false
+    ) {
+      return fail("ticket_tool_unavailable", { key: "session.turnIntoTicketNoTool" });
+    }
+    try {
+      await bridge.prompt(
+        session.locationId,
+        session.sessionId,
+        [{ type: "text", text: TURN_INTO_TICKET_PROMPT }],
+        { via: "button" },
+      );
+      return { ok: true };
+    } catch (error) {
+      return fail("send_failed", {
+        key: "session.turnIntoTicketFailed",
+        params: { reason: messageOf(error) },
+      });
+    }
+  };
 
   resend = (resend: Resend, target?: SessionTarget): void => {
     const open = this.#target(target);

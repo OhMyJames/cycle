@@ -20,6 +20,7 @@ export function SessionHeader({
   onRenaming,
   pinned,
   onPin,
+  onTurnIntoTicket,
   onSettings,
   onDelete,
   panel,
@@ -29,6 +30,7 @@ export function SessionHeader({
   onRenaming: (renaming: boolean) => void;
   pinned: boolean;
   onPin: (pinned: boolean) => void;
+  onTurnIntoTicket: () => void;
   onSettings: () => void;
   onDelete: () => void;
   panel: SessionPanel;
@@ -64,6 +66,7 @@ export function SessionHeader({
             onAction={(value) => {
               if (value === "rename") onRenaming(true);
               else if (value === "pin" || value === "unpin") onPin(value === "pin");
+              else if (value === "turn-into-ticket") onTurnIntoTicket();
               else if (value === "dismiss-background") void store.dismissBackground(session);
               else if (value === "settings") onSettings();
               else if (value === "archive")
@@ -88,6 +91,7 @@ export function SessionHeader({
                 {t(pinned ? "session.unpin" : "session.pin")}
               </MenuItem>
               <MenuItem value="rename">{t("session.rename")}</MenuItem>
+              <MenuItem value="turn-into-ticket">{t("session.turnIntoTicket")}</MenuItem>
               <SessionCopyMenu session={session} />
               <MenuItem value="settings">{t("session.settings")}</MenuItem>
               <MenuItem value="archive">

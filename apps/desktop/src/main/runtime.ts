@@ -1,6 +1,6 @@
 import { type AgentWord, agentOf, type EventName, type EventProps } from "@cycle/analytics/events";
 import { type Channel, type ClientEvents, CycleClient, ProtocolMismatchError } from "@cycle/client";
-import type { DaemonUpdateState, GatewayAuthNeeded } from "@cycle/protocol";
+import type { DaemonUpdateState, GatewayAuthNeeded, TicketChanged } from "@cycle/protocol";
 import type { AppEvent, LocationConfig, LocationStatus, SessionSummary } from "@cycle/ui";
 import * as R from "../shared/release.ts";
 import type { OpenBrowser } from "./connector-auth.ts";
@@ -27,6 +27,11 @@ export type ManagerOptions = {
   promptSuggestions?: () => boolean;
   connected?: (location: ConnectedLocation) => void;
   gatewayAuthNeeded?: (locationId: string, event: GatewayAuthNeeded) => void;
+  enrichSessions?: (
+    locationId: string,
+    sessions: SessionSummary[],
+  ) => Promise<SessionSummary[]> | SessionSummary[];
+  onTicketChanged?: (locationId: string, change: TicketChanged) => void | Promise<void>;
 };
 
 export type ConnectedLocation = {
@@ -41,6 +46,7 @@ export type Connection = {
   client: CycleClient;
   status: LocationStatus;
   sessions: SessionSummary[];
+  rawSessions: SessionSummary[];
   watched: Map<string, Watched>;
   opening: Map<string, Promise<void>>;
   made: Map<string, string>;
@@ -83,8 +89,10 @@ export class Runtime {
   readonly #upgrading = new Map<string, Upgrade>();
   readonly #conns = new Map<string, Connection>();
   readonly #lastSessions = new Map<string, SessionSummary[]>();
+  readonly #lastRawSessions = new Map<string, SessionSummary[]>();
   readonly #lastError = new Map<string, string>();
   readonly #lastIncompat = new Map<string, NonNullable<LocationStatus["incompatible"]>>();
+  readonly #ticketChains = new Map<string, Promise<void>>();
   #editing: Promise<unknown> = Promise.resolve();
 
   constructor(options: ManagerOptions, hooks: RuntimeHooks) {
@@ -102,7 +110,27 @@ export class Runtime {
   nameOf = (id: string): string => this.#locations.find((h) => h.id === id)?.name ?? id;
   isCurrent = (id: string, c: Connection): boolean => this.#conns.get(id) === c;
   hasListed = (id: string): boolean => this.#lastSessions.has(id);
-  keepSessions = (id: string, s: SessionSummary[]): void => void this.#lastSessions.set(id, s);
+  keepSessions = (id: string, s: SessionSummary[], raw?: SessionSummary[]): void => {
+    this.#lastSessions.set(id, s);
+    if (raw !== undefined) this.#lastRawSessions.set(id, raw);
+  };
+  sessionOf(id: string, sid: string): SessionSummary | undefined {
+    return (
+      this.#conns.get(id)?.rawSessions.find((s) => s.sessionId === sid) ??
+      this.#lastRawSessions.get(id)?.find((s) => s.sessionId === sid)
+    );
+  }
+  async reapplySessionLinks(locationId: string): Promise<void> {
+    const enrich = this.options.enrichSessions;
+    const conn = this.#conns.get(locationId);
+    if (!enrich || !conn?.listed) return;
+    const raw = conn.rawSessions;
+    const next = await Promise.resolve(enrich(locationId, raw)).catch(() => undefined);
+    if (!next || !this.isCurrent(locationId, conn) || conn.rawSessions !== raw) return;
+    conn.sessions = next;
+    this.keepSessions(locationId, next);
+    this.emit({ type: "sessions", locationId, sessions: next });
+  }
 
   agentOf(id: string, sid: string): AgentWord {
     const c = this.#conns.get(id);
@@ -186,8 +214,10 @@ export class Runtime {
       kind = this.kindOf(id);
       await this.disconnect(id);
       this.#lastSessions.delete(id);
+      this.#lastRawSessions.delete(id);
       this.#lastError.delete(id);
       this.#lastIncompat.delete(id);
+      this.#ticketChains.delete(id);
       const next = this.#locations.filter((h) => h.id !== id);
       await this.options.settings.save(next);
       this.#locations = next;
@@ -207,6 +237,7 @@ export class Runtime {
       client: undefined as unknown as CycleClient,
       status: { locationId, state: "connecting" },
       sessions: [],
+      rawSessions: [],
       watched: new Map(),
       opening: new Map(),
       made: new Map(),
@@ -244,6 +275,14 @@ export class Runtime {
             count: 1,
           });
           this.emit({ type: "loop-ticket-changed", locationId, change });
+          if (this.options.onTicketChanged) {
+            const prev = this.#ticketChains.get(locationId) ?? Promise.resolve();
+            const next = prev
+              .then(() => this.options.onTicketChanged?.(locationId, change))
+              .then(() => this.reapplySessionLinks(locationId))
+              .catch(() => undefined);
+            this.#ticketChains.set(locationId, next);
+          }
         },
         ticketWriteFailed: (failed) => {
           this.options.track?.("loop_agent_ticket_written", {

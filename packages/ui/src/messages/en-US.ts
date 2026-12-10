@@ -1630,6 +1630,17 @@ export const enUS = {
   "session.pinTip": "Pin session",
   "session.unpinTip": "Unpin session",
   "session.rename": "Rename",
+  "session.turnIntoTicket": "Turn into ticket",
+  "session.turnIntoTicketOffline":
+    "{location} is not connected, so this session cannot be turned into a ticket.",
+  "session.turnIntoTicketArchived": "Restore this session before turning it into a ticket.",
+  "session.turnIntoTicketNoAgent":
+    "This session's agent is unavailable, so it cannot be turned into a ticket.",
+  "session.turnIntoTicketAccountOffline": "You are offline, so the ticket tool is unavailable.",
+  "session.turnIntoTicketSignIn": "Sign in to use the ticket tool.",
+  "session.turnIntoTicketLoopSession": "Loop execution sessions do not have the ticket tool.",
+  "session.turnIntoTicketNoTool": "The ticket tool is unavailable right now.",
+  "session.turnIntoTicketFailed": "Could not send the ticket request: {reason}",
   "session.copy": "Copy",
   "session.copySessionId": "Copy session ID",
   "session.copyFailed": "Could not copy",
