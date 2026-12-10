@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { compiled } from "@cycle/harness";
 import type { Paths } from "./config.ts";
+import { isStartLocked } from "./start-lock.ts";
 import { bridgeStdio, isListening } from "./transport/server.ts";
 
 const OUTPUT_LIMIT = 1_000_000;
@@ -55,10 +56,26 @@ export const proxy = async (
   wait = { total: 30_000, step: 50 },
 ): Promise<void> => {
   if (!(await isListening(paths.socket))) {
-    const daemon = startDetached(paths);
     const started = Date.now();
+    let daemon: ReturnType<typeof startDetached> | undefined;
     while (!(await isListening(paths.socket))) {
-      if (daemon.exited() || Date.now() - started > wait.total) {
+      if (!daemon && !isStartLocked(paths.dataDir)) {
+        daemon = startDetached(paths);
+      }
+      if (daemon?.exited()) {
+        if (isStartLocked(paths.dataDir)) {
+          daemon = undefined;
+        } else {
+          await Bun.sleep(50);
+          if (await isListening(paths.socket)) break;
+          const said = logTail(paths);
+          const suffix = said ? `\n${said}` : "";
+          throw new Error(
+            `The daemon did not start: nothing is listening on ${paths.socket}${suffix}`,
+          );
+        }
+      }
+      if (Date.now() - started > wait.total) {
         await Bun.sleep(50);
         const said = logTail(paths);
         const suffix = said ? `\n${said}` : "";

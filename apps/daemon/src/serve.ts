@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { compiled } from "@cycle/harness";
 import { CYCLE_PROTOCOL_VERSION, type DaemonUpdateState } from "@cycle/protocol";
 import { builtinPlugins, hostExtensions, sessionPlugins } from "./builtin-plugins.ts";
@@ -8,9 +8,10 @@ import * as cfg from "./config.ts";
 import { Daemon, defaultTerminals } from "./daemon.ts";
 import { ExecutorClient } from "./executor-client.ts";
 import { agentsFor, HARNESSES } from "./harnesses.ts";
-import { errorText, type FileLogger, fileLogger } from "./logger.ts";
+import { errorText, type FileLogger, fileLogger, silentLogger } from "./logger.ts";
 import { RELEASE_KEYS, verifySignature } from "./release-keys.ts";
 import * as su from "./self-update.ts";
+import { tryAcquireStartLock } from "./start-lock.ts";
 import { agentHomesOf } from "./storage.ts";
 import { AlreadyRunningError, listenUnix } from "./transport/server.ts";
 import { installOf } from "./update.ts";
@@ -27,13 +28,46 @@ const minutes = (v: number): number | undefined => (v > 0 ? v * 60_000 : undefin
 const loggerFor = (paths: cfg.Paths, c: cfg.Config, echo?: (line: string) => void): FileLogger =>
   fileLogger({ path: paths.log, ...c.log, ...(echo ? { echo } : {}) });
 
-export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
+export type RunningDaemon = {
+  log: FileLogger;
+  close: () => Promise<void>;
+  joined?: boolean;
+};
+
+const inFlightServes = new Map<string, Promise<RunningDaemon>>();
+const noopRunning = (): RunningDaemon => ({
+  log: { ...silentLogger, close: () => {} },
+  close: async () => {},
+  joined: true,
+});
+
+export const serve = async (
+  paths: cfg.Paths,
+  options: ServeOptions = {},
+): Promise<RunningDaemon> => {
+  const key = resolve(paths.dataDir);
+  const active = inFlightServes.get(key);
+  if (active) {
+    const running = await active;
+    return { ...running, joined: true };
+  }
+  const run = startServe(paths, options).finally(() => {
+    if (inFlightServes.get(key) === run) inFlightServes.delete(key);
+  });
+  inFlightServes.set(key, run);
+  return run;
+};
+
+const startServe = async (paths: cfg.Paths, options: ServeOptions = {}): Promise<RunningDaemon> => {
+  const lock = tryAcquireStartLock(paths.dataDir);
+  if (!lock) return noopRunning();
   let config: cfg.Config;
   let loadedMtimeMs: number | undefined;
   try {
     loadedMtimeMs = cfg.captureConfigMtime(paths.config);
     config = await cfg.loadConfig(paths.config);
   } catch (e) {
+    lock.release();
     const log = loggerFor(paths, cfg.ConfigSchema.parse({}), options.echo);
     log.error("start_failed", { error: errorText(e) });
     log.close();
@@ -48,7 +82,7 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
   } catch (e) {
     log.warn("config_mode_unsafe", { path: paths.config, error: errorText(e) });
   }
-  let daemon: Daemon;
+  let daemon: Daemon | undefined;
   const [executable, installDir] = [process.execPath, dirname(process.execPath)];
   const notUpdating = su.whyNotUpdatable({
     version: VERSION,
@@ -83,7 +117,7 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
   let executorClient: ExecutorClient | undefined;
   const pidFile = join(paths.dataDir, "daemon.pid");
   try {
-    daemon = await Daemon.start({
+    const started = await Daemon.start({
       dataDir: paths.dataDir,
       agents: agentsFor(config, paths.dataDir, process.env, log, HARNESSES),
       agentHomes: () => agentHomesOf(HARNESSES, config, paths.dataDir, process.env),
@@ -101,6 +135,7 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
       updateState,
       onSettled: () => updater?.nudge(),
     });
+    daemon = started;
     let clients = 0;
     server = await listenUnix({
       path: paths.socket,
@@ -109,24 +144,27 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
         if (refusing) return close();
         const id = ++clients;
         log.info("client_connected", { client: id });
-        void daemon.accept(stream).closed.then(() => log.info("client_left", { client: id }));
+        void started.accept(stream).closed.then(() => log.info("client_left", { client: id }));
       },
     });
   } catch (e) {
+    await daemon?.close().catch(() => {});
+    lock.release();
     if (e instanceof AlreadyRunningError) log.info("start_failed", { error: errorText(e) });
     else log.error("start_failed", { error: errorText(e) });
     log.close();
     throw e;
   }
+  const activeDaemon = daemon;
   log.info("listening", { socket: paths.socket });
   try {
-    daemon.removeMigratedLegacy();
+    activeDaemon.removeMigratedLegacy();
   } catch (e) {
     log.warn("legacy_cleanup_failed", { error: errorText(e) });
   }
   if (config.executor) {
     executorClient = new ExecutorClient({
-      daemon,
+      daemon: activeDaemon,
       dataDir: paths.dataDir,
       config: config.executor,
       log,
@@ -139,18 +177,19 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
       refusing = true;
       clearInterval(sweep);
       updater?.stop();
-      const working = daemon.activity();
+      const working = activeDaemon.activity();
       log.info("daemon_stopping", {
         working: working.length,
         turns: working.filter((w) => w.turn).length,
       });
       await executorClient?.close();
-      await daemon.close();
+      await activeDaemon.close();
       await beforeRelease?.().catch((e: unknown) =>
         log.warn("self_update_swap_failed", { error: errorText(e) }),
       );
       await rm(pidFile, { force: true });
       server.close();
+      lock.release();
       log.info("daemon_stopped");
       log.close();
     })();
@@ -159,8 +198,8 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
   const exitAfter = minutes(config.idle.exitMinutes);
   const sweep = setInterval(() => {
     if (closing) return;
-    daemon.reclaimIdleAgents();
-    const since = daemon.idleSince();
+    activeDaemon.reclaimIdleAgents();
+    const since = activeDaemon.idleSince();
     if (exitAfter === undefined || since === undefined || Date.now() - since < exitAfter) return;
     log.info("idle_exit", { idleMinutes: Math.round((Date.now() - since) / 60_000) });
     void close().then(options.idleExit ?? (() => process.exit(0)));
@@ -205,14 +244,14 @@ export const serve = async (paths: cfg.Paths, options: ServeOptions = {}) => {
       fetch,
       stateFile: join(paths.dataDir, "daemon-update.json"),
       check: su.checkFolder(executable),
-      idle: () => daemon.quietForUpdate(su.QUIET_MS),
-      drained: () => daemon.drainedForUpdate(),
+      idle: () => activeDaemon.quietForUpdate(su.QUIET_MS),
+      drained: () => activeDaemon.drainedForUpdate(),
       setDraining: (d) => {
-        daemon.setDraining(d);
+        activeDaemon.setDraining(d);
         executorClient?.setDraining(d);
       },
-      forced: () => daemon.noteForcedStop(),
-      changed: () => daemon.announceUpdate(),
+      forced: () => activeDaemon.noteForcedStop(),
+      changed: () => activeDaemon.announceUpdate(),
       drainAfterMs: minutes(config.update.drainAfterMinutes),
       forceAfterMs: minutes(config.update.forceAfterMinutes),
       apply: switchTo,

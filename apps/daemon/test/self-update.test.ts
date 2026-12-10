@@ -8,6 +8,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
 import { blobName, daemonManifestName, daemonSignatureName } from "../src/channel.ts";
+import { pathsFor } from "../src/config.ts";
 import { Daemon } from "../src/index.ts";
 import { RELEASE_KEYS, type ReleaseKeys, verifySignature } from "../src/release-keys.ts";
 import {
@@ -19,10 +20,14 @@ import {
   SelfUpdate,
   type SelfUpdateDeps,
   stagedDir,
+  startAndWait,
   swapBack,
   swapIn,
   whyNotUpdatable,
 } from "../src/self-update.ts";
+import { serve } from "../src/serve.ts";
+import { startLockPath, tryAcquireStartLock } from "../src/start-lock.ts";
+import { isListening } from "../src/transport/server.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { tempDir } from "./support.ts";
@@ -575,4 +580,143 @@ test("a transient signature skew retries once with no-cache, and a persistent mi
   } finally {
     await pinnedServer.stop(true);
   }
+});
+
+test("two concurrent switch requests for the same dataDir run apply only once", async () => {
+  const installDir = await installed(OLD);
+  await staged(installDir, "0.3.200");
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const applied: string[] = [];
+  const apply = async (s: { version: string }) => {
+    applied.push(s.version);
+    await gate;
+  };
+  const first = updater(installDir, "http://127.0.0.1:1", { apply });
+  const second = updater(installDir, "http://127.0.0.1:1", { apply });
+
+  const a = first.update.tryApply();
+  const b = second.update.tryApply();
+  await Bun.sleep(20);
+  release();
+  expect(await Promise.all([a, b])).toEqual([true, true]);
+  expect(applied).toEqual(["0.3.200"]);
+});
+
+test("two concurrent startAndWait calls for the same dataDir spawn only one process", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  let spawns = 0;
+  let up = false;
+  const spawn = () => {
+    spawns++;
+    setTimeout(() => {
+      up = true;
+    }, 30);
+    return { exited: () => false, pid: 999_999 };
+  };
+  const listening = async () => up;
+  const [a, b] = await Promise.all([
+    startAndWait(paths, "/fake/cycle", 5_000, { spawn, listening, pollMs: 10 }),
+    startAndWait(paths, "/fake/cycle", 5_000, { spawn, listening, pollMs: 10 }),
+  ]);
+  expect(a.listening).toBe(true);
+  expect(b.listening).toBe(true);
+  expect(spawns).toBe(1);
+});
+
+test("two concurrent serve calls for the same dataDir start only one daemon without start_failed", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const [a, b] = await Promise.all([serve(paths), serve(paths)]);
+  try {
+    expect([Boolean(a.joined), Boolean(b.joined)].sort()).toEqual([false, true]);
+    expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).not.toContain("start_failed");
+    expect(log.match(/daemon_starting/g)?.length).toBe(1);
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+test("two concurrent daemon processes for the same dataDir leave one listening and the other exits quietly", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const main = join(import.meta.dir, "..", "src", "main.ts");
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir };
+  const spawnDaemon = () =>
+    Bun.spawn(["bun", main, "serve", "--data-dir", paths.dataDir, "--socket", paths.socket], {
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  const p1 = spawnDaemon();
+  const p2 = spawnDaemon();
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!(await isListening(paths.socket))) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for one daemon to listen");
+      await Bun.sleep(25);
+    }
+    // Exactly one exits quietly with 0, the other stays alive and listening.
+    const firstExit = await Promise.race([
+      p1.exited.then((code) => ({ which: 1, code })),
+      p2.exited.then((code) => ({ which: 2, code })),
+      Bun.sleep(5_000).then(() => ({ which: 0, code: -1 })),
+    ]);
+    expect(firstExit.which).toBeGreaterThan(0);
+    expect(firstExit.code).toBe(0);
+    const survivor = firstExit.which === 1 ? p2 : p1;
+    expect(survivor.exitCode).toBeNull();
+    expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).not.toContain("start_failed");
+    expect(log).not.toContain("database is locked");
+    expect(log.match(/daemon_starting/g)?.length).toBe(1);
+  } finally {
+    p1.kill("SIGTERM");
+    p2.kill("SIGTERM");
+    await Promise.all([p1.exited, p2.exited]);
+  }
+}, 20_000);
+
+test("startAndWait joins an already-locked startup without spawning a second process", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const lock = tryAcquireStartLock(paths.dataDir);
+  expect(lock).toBeDefined();
+  let spawns = 0;
+  let up = false;
+  try {
+    setTimeout(() => {
+      up = true;
+    }, 30);
+    const res = await startAndWait(paths, "/fake/cycle", 5_000, {
+      spawn: () => {
+        spawns++;
+        return { exited: () => false, pid: 999_999 };
+      },
+      listening: async () => up,
+      pollMs: 10,
+    });
+    expect(res.listening).toBe(true);
+    expect(spawns).toBe(0);
+  } finally {
+    lock?.release();
+  }
+});
+
+test("a stale daemon.lock from a dead pid does not block starting a new daemon", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  await mkdir(paths.dataDir, { recursive: true });
+  await writeFile(startLockPath(paths.dataDir), "99999999\n");
+  const running = await serve(paths);
+  try {
+    expect(running.joined).toBeUndefined();
+    expect(await isListening(paths.socket)).toBe(true);
+  } finally {
+    await running.close();
+  }
+  expect(existsSync(startLockPath(paths.dataDir))).toBe(false);
 });
