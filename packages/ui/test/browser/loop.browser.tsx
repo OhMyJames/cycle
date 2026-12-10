@@ -2809,7 +2809,7 @@ test("Timeline right panel switches between sessions and preserves the backgroun
 
   // Switch to Timeline and open Dev session in the right panel.
   await user.click(await screen.findByRole("button", { name: "Timeline" }));
-  await screen.findByText("Side-by-side timeline sessions");
+  await within(screen.getByRole("main")).findByText("Side-by-side timeline sessions");
   await user.click(screen.getByRole("button", { name: "Open Dev session" }));
   const panel = await waitFor(() => {
     const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
@@ -2907,7 +2907,7 @@ test("Timeline right panel shows an error state with Reload instead of looping w
 
   await renderApp(fake.bridge);
   await user.click(await screen.findByRole("button", { name: "Timeline" }));
-  await screen.findByText("Retry panel load");
+  await within(screen.getByRole("main")).findByText("Retry panel load");
   await user.click(screen.getByRole("button", { name: "Open Dev session" }));
 
   const panel = await waitFor(() => {

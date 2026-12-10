@@ -15,6 +15,7 @@ import { SOURCE_LOCALE } from "../i18n.ts";
 import { resolveLanguage, translatorFor } from "../languages.ts";
 import { contextOf } from "../model/conversation.ts";
 import { pins } from "../pins.ts";
+import { buildSessionTree } from "../session-tree.ts";
 import { sessionKey } from "../sessions.ts";
 import { viewKey } from "../store/index.ts";
 import { AccountMenu, SignInPage } from "./account.tsx";
@@ -425,11 +426,51 @@ function AppWindow() {
     return matchLoopProject(loopProjects, workspaceRepos[workspace.cwd]);
   };
   const currentLoopProject = matchedProjectOf(nav.current);
+  const currentProjectKey = currentLoopProject?.projectKey;
+  const currentLoopBoard = useAppState((s) =>
+    currentProjectKey !== undefined ? s.loop.boards[currentProjectKey] : undefined,
+  );
+  const currentLoopTimeline = useAppState((s) =>
+    currentProjectKey !== undefined ? s.loop.timelines[currentProjectKey] : undefined,
+  );
+  const loopRuns = useAppState((s) => s.loop.runs);
   useEffect(() => {
-    if (!ready || loopConnected !== true || currentLoopProject === undefined) return;
-    if (Object.hasOwn(knownLoopSessions, currentLoopProject.projectKey)) return;
-    void store.loadLoopTimeline(currentLoopProject.projectKey);
-  }, [ready, loopConnected, currentLoopProject, knownLoopSessions, store]);
+    if (!ready || loopConnected !== true || currentProjectKey === undefined) return;
+    if (!Object.hasOwn(knownLoopSessions, currentProjectKey)) {
+      void store.loadLoopTimeline(currentProjectKey);
+    }
+    if (currentLoopBoard === undefined) {
+      void store.loadLoopBoard(currentProjectKey);
+    }
+  }, [ready, loopConnected, currentProjectKey, knownLoopSessions, currentLoopBoard, store]);
+  const sessionTree = useMemo(() => {
+    if (currentProjectKey === undefined || nav.current === undefined) return undefined;
+    const activeKeys =
+      loopRuns?.kind === "ok" ? (loopRuns.running[currentProjectKey] ?? []) : undefined;
+    return buildSessionTree({
+      projectKey: currentProjectKey,
+      sessions: [...nav.current.sessions, ...nav.current.loopSessions],
+      columns:
+        typeof currentLoopBoard === "object" && currentLoopBoard.kind === "ok"
+          ? currentLoopBoard.columns
+          : undefined,
+      runs: activeKeys?.map((key) => ({ key, state: "active" as const })),
+      timeline:
+        typeof currentLoopTimeline === "object" && currentLoopTimeline.kind === "ok"
+          ? currentLoopTimeline.entries
+          : undefined,
+      knownLoopSessionIds,
+      listOptions: nav.listOptions,
+    });
+  }, [
+    currentProjectKey,
+    nav.current,
+    nav.listOptions,
+    currentLoopBoard,
+    currentLoopTimeline,
+    loopRuns,
+    knownLoopSessionIds,
+  ]);
   const syncWorkspaceForProject = (projectKey: string) => {
     const project = loopProjects.find((p) => p.projectKey === projectKey);
     if (project === undefined) return;
@@ -630,6 +671,7 @@ function AppWindow() {
             : undefined
         }
         list={nav.list}
+        tree={sessionTree}
         selected={place.id === "sessions" ? nav.openKey : undefined}
         away={nav.away}
         showArchived={nav.showArchived}
