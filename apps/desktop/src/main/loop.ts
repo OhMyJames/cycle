@@ -269,6 +269,10 @@ const actSurfOf = (s: unknown, o?: unknown): "card" | "drawer" | "console" => {
 };
 const failOf = (r: string | undefined): UI.LoopActFailure =>
   r === "forbidden" || r === "conflict" || r === "offline" || r === "not_found" ? r : "refused";
+const writeFailOf = (r: string | undefined): UI.LoopTicketWriteFailure => {
+  const p = LP.LoopTicketWriteFailReasonSchema.safeParse(r);
+  return p.success ? p.data : "refused";
+};
 const actorOf = (l: LoopOptions): string => (l.actor?.().trim() || "desktop").slice(0, 100);
 
 type SafeS<T> = { safeParse: (v: unknown) => { success: true; data: T } | { success: false } };
@@ -478,10 +482,15 @@ const readTicket = async (
   if (c.kind === "no_server") return NO_SERVER;
   const p = c.kind === "ok" ? LP.LoopTicketDetailSchema.safeParse(c.result) : undefined;
   if (!p?.success) return UNREACHABLE;
-  const { attention, graph, ...rest } = p.data;
+  const { attention, graph, updatedAt, ...rest } = p.data;
   return {
     kind: "ok",
-    ticket: { ...rest, ...(attention ? { attention } : {}), ...opt("graph", graph) },
+    ticket: {
+      ...rest,
+      ...(attention ? { attention } : {}),
+      ...opt("graph", graph),
+      ...opt("updatedAt", updatedAt),
+    },
   };
 };
 
@@ -718,6 +727,63 @@ export const actOnTicket = async (
           : "not_allowed",
     ),
   );
+};
+
+export const createTicket = async (
+  l: LoopOpt,
+  k: unknown,
+  input: unknown,
+): Promise<UI.LoopCreateTicketResult> => {
+  if (!validKey(k) || typeof input !== "object" || input === null) return fail("refused");
+  const obj = input as Record<string, unknown>;
+  const parsed = LP.LoopTicketsCreateParamsSchema.safeParse({
+    project: k,
+    title: obj.title,
+    ...opt("body", obj.body),
+    ...opt("type", obj.type),
+    ...opt("priority", obj.priority),
+    actor: l ? actorOf(l) : "desktop",
+    actorKind: "desktop",
+  });
+  if (!parsed.success) return fail("refused");
+  if (!l) return fail("no_server");
+  const c = await callLoop(l.gateway, LP.LOOP_TICKETS_CREATE, parsed.data);
+  if (c.kind === "no_server") return fail("no_server");
+  if (c.kind === "error") return fail(c.code === -32601 ? "unsupported" : writeFailOf(c.reason));
+  const p = LP.LoopTicketsCreateResultSchema.safeParse(c.result);
+  if (!p.success) return fail("refused");
+  if (p.data.status === "failed") return fail(p.data.reason);
+  return { kind: "ok", identifier: p.data.key };
+};
+
+export const updateTicket = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+  input: unknown,
+): Promise<UI.LoopUpdateTicketResult> => {
+  const key = idOf(k, id);
+  if (!key || typeof input !== "object" || input === null) return fail("refused");
+  const obj = input as Record<string, unknown>;
+  const parsed = LP.LoopTicketsUpdateParamsSchema.safeParse({
+    project: k,
+    key,
+    ...opt("title", obj.title),
+    ...opt("body", obj.body),
+    ...opt("priority", obj.priority),
+    expectedUpdatedAt: obj.expectedUpdatedAt,
+    actor: l ? actorOf(l) : "desktop",
+    actorKind: "desktop",
+  });
+  if (!parsed.success) return fail("refused");
+  if (!l) return fail("no_server");
+  const c = await callLoop(l.gateway, LP.LOOP_TICKETS_UPDATE, parsed.data);
+  if (c.kind === "no_server") return fail("no_server");
+  if (c.kind === "error") return fail(c.code === -32601 ? "unsupported" : writeFailOf(c.reason));
+  const p = LP.LoopTicketsUpdateResultSchema.safeParse(c.result);
+  if (!p.success) return fail("refused");
+  if (p.data.status === "failed") return fail(p.data.reason);
+  return { kind: "ok", identifier: p.data.key, ...opt("updatedAt", p.data.updatedAt) };
 };
 
 const trimMax = (v: unknown, max: number) =>

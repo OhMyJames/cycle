@@ -1158,6 +1158,8 @@ export type AppApi = {
     loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
+    loopCreateTicket(projectKey: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult>;
+    loopUpdateTicket(projectKey: string, identifier: string, input: LoopUpdateTicketInput): Promise<LoopUpdateTicketResult>;
 };
 export type LoopProjectInfo = {
     name: string;
@@ -1315,6 +1317,36 @@ export type LoopManyResult = {
     kind: "failed";
     reason: LoopActFailure;
 };
+export type LoopTicketType = "Feature" | "Bug" | "Design" | "Research";
+export type LoopTicketPriority = "urgent" | "high" | "medium" | "low";
+export type LoopTicketWriteFailure = "no_server" | "offline" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "refused" | "unsupported";
+export type LoopCreateTicketInput = {
+    title: string;
+    body?: string;
+    type?: LoopTicketType;
+    priority?: LoopTicketPriority | null;
+};
+export type LoopCreateTicketResult = {
+    kind: "ok";
+    identifier: string;
+} | {
+    kind: "failed";
+    reason: LoopTicketWriteFailure;
+};
+export type LoopUpdateTicketInput = {
+    title?: string;
+    body?: string;
+    priority?: LoopTicketPriority | null;
+    expectedUpdatedAt: string | null;
+};
+export type LoopUpdateTicketResult = {
+    kind: "ok";
+    identifier: string;
+    updatedAt?: string | null;
+} | {
+    kind: "failed";
+    reason: LoopTicketWriteFailure;
+};
 export type LoopNoticeKind = "permission" | "blocked" | "review" | "stuck" | "intent_stuck" | "supervisor" | "operator";
 export type LoopNotice = {
     id: string;
@@ -1365,6 +1397,7 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     acceptance: string[];
     links: string[];
     graph?: LoopGraph;
+    updatedAt?: string | null;
 };
 export type LoopTicketAnswer = {
     kind: "ok";

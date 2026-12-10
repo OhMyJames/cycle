@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { LoopActFailure, LoopAction } from "@cycle/ui/api";
+import type { LoopActFailure, LoopAction, LoopTicketWriteFailure } from "@cycle/ui/api";
 import {
   actOnGraph,
   actOnMany,
@@ -19,6 +19,7 @@ import {
   type Called,
   callLoop,
   cancelLoopRun,
+  createTicket,
   dismissBlockedLoopRun,
   dismissNotices,
   type LoopGateway,
@@ -31,6 +32,7 @@ import {
   retryLoopIntents,
   startTicketChat,
   undoOperatorAction,
+  updateTicket,
 } from "../src/main/loop.ts";
 import { type Answer, type Asked, fakeLoop } from "./loop-server.ts";
 
@@ -520,6 +522,7 @@ describe("the ticket page (loop/ticket/get)", () => {
     const server = await fakeLoop(
       ticketServer({
         attention: { kind: "review", text: "Look", prUrl: "https://example.com/pr/1" },
+        updatedAt: "2026-12-09T00:00:00.000Z",
       }),
     );
     const events: unknown[] = [];
@@ -538,6 +541,7 @@ describe("the ticket page (loop/ticket/get)", () => {
       ticket: {
         ...detail(),
         attention: { kind: "review", text: "Look", prUrl: "https://example.com/pr/1" },
+        updatedAt: "2026-12-09T00:00:00.000Z",
       },
     });
     expect(events).toEqual([["loop_ticket_opened", {}]]);
@@ -2186,5 +2190,279 @@ describe("gateway HTTP transport, tokenFor, 401 renewal, 503 and offline (CYC-59
     }
     expect(tokenCalls).toBe(0);
     expect(fetchCalls).toBe(0);
+  });
+});
+
+describe("creating and updating tickets (loop/tickets/create & loop/tickets/update)", () => {
+  const WRITE_REASONS: LoopTicketWriteFailure[] = [
+    "offline",
+    "forbidden",
+    "not_allowed",
+    "conflict",
+    "not_found",
+    "refused",
+  ];
+
+  test("createTicket forwards params with actor and defaults, returning the created identifier", async () => {
+    const server = await fakeLoop((asked) =>
+      asked.method === "loop/tickets/create"
+        ? { result: { status: "ok", key: "CYC-101" } }
+        : { error: { code: -32601 } },
+    );
+    try {
+      expect(
+        await createTicket({ gateway: server.gateway, actor: () => " 小明 " }, "CYC", {
+          title: "  新建工单标题  ",
+          body: "详细说明",
+          type: "Bug",
+          priority: "high",
+        }),
+      ).toEqual({ kind: "ok", identifier: "CYC-101" });
+
+      expect(
+        await createTicket({ gateway: server.gateway, actor: () => "" }, "CYC", {
+          title: "默认类型与正文",
+        }),
+      ).toEqual({ kind: "ok", identifier: "CYC-101" });
+    } finally {
+      await server.close();
+    }
+
+    expect(server.asked).toEqual([
+      {
+        method: "loop/tickets/create",
+        params: {
+          project: "CYC",
+          title: "新建工单标题",
+          body: "详细说明",
+          type: "Bug",
+          priority: "high",
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      },
+      {
+        method: "loop/tickets/create",
+        params: {
+          project: "CYC",
+          title: "默认类型与正文",
+          body: "",
+          type: "Feature",
+          actor: "desktop",
+          actorKind: "desktop",
+        },
+      },
+    ]);
+  });
+
+  test("createTicket passes through each failure reason verbatim, plus unsupported and no_server", async () => {
+    for (const reason of WRITE_REASONS) {
+      const server = await fakeLoop(() => ({ result: { status: "failed", reason } }));
+      try {
+        expect(await createTicket({ gateway: server.gateway }, "CYC", { title: "Title" })).toEqual({
+          kind: "failed",
+          reason,
+        });
+      } finally {
+        await server.close();
+      }
+
+      const rpcErr = await fakeLoop(() => ({ error: { code: -32603, data: { reason } } }));
+      try {
+        expect(await createTicket({ gateway: rpcErr.gateway }, "CYC", { title: "Title" })).toEqual({
+          kind: "failed",
+          reason,
+        });
+      } finally {
+        await rpcErr.close();
+      }
+    }
+
+    const unsupported = await fakeLoop(() => ({ error: { code: -32601 } }));
+    try {
+      expect(
+        await createTicket({ gateway: unsupported.gateway }, "CYC", { title: "Title" }),
+      ).toEqual({ kind: "failed", reason: "unsupported" });
+    } finally {
+      await unsupported.close();
+    }
+
+    const malformed = await fakeLoop(() => ({ result: { status: "ok" } }));
+    try {
+      expect(await createTicket({ gateway: malformed.gateway }, "CYC", { title: "Title" })).toEqual(
+        { kind: "failed", reason: "refused" },
+      );
+    } finally {
+      await malformed.close();
+    }
+
+    expect(await createTicket(undefined, "CYC", { title: "Title" })).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+    expect(await createTicket({ gateway: deadGateway() }, "CYC", { title: "Title" })).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+  });
+
+  test("createTicket rejects invalid inputs without contacting Loop", async () => {
+    const server = await fakeLoop(() => ({ result: { status: "ok", key: "CYC-1" } }));
+    const loop = { gateway: server.gateway };
+    try {
+      expect(await createTicket(loop, "../bad", { title: "Title" })).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(await createTicket(loop, "CYC", null)).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(await createTicket(loop, "CYC", { title: "   " })).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(await createTicket(loop, "CYC", { title: "Title", type: "Epic" })).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(await createTicket(loop, "CYC", { title: "Title", priority: "critical" })).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+    } finally {
+      await server.close();
+    }
+    expect(server.asked).toEqual([]);
+  });
+
+  test("updateTicket forwards params with actor and returns identifier and updatedAt", async () => {
+    const server = await fakeLoop((asked) =>
+      asked.method === "loop/tickets/update"
+        ? { result: { status: "ok", key: "CYC-9", updatedAt: "2026-12-09T01:00:00.000Z" } }
+        : { error: { code: -32601 } },
+    );
+    try {
+      expect(
+        await updateTicket({ gateway: server.gateway, actor: () => " 小红 " }, "CYC", "CYC-9", {
+          title: "  新标题  ",
+          body: "新正文",
+          priority: null,
+          expectedUpdatedAt: "2026-12-09T00:00:00.000Z",
+        }),
+      ).toEqual({
+        kind: "ok",
+        identifier: "CYC-9",
+        updatedAt: "2026-12-09T01:00:00.000Z",
+      });
+    } finally {
+      await server.close();
+    }
+
+    expect(server.asked).toEqual([
+      {
+        method: "loop/tickets/update",
+        params: {
+          project: "CYC",
+          key: "CYC-9",
+          title: "新标题",
+          body: "新正文",
+          priority: null,
+          expectedUpdatedAt: "2026-12-09T00:00:00.000Z",
+          actor: "小红",
+          actorKind: "desktop",
+        },
+      },
+    ]);
+  });
+
+  test("updateTicket passes through each failure reason verbatim, plus unsupported and no_server", async () => {
+    const patch = { title: "Updated", expectedUpdatedAt: "2026-12-09T00:00:00.000Z" };
+    for (const reason of WRITE_REASONS) {
+      const server = await fakeLoop(() => ({ result: { status: "failed", reason } }));
+      try {
+        expect(await updateTicket({ gateway: server.gateway }, "CYC", "CYC-9", patch)).toEqual({
+          kind: "failed",
+          reason,
+        });
+      } finally {
+        await server.close();
+      }
+
+      const rpcErr = await fakeLoop(() => ({ error: { code: -32603, data: { reason } } }));
+      try {
+        expect(await updateTicket({ gateway: rpcErr.gateway }, "CYC", "CYC-9", patch)).toEqual({
+          kind: "failed",
+          reason,
+        });
+      } finally {
+        await rpcErr.close();
+      }
+    }
+
+    const unsupported = await fakeLoop(() => ({ error: { code: -32601 } }));
+    try {
+      expect(await updateTicket({ gateway: unsupported.gateway }, "CYC", "CYC-9", patch)).toEqual({
+        kind: "failed",
+        reason: "unsupported",
+      });
+    } finally {
+      await unsupported.close();
+    }
+
+    const malformed = await fakeLoop(() => ({ result: { status: "ok" } }));
+    try {
+      expect(await updateTicket({ gateway: malformed.gateway }, "CYC", "CYC-9", patch)).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+    } finally {
+      await malformed.close();
+    }
+
+    expect(await updateTicket(undefined, "CYC", "CYC-9", patch)).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+    expect(await updateTicket({ gateway: deadGateway() }, "CYC", "CYC-9", patch)).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+  });
+
+  test("updateTicket rejects invalid inputs without contacting Loop", async () => {
+    const server = await fakeLoop(() => ({ result: { status: "ok", key: "CYC-9" } }));
+    const loop = { gateway: server.gateway };
+    try {
+      expect(
+        await updateTicket(loop, "CYC", "OTHER-9", {
+          title: "Updated",
+          expectedUpdatedAt: null,
+        }),
+      ).toEqual({ kind: "failed", reason: "refused" });
+      expect(await updateTicket(loop, "CYC", "CYC-9", null)).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(
+        await updateTicket(loop, "CYC", "CYC-9", {
+          expectedUpdatedAt: null,
+        }),
+      ).toEqual({ kind: "failed", reason: "refused" });
+      expect(
+        await updateTicket(loop, "CYC", "CYC-9", {
+          title: "   ",
+          expectedUpdatedAt: null,
+        }),
+      ).toEqual({ kind: "failed", reason: "refused" });
+      expect(
+        await updateTicket(loop, "CYC", "CYC-9", {
+          title: "Updated",
+        }),
+      ).toEqual({ kind: "failed", reason: "refused" });
+    } finally {
+      await server.close();
+    }
+    expect(server.asked).toEqual([]);
   });
 });

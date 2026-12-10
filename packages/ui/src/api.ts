@@ -1195,6 +1195,15 @@ export type AppApi = {
     confirmed?: boolean,
     reason?: string,
   ): Promise<LoopManyResult>;
+  loopCreateTicket(
+    projectKey: string,
+    input: LoopCreateTicketInput,
+  ): Promise<LoopCreateTicketResult>;
+  loopUpdateTicket(
+    projectKey: string,
+    identifier: string,
+    input: LoopUpdateTicketInput,
+  ): Promise<LoopUpdateTicketResult>;
 };
 
 export type LoopProjectInfo = {
@@ -1358,6 +1367,38 @@ export type LoopManyResult =
   | { kind: "done"; results: LoopManyItem[] }
   | { kind: "failed"; reason: LoopActFailure };
 
+export type LoopTicketType = "Feature" | "Bug" | "Design" | "Research";
+export type LoopTicketPriority = "urgent" | "high" | "medium" | "low";
+export type LoopTicketWriteFailure =
+  | "no_server"
+  | "offline"
+  | "forbidden"
+  | "conflict"
+  | "not_allowed"
+  | "not_found"
+  | "refused"
+  | "unsupported";
+
+export type LoopCreateTicketInput = {
+  title: string;
+  body?: string;
+  type?: LoopTicketType;
+  priority?: LoopTicketPriority | null;
+};
+export type LoopCreateTicketResult =
+  | { kind: "ok"; identifier: string }
+  | { kind: "failed"; reason: LoopTicketWriteFailure };
+
+export type LoopUpdateTicketInput = {
+  title?: string;
+  body?: string;
+  priority?: LoopTicketPriority | null;
+  expectedUpdatedAt: string | null;
+};
+export type LoopUpdateTicketResult =
+  | { kind: "ok"; identifier: string; updatedAt?: string | null }
+  | { kind: "failed"; reason: LoopTicketWriteFailure };
+
 export type LoopNoticeKind =
   | "permission"
   | "blocked"
@@ -1395,6 +1436,7 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
   acceptance: string[];
   links: string[];
   graph?: LoopGraph;
+  updatedAt?: string | null;
 };
 export type LoopTicketAnswer =
   | { kind: "ok"; ticket: LoopTicketDetail }
@@ -1729,6 +1771,8 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopGraphAct: true,
   loopChat: true,
   loopActMany: true,
+  loopCreateTicket: true,
+  loopUpdateTicket: true,
   loopNotices: true,
   loopDismissNotices: true,
 };
