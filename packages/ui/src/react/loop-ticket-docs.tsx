@@ -46,8 +46,10 @@ const errorDetailOf = (error: unknown): string => {
 
 export const resolveTicketDocPath = (identifier: string, rawInput: string): string => {
   const trimmed = rawInput.trim();
-  if (trimmed === "") return "";
-  const prefix = `tickets/${identifier}/`;
+  if (trimmed === "" || trimmed.endsWith("/")) return "";
+  const ticketDir = `tickets/${identifier}`;
+  if (trimmed === ticketDir) return "";
+  const prefix = `${ticketDir}/`;
   return trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`;
 };
 

@@ -270,11 +270,19 @@ test("creates a new document under tickets/<id>/, attaches it, and shows it on A
   const createDialog = await screen.findByRole("dialog", { name: "New document" });
   const nameInput = within(createDialog).getByLabelText("File name");
   const contentInput = within(createDialog).getByLabelText("Content");
+  const submitBtn = within(createDialog).getByRole("button", { name: "Create document" });
+
+  await user.type(nameInput, "tickets/CYC-653");
+  expect((submitBtn as HTMLButtonElement).disabled).toBe(true);
+  await user.type(nameInput, "/");
+  expect((submitBtn as HTMLButtonElement).disabled).toBe(true);
+  await user.clear(nameInput);
+
   await user.type(nameInput, "spec.md");
   expect(within(createDialog).getByText("Saved as tickets/CYC-653/spec.md")).toBeTruthy();
   await user.type(contentInput, "# Spec");
 
-  await user.click(within(createDialog).getByRole("button", { name: "Create document" }));
+  await user.click(submitBtn);
 
   expect(createdPath).toBe("tickets/CYC-653/spec.md");
   expect(
