@@ -17,15 +17,18 @@ import {
   answerTicket,
   answerTimeline,
   type Called,
+  type ChatDeps,
   callLoop,
   cancelLoopRun,
   createTicket,
   dismissBlockedLoopRun,
   dismissNotices,
   fileProjectChatStore,
+  fileTicketChatStore,
   type LoopGateway,
   loopFeed,
   memoryProjectChatStore,
+  memoryTicketChatStore,
   openProjectChat,
   type ProjectChatDeps,
   projectChatOpeningPrompt,
@@ -37,6 +40,7 @@ import {
   retryLoopIntents,
   setTicketAgent,
   startTicketChat,
+  ticketChatOpeningPrompt,
   undoOperatorAction,
   updateTicket,
 } from "../src/main/loop.ts";
@@ -798,9 +802,18 @@ describe("a conversation about a ticket (CYC-389)", () => {
     await close();
     expect(result).toEqual({ kind: "started", locationId: "local", sessionId: "s1" });
     expect(made).toEqual([
-      { cwd: join(dir, "work"), agent: "codex", config: { model: "deepseek-flash" } },
+      {
+        cwd: join(dir, "work"),
+        agent: "codex",
+        config: { model: "deepseek-flash" },
+        origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-9" },
+      },
     ]);
+    expect(prompts[0]).toBe(ticketChatOpeningPrompt("CYC", "CYC-9"));
     expect(prompts[0]).toContain("CYC-9");
+    expect(prompts[0]).toContain("cycle-tickets");
+    expect(prompts[0]?.toLowerCase()).not.toContain("column");
+    expect(prompts[0]?.toLowerCase()).not.toContain("move");
     // Only the fixed words of outcome, agent and picked: no ticket, no text.
     expect(events).toEqual([
       ["loop_ticket_chat", { result: "started", agent: "codex", picked: false, surface: "drawer" }],
@@ -863,7 +876,14 @@ describe("a conversation about a ticket (CYC-389)", () => {
     const { made, deps, track } = setup({ model: "deepseek-flash" });
     await startTicketChat(a.loop, { ...deps, cwd }, "CYC", "CYC-9", track);
     await a.close();
-    expect(made).toEqual([{ cwd, agent: "codex", config: { model: "deepseek-flash" } }]);
+    expect(made).toEqual([
+      {
+        cwd,
+        agent: "codex",
+        config: { model: "deepseek-flash" },
+        origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-9" },
+      },
+    ]);
     expect(statSync(cwd).isDirectory()).toBe(true);
     const b = await withChat("new");
     const none = setup({ model: "deepseek-flash" });
@@ -929,6 +949,7 @@ describe("a conversation about a ticket (CYC-389)", () => {
         cwd: join(dir, "work"),
         agent: "claude",
         config: { model: "claude-sonnet", effort: "high" },
+        origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-9" },
       },
     ]);
     expect(a.events).toEqual([
@@ -951,7 +972,12 @@ describe("a conversation about a ticket (CYC-389)", () => {
       sessionId: "s-fallback",
     });
     expect(madeB).toEqual([
-      { cwd: join(dir, "work"), agent: "codex", config: { effort: "medium" } },
+      {
+        cwd: join(dir, "work"),
+        agent: "codex",
+        config: { effort: "medium" },
+        origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-9" },
+      },
     ]);
 
     // Explicit agent preference is honored even when another agent has a default model.
@@ -966,7 +992,14 @@ describe("a conversation about a ticket (CYC-389)", () => {
       locationId: "local",
       sessionId: "s-picked",
     });
-    expect(madeC).toEqual([{ cwd: join(dir, "work"), agent: "claude", config: {} }]);
+    expect(madeC).toEqual([
+      {
+        cwd: join(dir, "work"),
+        agent: "claude",
+        config: {},
+        origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-9" },
+      },
+    ]);
     expect(c.events).toEqual([
       ["loop_ticket_chat", { result: "started", agent: "claude", picked: true, surface: "drawer" }],
     ]);
@@ -994,6 +1027,211 @@ describe("a conversation about a ticket (CYC-389)", () => {
       ),
     ).toEqual({ kind: "failed", reason: "failed" });
     await close();
+  });
+
+  test("first click creates and persists one session per ticket; second click resumes it without creating another", async () => {
+    const { loop, close } = await withChat("new");
+    const storePath = join(dir, "ticket-chats-reuse.json");
+    const store1 = fileTicketChatStore(storePath, () => "alice@example.com");
+    const made: unknown[] = [];
+    const prompts: { sessionId: string; text: string }[] = [];
+    const existing: {
+      sessionId: string;
+      agent?: string;
+      archived?: boolean;
+      origin?: { kind: "ticket_chat"; project: string; ticket: string };
+    }[] = [];
+    const baseDeps: ChatDeps = {
+      locationId: "local",
+      cwd: join(dir, "ticket-chat-reuse"),
+      agentDefaults: async () => ({ model: "deepseek-flash" }),
+      sessions: async () => [...existing],
+      createSession: async (params) => {
+        made.push(params);
+        const sid = `tc-${made.length}`;
+        existing.push({
+          sessionId: sid,
+          agent: params.agent,
+          ...(params.origin?.kind === "ticket_chat" ? { origin: params.origin } : {}),
+        });
+        return sid;
+      },
+      prompt: async (sessionId, text) => {
+        prompts.push({ sessionId, text });
+      },
+    };
+    const track = (() => {}) as never;
+
+    const first = await startTicketChat(
+      loop,
+      { ...baseDeps, store: store1 },
+      "CYC",
+      "CYC-9",
+      track,
+    );
+    expect(first).toEqual({ kind: "started", locationId: "local", sessionId: "tc-1" });
+    expect(made).toHaveLength(1);
+    expect(prompts).toHaveLength(1);
+
+    // Fresh store instance reading the same isolated file resumes without creating or prompting again.
+    const store2 = fileTicketChatStore(storePath, () => "alice@example.com");
+    const second = await startTicketChat(
+      loop,
+      { ...baseDeps, store: store2 },
+      "CYC",
+      "CYC-9",
+      track,
+    );
+    expect(second).toEqual({ kind: "resumed", locationId: "local", sessionId: "tc-1" });
+    expect(made).toHaveLength(1);
+    expect(prompts).toHaveLength(1);
+
+    // Different ticket gets its own distinct session.
+    const other = await startTicketChat(
+      loop,
+      { ...baseDeps, store: store2 },
+      "CYC",
+      "CYC-10",
+      track,
+    );
+    expect(other).toEqual({ kind: "started", locationId: "local", sessionId: "tc-2" });
+    expect(made).toHaveLength(2);
+    await close();
+  });
+
+  test("half-opened session (prompt failed) is still recorded and resumed without a second createSession", async () => {
+    const { loop, close } = await withChat("new");
+    const store = memoryTicketChatStore();
+    const made: unknown[] = [];
+    const prompts: string[] = [];
+    let failPrompt = true;
+    const deps = {
+      locationId: "local",
+      cwd: join(dir, "ticket-chat-half"),
+      agentDefaults: async () => ({ model: "deepseek-flash" }),
+      sessions: async () => made.map((_, i) => ({ sessionId: `tc-${i + 1}`, agent: "codex" })),
+      createSession: async (params: unknown) => {
+        made.push(params);
+        return `tc-${made.length}`;
+      },
+      prompt: async (_id: string, text: string) => {
+        if (failPrompt) throw new Error("prompt failed");
+        prompts.push(text);
+      },
+      store,
+    };
+    const track = (() => {}) as never;
+
+    const first = await startTicketChat(loop, deps, "CYC", "CYC-9", track);
+    expect(first).toEqual({
+      kind: "failed",
+      reason: "failed",
+      locationId: "local",
+      sessionId: "tc-1",
+    });
+    expect(await store.get("CYC/CYC-9")).toEqual({
+      locationId: "local",
+      sessionId: "tc-1",
+      agent: "codex",
+      prompted: false,
+    });
+
+    failPrompt = false;
+    const second = await startTicketChat(loop, deps, "CYC", "CYC-9", track);
+    expect(second).toEqual({ kind: "resumed", locationId: "local", sessionId: "tc-1" });
+    expect(made).toHaveLength(1);
+    expect(prompts).toEqual([ticketChatOpeningPrompt("CYC", "CYC-9")]);
+    expect(await store.get("CYC/CYC-9")).toEqual({
+      locationId: "local",
+      sessionId: "tc-1",
+      agent: "codex",
+      prompted: true,
+    });
+    await close();
+  });
+
+  test("an existing ticket chat can still be resumed after the ticket enters the Loop, while a new chat is refused", async () => {
+    const store = memoryTicketChatStore();
+    const made: unknown[] = [];
+    const prompts: string[] = [];
+    const existing: {
+      sessionId: string;
+      agent?: string;
+      origin?: { kind: "ticket_chat"; project: string; ticket: string };
+    }[] = [];
+    const deps: ChatDeps = {
+      locationId: "local",
+      cwd: join(dir, "ticket-chat-watch"),
+      agentDefaults: async () => ({ model: "deepseek-flash" }),
+      sessions: async () => [...existing],
+      createSession: async (params) => {
+        made.push(params);
+        const sid = `tc-${made.length}`;
+        existing.push({
+          sessionId: sid,
+          agent: params.agent,
+          ...(params.origin?.kind === "ticket_chat" ? { origin: params.origin } : {}),
+        });
+        return sid;
+      },
+      prompt: async (_id, text) => {
+        prompts.push(text);
+      },
+      store,
+    };
+    const track = (() => {}) as never;
+
+    const backlog = await withChat("new");
+    const created = await startTicketChat(backlog.loop, deps, "CYC", "CYC-9", track);
+    await backlog.close();
+    expect(created).toEqual({ kind: "started", locationId: "local", sessionId: "tc-1" });
+
+    // Ticket enters Loop -> chat becomes "watch". Existing chat still opens; another ticket without chat is refused.
+    const running = await withChat("watch");
+    const resumed = await startTicketChat(running.loop, deps, "CYC", "CYC-9", track);
+    expect(resumed).toEqual({ kind: "resumed", locationId: "local", sessionId: "tc-1" });
+    expect(made).toHaveLength(1);
+    expect(prompts).toHaveLength(1);
+
+    const refused = await startTicketChat(running.loop, deps, "CYC", "CYC-10", track);
+    expect(refused).toEqual({ kind: "failed", reason: "not_allowed" });
+    expect(made).toHaveLength(1);
+    await running.close();
+  });
+
+  test("adopts an existing ticket_chat session from daemon list if store is empty", async () => {
+    const { loop, close } = await withChat("watch");
+    const store = memoryTicketChatStore();
+    const made: unknown[] = [];
+    const deps = {
+      locationId: "local",
+      cwd: join(dir, "ticket-chat-adopt"),
+      agentDefaults: async () => ({ model: "deepseek-flash" }),
+      sessions: async () => [
+        {
+          sessionId: "tc-existing",
+          agent: "claude",
+          lastSeq: 5,
+          origin: { kind: "ticket_chat" as const, project: "CYC", ticket: "CYC-9" },
+        },
+      ],
+      createSession: async (params: unknown) => {
+        made.push(params);
+        return "tc-new";
+      },
+      prompt: async () => {},
+      store,
+    };
+    const res = await startTicketChat(loop, deps, "CYC", "CYC-9", (() => {}) as never);
+    await close();
+    expect(res).toEqual({ kind: "resumed", locationId: "local", sessionId: "tc-existing" });
+    expect(made).toEqual([]);
+    expect(await store.get("CYC/CYC-9")).toEqual({
+      locationId: "local",
+      sessionId: "tc-existing",
+      agent: "claude",
+      prompted: true,
+    });
   });
 });
 

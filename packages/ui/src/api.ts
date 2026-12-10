@@ -179,6 +179,11 @@ export type SessionOrigin =
   | {
       kind: "project_chat";
       project: string;
+    }
+  | {
+      kind: "ticket_chat";
+      project: string;
+      ticket: string;
     };
 
 export type WorktreeSummary = {
@@ -885,7 +890,7 @@ export type NewSession = {
   config?: Record<string, string>;
   environmentId?: string;
   worktree?: { base?: string };
-  origin?: SessionOrigin;
+  origin?: Exclude<SessionOrigin, { kind: "ticket_chat" }>;
 };
 
 export type SendVia = "enter" | "shortcut" | "button";
@@ -1355,7 +1360,7 @@ export type LoopChatFailure =
   | "no_folder"
   | "auth_required";
 export type LoopChatResult =
-  | { kind: "started"; locationId: string; sessionId: string }
+  | { kind: "started" | "resumed"; locationId: string; sessionId: string }
   | { kind: "failed"; reason: LoopChatFailure; sessionId?: string; locationId?: string };
 
 export type LoopProjectChatFailure =

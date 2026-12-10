@@ -144,15 +144,18 @@ export class LocationActions {
 
   createSession(
     locationId: string,
-    params: UI.NewSession & { environmentId?: undefined },
+    params: Omit<UI.NewSession, "origin"> & {
+      environmentId?: undefined;
+      origin?: UI.SessionOrigin;
+    },
   ): Promise<string>;
   createSession(
     locationId: string,
-    params: UI.NewSession,
+    params: Omit<UI.NewSession, "origin"> & { origin?: UI.SessionOrigin },
   ): Promise<string | { problem: UI.EnvironmentRefusal }>;
   async createSession(
     loc: string,
-    p: UI.NewSession,
+    p: Omit<UI.NewSession, "origin"> & { origin?: UI.SessionOrigin },
   ): Promise<string | { problem: UI.EnvironmentRefusal }> {
     const conn = this.#rt.connection(loc);
     let environment: UI.Environment | undefined;

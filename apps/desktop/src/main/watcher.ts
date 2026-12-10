@@ -121,6 +121,14 @@ const sessionOriginOf = (v: unknown): { origin?: U.SessionOrigin } => {
   if (!isObj(v)) return {};
   if (v.kind === "project_chat" && typeof v.project === "string" && v.project)
     return { origin: { kind: "project_chat", project: v.project } };
+  if (
+    v.kind === "ticket_chat" &&
+    typeof v.project === "string" &&
+    v.project &&
+    typeof v.ticket === "string" &&
+    v.ticket
+  )
+    return { origin: { kind: "ticket_chat", project: v.project, ticket: v.ticket } };
   if (v.kind !== "loop") return {};
   return {
     origin: {

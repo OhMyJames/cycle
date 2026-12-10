@@ -934,8 +934,19 @@ export type ChatDeps = {
     cwd: string;
     agent: string;
     config: Record<string, string>;
+    origin?: UI.SessionOrigin;
   }) => Promise<string | { problem: unknown }>;
   prompt: (sessionId: string, text: string) => Promise<void>;
+  sessions?: () => Promise<
+    {
+      sessionId: string;
+      agent?: string;
+      archived?: boolean;
+      lastSeq?: number;
+      origin?: UI.SessionOrigin;
+    }[]
+  >;
+  store?: TicketChatStore;
 };
 
 const cleanDefs = (raw: Record<string, string>) =>
@@ -944,6 +955,13 @@ const cleanDefs = (raw: Record<string, string>) =>
       .map(([k, v]) => [k, k === "model" ? v.trim() : v] as const)
       .filter(([, v]) => v !== ""),
   );
+
+export const ticketChatOpeningPrompt = (projectKey: string, ticketKey: string): string =>
+  [
+    `This conversation is only about ticket ${ticketKey} in project ${projectKey}.`,
+    `Use the built-in cycle-tickets tools (read_ticket, update_ticket) to read ${ticketKey} first and edit it when we agree on changes.`,
+    `Stay focused on ${ticketKey}: help me clarify the requirement, refine the description and acceptance criteria, and ask about anything unclear.`,
+  ].join("\n");
 
 export const startTicketChat = async (
   l: LoopOpt,
@@ -970,10 +988,78 @@ export const startTicketChat = async (
   };
   const key = idOf(k, id);
   if (!key) return fail("refused");
+  const project = k as string;
   if (!l) return done("no_server");
-  const read = await readTicket(l, k as string, key);
+  const read = await readTicket(l, project, key);
   if (read.kind === "no_server") return done("no_server");
   if (read.kind !== "ok") return done("refused");
+
+  const storeKey = `${project}/${key}`;
+  const stored = await deps.store?.get(storeKey).catch(() => undefined);
+  const list = deps.sessions ? await deps.sessions().catch(() => undefined) : undefined;
+  const opening = ticketChatOpeningPrompt(project, key);
+  if (stored) {
+    const match = list?.find((s) => s.sessionId === stored.sessionId);
+    if (list === undefined || (match !== undefined && !match.archived)) {
+      agent = stored.agent ?? match?.agent ?? agent;
+      if (stored.prompted === false && read.ticket.chat === "new") {
+        try {
+          await deps.prompt(stored.sessionId, opening);
+        } catch {
+          return done("failed", {
+            kind: "failed",
+            reason: "failed",
+            sessionId: stored.sessionId,
+            locationId: stored.locationId,
+          });
+        }
+        await deps.store?.set(storeKey, { ...stored, prompted: true }).catch(() => {});
+      }
+      return done("started", {
+        kind: "resumed",
+        locationId: stored.locationId,
+        sessionId: stored.sessionId,
+      });
+    }
+    await deps.store?.delete?.(storeKey).catch(() => {});
+  }
+  const adopted = list?.find(
+    (s) =>
+      !s.archived &&
+      s.origin?.kind === "ticket_chat" &&
+      s.origin.project === project &&
+      s.origin.ticket === key,
+  );
+  if (adopted) {
+    agent = adopted.agent ?? agent;
+    const entry: TicketChatEntry = {
+      locationId: deps.locationId,
+      sessionId: adopted.sessionId,
+      ...(adopted.agent ? { agent: adopted.agent } : {}),
+    };
+    if (adopted.lastSeq === 0 && read.ticket.chat === "new") {
+      await deps.store?.set(storeKey, { ...entry, prompted: false }).catch(() => {});
+      try {
+        await deps.prompt(adopted.sessionId, opening);
+      } catch {
+        return done("failed", {
+          kind: "failed",
+          reason: "failed",
+          sessionId: adopted.sessionId,
+          locationId: deps.locationId,
+        });
+      }
+      await deps.store?.set(storeKey, { ...entry, prompted: true }).catch(() => {});
+    } else {
+      await deps.store?.set(storeKey, { ...entry, prompted: true }).catch(() => {});
+    }
+    return done("started", {
+      kind: "resumed",
+      locationId: deps.locationId,
+      sessionId: adopted.sessionId,
+    });
+  }
+
   if (read.ticket.chat !== "new") return done("not_allowed");
   let config: Record<string, string> = {};
   if (deps.agents) {
@@ -1016,14 +1102,21 @@ export const startTicketChat = async (
     return done("no_folder");
   let made: string | { problem: unknown };
   try {
-    made = await deps.createSession({ cwd: deps.cwd, agent, config });
+    made = await deps.createSession({
+      cwd: deps.cwd,
+      agent,
+      config,
+      origin: { kind: "ticket_chat", project, ticket: key },
+    });
   } catch (e) {
     return done((e as { code?: unknown })?.code === -32000 ? "auth_required" : "failed");
   }
   if (typeof made !== "string") return done("refused");
-  const msg = `Let's work on ticket ${key} together. Read it in itsaplan first. Help me refine the requirement: fix the text, add acceptance criteria, and ask what is unclear. Do not move it to another column; I will approve it myself.`;
+  await deps.store
+    ?.set(storeKey, { locationId: deps.locationId, sessionId: made, agent, prompted: false })
+    .catch(() => {});
   try {
-    await deps.prompt(made, msg);
+    await deps.prompt(made, opening);
   } catch {
     return done("failed", {
       kind: "failed",
@@ -1032,6 +1125,9 @@ export const startTicketChat = async (
       locationId: deps.locationId,
     });
   }
+  await deps.store
+    ?.set(storeKey, { locationId: deps.locationId, sessionId: made, agent, prompted: true })
+    .catch(() => {});
   return done("started", { kind: "started", locationId: deps.locationId, sessionId: made });
 };
 
@@ -1041,12 +1137,14 @@ export type ProjectChatEntry = {
   agent?: string;
   prompted?: boolean;
 };
+export type TicketChatEntry = ProjectChatEntry;
 
 export type ProjectChatStore = {
   get: (projectKey: string) => Promise<ProjectChatEntry | undefined>;
   set: (projectKey: string, entry: ProjectChatEntry) => Promise<void>;
   delete?: (projectKey: string) => Promise<void>;
 };
+export type TicketChatStore = ProjectChatStore;
 
 const parseProjectChatEntry = (raw: unknown): ProjectChatEntry | undefined => {
   if (!isRecord(raw) || typeof raw.locationId !== "string" || typeof raw.sessionId !== "string")
@@ -1131,22 +1229,10 @@ export const fileProjectChatStore = (
   };
 };
 
-export type ProjectChatDeps = Omit<ChatDeps, "createSession"> & {
-  createSession: (p: {
-    cwd: string;
-    agent: string;
-    config: Record<string, string>;
-    origin?: UI.SessionOrigin;
-  }) => Promise<string | { problem: unknown }>;
-  sessions?: () => Promise<
-    {
-      sessionId: string;
-      agent?: string;
-      archived?: boolean;
-      lastSeq?: number;
-      origin?: UI.SessionOrigin;
-    }[]
-  >;
+export const memoryTicketChatStore = memoryProjectChatStore;
+export const fileTicketChatStore = fileProjectChatStore;
+
+export type ProjectChatDeps = Omit<ChatDeps, "store"> & {
   store: ProjectChatStore;
 };
 
