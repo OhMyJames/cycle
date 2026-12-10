@@ -28,6 +28,15 @@ test("a project_chat session keeps its origin in the desktop", () => {
   expect(origin).toEqual({ kind: "project_chat", project: "infra.CYC" });
 });
 
+test("a ticket_chat session keeps its origin in the desktop", () => {
+  const origin = sessionSummary("loc", {
+    sessionId: "s-tc",
+    cwd: "/tmp",
+    _meta: { "cycle/origin": { kind: "ticket_chat", project: "infra.CYC", ticket: "CYC-650" } },
+  } as unknown as SessionRow).origin;
+  expect(origin).toEqual({ kind: "ticket_chat", project: "infra.CYC", ticket: "CYC-650" });
+});
+
 test("cycle/artifactDir is mapped onto SessionSummary when present and omitted otherwise", () => {
   const withArtifact = sessionSummary("loc", {
     sessionId: "s1",

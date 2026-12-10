@@ -270,9 +270,11 @@ describe("the dictionary", () => {
         ticket: "CYC-590",
       }).success,
     ).toBe(false);
+    expect(isUiEvent("loop_ticket_chat")).toBe(true);
     expect(
       EVENTS.loop_ticket_chat.safeParse({
         result: "started",
+        mode: "created",
         agent: "claude",
         picked: true,
         surface: "card",
@@ -281,14 +283,45 @@ describe("the dictionary", () => {
     expect(
       EVENTS.loop_ticket_chat.safeParse({
         result: "started",
+        mode: "resumed",
+        agent: "codex",
+        picked: false,
+        surface: "drawer",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        mode: "other",
+        agent: "claude",
+        picked: false,
+        surface: "drawer",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        agent: "claude",
+        picked: true,
+        surface: "card",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        mode: "created",
         agent: "my-secret-agent",
         picked: false,
         surface: "drawer",
       }).success,
     ).toBe(false);
     expect(
-      EVENTS.loop_ticket_chat.safeParse({ result: "started", agent: "claude", picked: true })
-        .success,
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        mode: "created",
+        agent: "claude",
+        picked: true,
+      }).success,
     ).toBe(false);
     expect(
       EVENTS.loop_ticket_acted.safeParse({ action: "return", surface: "board", result: "ok" })
@@ -297,6 +330,7 @@ describe("the dictionary", () => {
     expect(
       EVENTS.loop_ticket_chat.safeParse({
         result: "started",
+        mode: "resumed",
         agent: "claude",
         picked: true,
         surface: "card",
