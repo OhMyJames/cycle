@@ -13,7 +13,7 @@ import * as V from "../verify-rules.ts";
 import { type At, errMsg, fail, HEX_SHA, OK } from "./forge.ts";
 import { type DeliveryRepo, inspectGitConfig, resolvePrFetch, withRepoLock } from "./git.ts";
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
-import { badOut, type Done, okOut, trimLines, type Workspace } from "./workspace.ts";
+import { badOut, type Done, type Out, okOut, trimLines, type Workspace } from "./workspace.ts";
 
 export type DaemonDeliveryConfig = { repo: DeliveryRepo; onTamper?: (reason: string) => void };
 const FATAL_REASONS = new Set(
@@ -50,10 +50,12 @@ type DaemonWsHooks = {
   delivery?: DaemonDeliveryConfig;
   auth?: E.GitDeliverAuth;
   onFloorHit?: (hits: string[], branch: string, headSha: string) => void;
+  bundleMaxBytes?: number;
 };
 export type DaemonWsDeps = DaemonWsBase & DaemonWsRepo & DaemonWsHooks;
 export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
   const { client, exec, env, repoRoot, stateDir, delivery, auth, onFloorHit } = deps;
+  const bundleMaxBytes = deps.bundleMaxBytes ?? WORKTREE_BUNDLE_MAX_BYTES;
   const baseBranch = deps.baseBranch ?? "main";
   const baseRef = deps.baseRef ?? `origin/${baseBranch}`;
   const originMainRef = `refs/remotes/origin/${baseBranch}`;
@@ -168,6 +170,38 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
   const isAncestorInDelivery = async (a: string, d: string, timeoutMs: number) =>
     Boolean(delivery && HEX_SHA.test(a) && HEX_SHA.test(d)) &&
     (await gitDir(timeoutMs, "merge-base", "--is-ancestor", a, d)).code === 0;
+  type BundleSendResult =
+    | { kind: "ok" }
+    | { kind: "too_large"; size: number }
+    | { kind: "error"; out: Out };
+  const sendBundleRange = (
+    range: readonly string[],
+    srcRef: string,
+    dstRef: string,
+    rangeLabel: string,
+    timeoutMs: number,
+  ): Promise<BundleSendResult> =>
+    withTempBundle("down", async (tmpFile) => {
+      const bundled = await gitDir(timeoutMs, "bundle", "create", tmpFile, ...range);
+      if (bundled.code !== 0 || bundled.timedOut)
+        return {
+          kind: "error",
+          out: bundled.timedOut
+            ? bundled
+            : badOut(`增量打包 ${rangeLabel} 失败（已拒绝全量打包）：${bundled.output.trim()}`),
+        };
+      const info = await stat(tmpFile);
+      if (info.size > bundleMaxBytes) return { kind: "too_large", size: info.size };
+      const bundleBase64 = (await readFile(tmpFile)).toString("base64");
+      await wgit({
+        op: "import_bundle",
+        repoRoot,
+        bundleBase64,
+        refs: [{ src: srcRef, dst: dstRef }],
+        timeoutMs,
+      });
+      return { kind: "ok" };
+    });
   const syncRefToDaemon = async (
     refName: string,
     targetSha: string,
@@ -206,28 +240,18 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
         return badOut(
           `无法增量同步 ${refName}：daemon 仓库当前基准引用 ${prereqRef}（${has.refSha ?? "缺失"}）不在控制面 delivery.git 中，已拒绝全量打包；请重新同步 daemon 仓库基准`,
         );
-      return await withTempBundle("down", async (tmpFile) => {
-        const range = allowSeed ? [refName] : [`^${has.refSha}`, refName];
-        const bundled = await gitDir(timeoutMs, "bundle", "create", tmpFile, ...range);
-        if (bundled.code !== 0 || bundled.timedOut)
-          return bundled.timedOut
-            ? bundled
-            : badOut(
-                `增量打包 ${has.refSha}..${refName} 失败（已拒绝全量打包）：${bundled.output.trim()}`,
-              );
-        const info = await stat(tmpFile);
-        if (info.size > WORKTREE_BUNDLE_MAX_BYTES)
-          return badOut(`同步包体积 ${info.size} 字节超出上限 ${WORKTREE_BUNDLE_MAX_BYTES} 字节`);
-        const bundleBase64 = (await readFile(tmpFile)).toString("base64");
-        await wgit({
-          op: "import_bundle",
-          repoRoot,
-          bundleBase64,
-          refs: [{ src: refName, dst: refName }],
-          timeoutMs,
-        });
-        return okOut();
-      });
+      const range = allowSeed ? [refName] : [`^${has.refSha}`, refName];
+      const sent = await sendBundleRange(
+        range,
+        refName,
+        refName,
+        `${has.refSha}..${refName}`,
+        timeoutMs,
+      );
+      if (sent.kind === "ok") return okOut();
+      if (sent.kind === "too_large")
+        return badOut(`同步包体积 ${sent.size} 字节超出上限 ${bundleMaxBytes} 字节`);
+      return sent.out;
     } catch (err) {
       throwIfDisconnected("sync_ref", err);
       return badOut(errMsg(err));
