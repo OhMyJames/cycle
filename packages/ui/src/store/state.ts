@@ -18,6 +18,7 @@ import type {
   PreferencesState,
   PromptBlock,
   ProvidersRead,
+  SessionOrigin,
   SessionSummary,
   TeamStatus,
   UpdateState,
@@ -59,6 +60,7 @@ export type BlankConversation = {
   worktreeChoice?: { on?: boolean; base?: string };
   branches?: { locationId: string; cwd: string; value: GitBranches | null };
   authRequired?: { agentId: string; agentName: string };
+  origin?: SessionOrigin | undefined;
 };
 
 export type DocRequest = {

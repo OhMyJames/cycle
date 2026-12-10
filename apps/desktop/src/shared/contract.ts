@@ -1,1 +1,1 @@
-export const CONTRACT_MAJOR = 3;
+export const CONTRACT_MAJOR = 4;

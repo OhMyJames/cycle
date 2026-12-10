@@ -957,9 +957,7 @@ export type NewSession = {
     worktree?: {
         base?: string;
     };
-    origin?: Exclude<SessionOrigin, {
-        kind: "ticket_chat";
-    }>;
+    origin?: SessionOrigin;
 };
 export type SendVia = "enter" | "shortcut" | "button";
 export type AppApi = {

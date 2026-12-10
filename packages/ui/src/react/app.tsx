@@ -10,7 +10,13 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { AccountStatus, PermissionRequest, SessionSummary, UnsavedWork } from "../api.ts";
+import type {
+  AccountStatus,
+  PermissionRequest,
+  SessionOrigin,
+  SessionSummary,
+  UnsavedWork,
+} from "../api.ts";
 import { SOURCE_LOCALE } from "../i18n.ts";
 import { resolveLanguage, translatorFor } from "../languages.ts";
 import { contextOf } from "../model/conversation.ts";
@@ -527,9 +533,10 @@ function AppWindow() {
     const found = locations.find((h) => h.id === targetLocation);
     return found !== undefined && found.kind !== "local" ? found : undefined;
   }, [locations, targetLocation]);
-  const newSession = (via: "click" | "shortcut" = "click") => {
+  const newSession = (via: "click" | "shortcut" = "click", origin?: SessionOrigin) => {
     places.closePage();
-    if (blank !== undefined) return store.openBlank({ locationId: blank.locationId });
+    if (blank !== undefined && origin === undefined && blank.origin === undefined)
+      return store.openBlank({ locationId: blank.locationId });
     const { startOn } = nav;
     const locationId =
       startOn?.locationId ??
@@ -540,6 +547,7 @@ function AppWindow() {
     store.openBlank({
       locationId,
       cwd: startOn?.locationId === locationId ? startOn.cwd : undefined,
+      origin,
     });
   };
 
@@ -686,6 +694,7 @@ function AppWindow() {
           if (place.id !== "sessions") places.leaveLoop();
           if (!alreadyOpen) void store.selectSession(chosen.locationId, chosen.sessionId);
         }}
+        onNewTreeSession={(origin) => newSession("click", origin)}
         onSessionAction={(chosen, action) => {
           switch (action) {
             case "pin":

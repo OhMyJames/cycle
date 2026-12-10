@@ -228,3 +228,25 @@ test("project chat and agent ticket write analytics accept enum/count/boolean on
     count: 1,
   });
 });
+
+test("session_tree_clicked UI event accepts fixed target enum and drops free text", async () => {
+  const r = recording();
+  const control = await start(r.sink, await told());
+  for (const target of ["project_chat", "ticket_chat", "run_records", "other"] as const) {
+    control.analytics.trackUnchecked("session_tree_clicked", { target });
+  }
+  control.analytics.trackUnchecked("session_tree_clicked", {
+    target: "ticket_chat",
+    title: "Should be dropped",
+  });
+  control.analytics.trackUnchecked("session_tree_clicked", {
+    target: "invalid_target",
+  });
+  expect(r.sent).toHaveLength(4);
+  expect(r.sent.map((m) => m.properties.target)).toEqual([
+    "project_chat",
+    "ticket_chat",
+    "run_records",
+    "other",
+  ]);
+});

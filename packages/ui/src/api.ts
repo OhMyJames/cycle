@@ -890,7 +890,7 @@ export type NewSession = {
   config?: Record<string, string>;
   environmentId?: string;
   worktree?: { base?: string };
-  origin?: Exclude<SessionOrigin, { kind: "ticket_chat" }>;
+  origin?: SessionOrigin;
 };
 
 export type SendVia = "enter" | "shortcut" | "button";

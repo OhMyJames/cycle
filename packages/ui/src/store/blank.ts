@@ -1,5 +1,5 @@
 import type { EventProps } from "@cycle/analytics/events";
-import type { AgentInfo } from "../api.ts";
+import type { AgentInfo, SessionOrigin } from "../api.ts";
 import { promptBlocks } from "../draft.ts";
 import { environmentProblem } from "../environments.ts";
 import { messageOf, RequestGate, type StoreKit } from "./core.ts";
@@ -10,6 +10,17 @@ import { blankWorktreeOf } from "./worktrees.ts";
 
 const waitedOf = (ms: number): EventProps<"blank_sent">["waited"] =>
   ms < 10_000 ? "under_10s" : ms < 60_000 ? "under_1m" : ms < 300_000 ? "under_5m" : "longer";
+
+const sameOrigin = (a: SessionOrigin | undefined, b: SessionOrigin | undefined): boolean => {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a.kind !== b.kind) return false;
+  if (a.kind === "project_chat" && b.kind === "project_chat") return a.project === b.project;
+  if (a.kind === "ticket_chat" && b.kind === "ticket_chat")
+    return a.project === b.project && a.ticket === b.ticket;
+  if (a.kind === "loop" && b.kind === "loop")
+    return a.project === b.project && a.run === b.run && a.role === b.role;
+  return false;
+};
 
 export class BlankSlice {
   readonly #kit: StoreKit;
@@ -113,12 +124,17 @@ export class BlankSlice {
     );
   };
 
-  open = (where: { locationId: string; cwd?: string | undefined }): void => {
+  open = (where: {
+    locationId: string;
+    cwd?: string | undefined;
+    origin?: SessionOrigin | undefined;
+  }): void => {
     const open = this.#kit.state().blank;
     const same =
       open !== undefined &&
       open.locationId === where.locationId &&
-      (where.cwd === undefined || where.cwd === open.cwd);
+      (where.cwd === undefined || where.cwd === open.cwd) &&
+      sameOrigin(open.origin, where.origin);
     const blank: BlankConversation =
       same || open?.starting !== undefined
         ? open
@@ -127,6 +143,7 @@ export class BlankSlice {
             cwd: where.cwd ?? "",
             agent: undefined,
             config: undefined,
+            ...(where.origin !== undefined ? { origin: where.origin } : {}),
           };
     if (blank !== open) this.#openedAt = Date.now();
     this.#kit.set({ blank, selectedLocation: blank.locationId, selectedSession: undefined });
@@ -311,6 +328,7 @@ export class BlankSlice {
         config: blank.config ?? {},
         ...(env ? { environmentId: env.id } : {}),
         ...(worktree ? { worktree } : {}),
+        ...(blank.origin !== undefined ? { origin: blank.origin } : {}),
       });
       if (typeof made === "string") sessionId = made;
       else

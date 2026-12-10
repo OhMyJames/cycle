@@ -999,3 +999,39 @@ describe("CYC-655 loop_ticket_agent_set analytics", () => {
     expect(sent).toHaveLength(12);
   });
 });
+
+describe("CYC-651 session_tree_clicked analytics", () => {
+  test("accepts fixed target enum as a UI event and drops free text or extra fields", () => {
+    expect(isUiEvent("session_tree_clicked")).toBe(true);
+    const { analytics, sent } = make();
+    for (const target of ["project_chat", "ticket_chat", "run_records", "other"] as const) {
+      analytics.track("session_tree_clicked", { target });
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent.map((m) => m.properties.target)).toEqual([
+      "project_chat",
+      "ticket_chat",
+      "run_records",
+      "other",
+    ]);
+
+    expect(
+      analytics.trackUnchecked("session_tree_clicked", {
+        target: "project_chat",
+        title: "Secret session title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_tree_clicked", {
+        target: "ticket_chat",
+        ticket: "CYC-651",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_tree_clicked", {
+        target: "backlog",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(4);
+  });
+});

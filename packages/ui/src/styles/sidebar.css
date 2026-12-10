@@ -567,6 +567,38 @@
   margin-top: 0.5rem;
 }
 
+[data-slot="tree-row"] {
+  display: flex;
+  align-items: center;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+[data-slot="tree-row"] > [data-slot="tree-section-label"],
+[data-slot="tree-row"] > [data-slot="tree-toggle"] {
+  flex: 1;
+  min-width: 0;
+}
+
+[data-kind="tree-action"] {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  min-height: 0;
+  padding: 0;
+  border-radius: var(--cycle-radius-sm);
+  color: var(--ui-muted-foreground);
+}
+
+[data-kind="tree-action"]:hover:not(:disabled),
+[data-slot="tree-row"]:is(:hover, :focus-within) [data-kind="tree-action"]:not(:disabled) {
+  color: var(--cycle-ink);
+}
+
+[data-kind="tree-action"]:hover:not(:disabled) {
+  background: var(--cycle-surface-hover);
+}
+
 [data-slot="tree-section-label"] {
   padding: 0.25rem 0.5rem;
   font-size: var(--cycle-text-meta);

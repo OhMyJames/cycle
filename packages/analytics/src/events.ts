@@ -369,6 +369,9 @@ export const EVENTS = {
   agent_auth_required: o({ agent, location: location }),
   agent_setup_command_copied: o({ agent, kind: z.enum(["install", "login"]) }),
   session_opened: o({ agent, location: location }),
+  session_tree_clicked: o({
+    target: z.enum(["project_chat", "ticket_chat", "run_records", "other"]),
+  }),
   session_renamed: o({ where: renameWhere }),
   queue_return_restored: o({}),
   background_dismissed: o({ count: z.number().int().positive() }),
@@ -606,6 +609,7 @@ export const UI_EVENTS = [
   "image_downloaded",
   "display_mode_changed",
   "session_pinned",
+  "session_tree_clicked",
   "turn_resend_opened",
   "turn_resent",
   "turn_retried",

@@ -298,3 +298,126 @@ test("Other section preserves original groups and all session actions (pin, rena
   await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
   expect(await screen.findByRole("alertdialog")).toBeTruthy();
 });
+
+test("creating a session at each directory level passes the matching origin", async () => {
+  const sessions: SessionSummary[] = [
+    row("pc-1", {
+      title: "Project planning",
+      origin: { kind: "project_chat", project: "CYC" },
+      lastSeq: 10,
+    }),
+    row("t-backlog", {
+      title: "Backlog chat",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-101" },
+      lastSeq: 9,
+    }),
+    row("other-1", { title: "Quick scratch", lastSeq: 4 }),
+  ];
+
+  const { user, named } = await mountApp(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work/cycle": cycle.repo.displayName },
+      loopBoards: { CYC: board },
+      loopTimelines: { CYC: timeline },
+    },
+    {
+      configure: (script) => {
+        script.bridge.sessions = async () => sessions;
+      },
+    },
+  );
+
+  const sidebar = sidebarOf();
+  await within(sidebar).findByText("Project chat");
+  await within(sidebar).findByText("CYC-101");
+
+  const sendBlank = async (text: string) => {
+    const input = await screen.findByRole("textbox", { name: /Message/i });
+    await user.click(input);
+    await user.type(input, text);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+  };
+
+  // 1. Project chat level -> origin: { kind: "project_chat", project: "CYC" }
+  await user.click(within(sidebar).getByRole("button", { name: "New project chat" }));
+  await sendBlank("Hello project");
+  await waitFor(() => expect(named("createSession")).toHaveLength(1));
+  expect(named("createSession")[0]?.[2]).toMatchObject({
+    cwd: "/work/cycle",
+    origin: { kind: "project_chat", project: "CYC" },
+  });
+
+  // 2. Ticket level -> origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-101" }
+  await user.click(within(sidebar).getByRole("button", { name: "New session for CYC-101" }));
+  await sendBlank("Hello ticket");
+  await waitFor(() => expect(named("createSession")).toHaveLength(2));
+  expect(named("createSession")[1]?.[2]).toMatchObject({
+    cwd: "/work/cycle",
+    origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-101" },
+  });
+
+  // 3. Other level -> plain session with no origin
+  await user.click(within(sidebar).getByRole("button", { name: "New session in Other" }));
+  await sendBlank("Hello other");
+  await waitFor(() => expect(named("createSession")).toHaveLength(3));
+  expect(named("createSession")[2]?.[2]).toMatchObject({ cwd: "/work/cycle" });
+  expect(
+    (named("createSession")[2]?.[2] as { origin?: unknown } | undefined)?.origin,
+  ).toBeUndefined();
+});
+
+test("clicking sessions in each directory section tracks session_tree_clicked with fixed target enum only", async () => {
+  const sessions: SessionSummary[] = [
+    row("pc-1", {
+      title: "Project planning",
+      origin: { kind: "project_chat", project: "CYC" },
+      lastSeq: 10,
+    }),
+    row("t-prog", {
+      title: "Active chat",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-301" },
+      lastSeq: 8,
+    }),
+    row("loop-301", {
+      title: "[CYC-301] Dev",
+      state: "running",
+      origin: { kind: "loop", project: "CYC", run: "CYC-301", role: "dev" },
+      lastSeq: 7,
+    }),
+    row("other-1", { title: "Quick scratch", lastSeq: 4 }),
+  ];
+
+  const { user, named } = await mountApp(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work/cycle": cycle.repo.displayName },
+      loopBoards: { CYC: board },
+      loopTimelines: { CYC: timeline },
+    },
+    {
+      configure: (script) => {
+        script.bridge.sessions = async () => sessions;
+      },
+    },
+  );
+
+  const sidebar = sidebarOf();
+  await within(sidebar).findByText("Project chat");
+
+  await user.click(within(sidebar).getByRole("option", { name: /Project planning/ }));
+  await user.click(within(sidebar).getByRole("option", { name: /Active chat/ }));
+  await user.click(within(sidebar).getByRole("button", { name: /^Execution records/ }));
+  await user.click(within(sidebar).getByRole("option", { name: /\[CYC-301\] Dev/ }));
+  await user.click(within(sidebar).getByRole("option", { name: /Quick scratch/ }));
+
+  const treeClicks = named("track")
+    .filter(([, event]) => event === "session_tree_clicked")
+    .map(([, , props]) => props);
+  expect(treeClicks).toEqual([
+    { target: "project_chat" },
+    { target: "ticket_chat" },
+    { target: "run_records" },
+    { target: "other" },
+  ]);
+});

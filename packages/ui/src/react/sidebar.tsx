@@ -1,6 +1,12 @@
 import { Button } from "@ui-sdk/react/button";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@ui-sdk/react/menu";
-import type { LocationConfig, LocationStatus, LoopProjectInfo, SessionSummary } from "../api.ts";
+import type {
+  LocationConfig,
+  LocationStatus,
+  LoopProjectInfo,
+  SessionOrigin,
+  SessionSummary,
+} from "../api.ts";
 import type { SessionTree } from "../session-tree.ts";
 import type { Elsewhere, SessionList, Workspace } from "../sessions.ts";
 import { useI18n } from "./i18n.tsx";
@@ -50,6 +56,7 @@ export type SessionsNavProps = {
   showArchived: boolean;
   pinned: ReadonlySet<string>;
   onSelectSession: (session: SessionSummary) => void;
+  onNewTreeSession?: ((origin: SessionOrigin | undefined) => void) | undefined;
   onSessionAction: (session: SessionSummary, action: RowAction) => void;
   onConnectLocation: (locationId: string) => void;
   onToggleArchived: () => void;
@@ -231,7 +238,9 @@ export function SessionsNav(props: SessionsNavProps) {
             selected={props.selected}
             away={props.away}
             pinned={props.pinned}
+            canCreate={connected.length > 0}
             onSelect={props.onSelectSession}
+            onNewSession={props.onNewTreeSession}
             onShowAll={props.onShowAll}
             onAction={props.onSessionAction}
           />

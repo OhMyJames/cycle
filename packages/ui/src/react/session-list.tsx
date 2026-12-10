@@ -1,3 +1,4 @@
+import type { EventProps } from "@cycle/analytics/events";
 import { Button } from "@ui-sdk/react/button";
 import { Listbox, ListboxGroup, ListboxGroupLabel, ListboxItem } from "@ui-sdk/react/listbox";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu";
@@ -9,11 +10,11 @@ import {
   useRef,
   useState,
 } from "react";
-import type { SessionSummary } from "../api.ts";
+import type { SessionOrigin, SessionSummary } from "../api.ts";
 import type { SessionTree, TicketGroupKind, TreeGroupCounts } from "../session-tree.ts";
 import { markOf, type SessionGroup, type SessionList, sessionKey } from "../sessions.ts";
 import { useI18n } from "./i18n.tsx";
-import { ChevronRightIcon, DraftIcon, MoreIcon, PinIcon, UnpinIcon } from "./icons.tsx";
+import { ChevronRightIcon, DraftIcon, MoreIcon, PinIcon, PlusIcon, UnpinIcon } from "./icons.tsx";
 import { RenameField, RenameProblem, useRename } from "./rename-field.tsx";
 import { SessionAgent } from "./session-agent.tsx";
 import { COPY_VALUES, SessionCopyMenu } from "./session-copy-menu.tsx";
@@ -365,12 +366,16 @@ function TreeToggle({
   );
 }
 
+type TreeClickTarget = EventProps<"session_tree_clicked">["target"];
+
 export function SessionTreeView({
   tree,
   selected,
   away,
   pinned,
+  canCreate = true,
   onSelect,
+  onNewSession,
   onShowAll,
   onAction,
 }: {
@@ -378,26 +383,32 @@ export function SessionTreeView({
   selected: string | undefined;
   away: ReadonlyMap<string, Away>;
   pinned: ReadonlySet<string>;
+  canCreate?: boolean | undefined;
   onSelect: (session: SessionSummary) => void;
+  onNewSession?: ((origin: SessionOrigin | undefined) => void) | undefined;
   onShowAll: () => void;
   onAction: (session: SessionSummary, action: RowAction) => void;
 }) {
   const { t } = useI18n();
+  const store = useAppStore();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const isCollapsed = (key: string, defaultValue: boolean) => collapsed[key] ?? defaultValue;
   const toggle = (key: string, defaultValue: boolean) =>
     setCollapsed((prev) => ({ ...prev, [key]: !(prev[key] ?? defaultValue) }));
 
   const byKey = useMemo(() => {
-    const map = new Map<string, SessionSummary>();
-    for (const s of tree.projectChats.sessions) map.set(sessionKey(s), s);
+    const map = new Map<string, { session: SessionSummary; target: TreeClickTarget }>();
+    for (const s of tree.projectChats.sessions)
+      map.set(sessionKey(s), { session: s, target: "project_chat" });
     for (const group of tree.ticketGroups) {
       for (const ticket of group.tickets) {
-        for (const s of ticket.sessions) map.set(sessionKey(s), s);
-        for (const s of ticket.executionRecords.sessions) map.set(sessionKey(s), s);
+        for (const s of ticket.sessions)
+          map.set(sessionKey(s), { session: s, target: "ticket_chat" });
+        for (const s of ticket.executionRecords.sessions)
+          map.set(sessionKey(s), { session: s, target: "run_records" });
       }
     }
-    for (const s of tree.other.list.order) map.set(sessionKey(s), s);
+    for (const s of tree.other.list.order) map.set(sessionKey(s), { session: s, target: "other" });
     return map;
   }, [tree]);
 
@@ -412,6 +423,20 @@ export function SessionTreeView({
     />
   );
 
+  const renderNewButton = (label: string, origin: SessionOrigin | undefined) =>
+    onNewSession !== undefined ? (
+      <Tip label={label}>
+        <Button
+          data-variant="ghost"
+          data-kind="tree-action"
+          disabled={!canCreate}
+          onClick={() => onNewSession(origin)}
+        >
+          <PlusIcon size={12} />
+        </Button>
+      </Tip>
+    ) : null;
+
   const otherCollapsed = isCollapsed("other", false);
 
   return (
@@ -422,11 +447,20 @@ export function SessionTreeView({
         value={selected ?? null}
         onValueChange={(next) => {
           const chosen = next !== null ? byKey.get(next) : undefined;
-          if (chosen !== undefined) onSelect(chosen);
+          if (chosen !== undefined) {
+            store.track("session_tree_clicked", { target: chosen.target });
+            onSelect(chosen.session);
+          }
         }}
       >
         <div data-slot="tree-section" data-kind="project-chat">
-          <div data-slot="tree-section-label">{t("sessions.tree.projectChat")}</div>
+          <div data-slot="tree-row" data-level="section">
+            <div data-slot="tree-section-label">{t("sessions.tree.projectChat")}</div>
+            {renderNewButton(t("sessions.tree.newProjectChat"), {
+              kind: "project_chat",
+              project: tree.projectKey,
+            })}
+          </div>
           {tree.projectChats.sessions.map(renderRow)}
         </div>
 
@@ -464,18 +498,28 @@ export function SessionTreeView({
                         : ticket.identifier;
                     return (
                       <div key={ticket.identifier} data-slot="tree-ticket">
-                        <TreeToggle
-                          level="ticket"
-                          expanded={!ticketCollapsed}
-                          counts={ticket.counts}
-                          title={ticketFullTitle}
-                          onToggle={() => toggle(ticketKey, false)}
-                        >
-                          <span data-slot="tree-ticket-id">{ticket.identifier}</span>
-                          {ticket.title !== "" ? (
-                            <span data-slot="tree-ticket-title">{ticket.title}</span>
-                          ) : null}
-                        </TreeToggle>
+                        <div data-slot="tree-row" data-level="ticket">
+                          <TreeToggle
+                            level="ticket"
+                            expanded={!ticketCollapsed}
+                            counts={ticket.counts}
+                            title={ticketFullTitle}
+                            onToggle={() => toggle(ticketKey, false)}
+                          >
+                            <span data-slot="tree-ticket-id">{ticket.identifier}</span>
+                            {ticket.title !== "" ? (
+                              <span data-slot="tree-ticket-title">{ticket.title}</span>
+                            ) : null}
+                          </TreeToggle>
+                          {renderNewButton(
+                            t("sessions.tree.newTicketChat", { id: ticket.identifier }),
+                            {
+                              kind: "ticket_chat",
+                              project: tree.projectKey,
+                              ticket: ticket.identifier,
+                            },
+                          )}
+                        </div>
                         {ticketCollapsed ? null : (
                           <div data-slot="tree-children" data-level="ticket">
                             {ticket.sessions.map(renderRow)}
@@ -512,14 +556,17 @@ export function SessionTreeView({
         })}
 
         <div data-slot="tree-section" data-kind="other">
-          <TreeToggle
-            level="group"
-            expanded={!otherCollapsed}
-            counts={tree.other.counts}
-            onToggle={() => toggle("other", false)}
-          >
-            <span data-slot="tree-label">{t("sessions.tree.other")}</span>
-          </TreeToggle>
+          <div data-slot="tree-row" data-level="group">
+            <TreeToggle
+              level="group"
+              expanded={!otherCollapsed}
+              counts={tree.other.counts}
+              onToggle={() => toggle("other", false)}
+            >
+              <span data-slot="tree-label">{t("sessions.tree.other")}</span>
+            </TreeToggle>
+            {renderNewButton(t("sessions.tree.newOtherSession"), undefined)}
+          </div>
           {otherCollapsed ? null : (
             <div data-slot="tree-other-groups">
               {tree.other.list.groups.map((group) => (

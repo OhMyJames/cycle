@@ -688,6 +688,9 @@ export const enUS = {
   "sessions.tree.group.done": "Done",
   "sessions.tree.executionRecords": "Execution records",
   "sessions.tree.other": "Other",
+  "sessions.tree.newProjectChat": "New project chat",
+  "sessions.tree.newTicketChat": "New session for {id}",
+  "sessions.tree.newOtherSession": "New session in Other",
   "sessions.tree.needsYouCount": {
     one: "{count} needs you",
     other: "{count} needs you",
