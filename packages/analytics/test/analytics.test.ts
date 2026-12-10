@@ -842,7 +842,8 @@ describe("CYC-649 project chat and agent ticket analytics", () => {
     }
     analytics.track("loop_agent_ticket_written", { action: "create", result: "ok", count: 1 });
     analytics.track("loop_agent_ticket_written", { action: "update", result: "failed", count: 1 });
-    expect(sent).toHaveLength(12);
+    analytics.track("panel_opened", { panel: "project_chat", via: "click" });
+    expect(sent).toHaveLength(13);
     expect(
       analytics.trackUnchecked("loop_project_chat_opened", {
         result: "created",
@@ -859,6 +860,6 @@ describe("CYC-649 project chat and agent ticket analytics", () => {
         key: "CYC-1",
       }),
     ).toBe(false);
-    expect(sent).toHaveLength(12);
+    expect(sent).toHaveLength(13);
   });
 });

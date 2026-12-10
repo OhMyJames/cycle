@@ -1,5 +1,6 @@
 import { Button } from "@ui-sdk/react/button";
 import { useEffect, useMemo, useState } from "react";
+import type { LoopProjectChatFailure } from "../api.ts";
 import { contextOf } from "../model/conversation.ts";
 import { viewKey } from "../store/index.ts";
 import { PendingRequest } from "./app-main.tsx";
@@ -23,13 +24,21 @@ import { Tip } from "./tip.tsx";
 export function LoopSessionPanel({
   locationId,
   sessionId,
+  title: titleOverride,
+  closeLabel,
+  allowMissingSession = false,
   onClose,
   onOpenFull,
+  onOpenTicket,
 }: {
   locationId: string;
   sessionId: string;
+  title?: string | undefined;
+  closeLabel?: string | undefined;
+  allowMissingSession?: boolean | undefined;
   onClose: () => void;
   onOpenFull: () => void;
+  onOpenTicket?: ((projectKey: string, ticketKey: string) => void) | undefined;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -54,7 +63,7 @@ export function LoopSessionPanel({
 
   useEffect(() => {
     void retryCount;
-    if (!connected || !hasSession) return;
+    if (!connected || (!hasSession && !allowMissingSession)) return;
     setLoadFailed(false);
     let live = true;
     void store.openSessionView(locationId, sessionId).then((ok) => {
@@ -63,7 +72,7 @@ export function LoopSessionPanel({
     return () => {
       live = false;
     };
-  }, [connected, hasSession, store, locationId, sessionId, retryCount]);
+  }, [connected, hasSession, allowMissingSession, store, locationId, sessionId, retryCount]);
 
   const sessionSchema = useMemo(
     () =>
@@ -90,7 +99,8 @@ export function LoopSessionPanel({
     [locationId, sessionId],
   );
   const target = useMemo(() => ({ locationId, sessionId }), [locationId, sessionId]);
-  const title = session ? sessionTitle(session) : t("loop.timeline.sessionPanel");
+  const title =
+    titleOverride ?? (session ? sessionTitle(session) : t("loop.timeline.sessionPanel"));
   const mark =
     activity === "requires_action" ? "needs-you" : activity !== "idle" ? "running" : undefined;
 
@@ -116,7 +126,11 @@ export function LoopSessionPanel({
               </Button>
             </Tip>
           ) : null}
-          <Tip label={t("loop.timeline.closeSession")} shortcut={ESCAPE_SHORTCUT} side="bottom">
+          <Tip
+            label={closeLabel ?? t("loop.timeline.closeSession")}
+            shortcut={ESCAPE_SHORTCUT}
+            side="bottom"
+          >
             <Button data-variant="ghost" data-kind="panel-toggle" onClick={onClose}>
               <CloseIcon />
             </Button>
@@ -142,6 +156,7 @@ export function LoopSessionPanel({
             conversation={view.conversation}
             loading={view.loading}
             awaitingApproval={activity === "requires_action"}
+            onOpenTicket={onOpenTicket}
           />
           <PendingRequest
             permissions={view.permissions}
@@ -173,7 +188,7 @@ export function LoopSessionPanel({
         </>
       ) : (
         <div data-slot="loop-session-panel-state">
-          {session === undefined ? (
+          {session === undefined && !allowMissingSession ? (
             <StateBlock tone="empty" title={t("loop.run.sessionMissing")} />
           ) : !connected ? (
             <StateBlock
@@ -196,5 +211,84 @@ export function LoopSessionPanel({
         </div>
       )}
     </SessionScopeProvider>
+  );
+}
+
+export type ProjectChatPanelState =
+  | { kind: "loading" }
+  | { kind: "ready"; locationId: string; sessionId: string }
+  | {
+      kind: "failed";
+      reason: LoopProjectChatFailure;
+      orphan?: { locationId: string; sessionId: string } | undefined;
+    };
+
+export function LoopProjectChatPanel({
+  state,
+  onClose,
+  onRetry,
+  onOpenOrphan,
+  onOpenFull,
+  onOpenTicket,
+}: {
+  state: ProjectChatPanelState;
+  onClose: () => void;
+  onRetry: () => void;
+  onOpenOrphan: (locationId: string, sessionId: string) => void;
+  onOpenFull: (locationId: string, sessionId: string) => void;
+  onOpenTicket: (projectKey: string, ticketKey: string) => void;
+}) {
+  const { t } = useI18n();
+  if (state.kind === "ready") {
+    return (
+      <LoopSessionPanel
+        locationId={state.locationId}
+        sessionId={state.sessionId}
+        title={t("loop.projectChat.title")}
+        closeLabel={t("loop.projectChat.close")}
+        allowMissingSession
+        onClose={onClose}
+        onOpenFull={() => onOpenFull(state.locationId, state.sessionId)}
+        onOpenTicket={onOpenTicket}
+      />
+    );
+  }
+  const orphan = state.kind === "failed" ? state.orphan : undefined;
+  return (
+    <>
+      <header data-slot="loop-session-panel-head">
+        <div data-slot="loop-session-panel-heading">
+          <h2 data-slot="loop-session-panel-title" title={t("loop.projectChat.title")}>
+            {t("loop.projectChat.title")}
+          </h2>
+        </div>
+        <div data-slot="row">
+          <Tip label={t("loop.projectChat.close")} shortcut={ESCAPE_SHORTCUT} side="bottom">
+            <Button data-variant="ghost" data-kind="panel-toggle" onClick={onClose}>
+              <CloseIcon />
+            </Button>
+          </Tip>
+        </div>
+      </header>
+      <div data-slot="loop-session-panel-state">
+        {state.kind === "loading" ? (
+          <StateBlock tone="loading" title={t("loop.projectChat.opening")} />
+        ) : (
+          <StateBlock
+            tone="error"
+            title={t("loop.projectChat.failedTitle")}
+            body={t(`loop.chat.fail.${state.reason}`)}
+            action={
+              orphan !== undefined
+                ? {
+                    label: t("loop.chat.openMade"),
+                    onAction: () => onOpenOrphan(orphan.locationId, orphan.sessionId),
+                  }
+                : { label: t("loop.projectChat.retry"), onAction: onRetry }
+            }
+          />
+        )}
+      </div>
+    </>
   );
 }

@@ -18,6 +18,7 @@ const panel = z.enum([
   "trust",
   "connectors",
   "loop",
+  "project_chat",
 ]);
 const settingsSection = z.enum([
   "general",
