@@ -121,13 +121,15 @@ export type AgentOverrides = {
 export const sessionAgent = (
   config: { roles: Roles } & AgentOverrides,
   role: SessionRole,
+  ticketAgent?: string | null,
 ): { agent: string; model?: string; effort?: string; plugins?: string[] } => {
   const [{ group }, { agent: own, plugins }] = [ROLES[role], config.roles[role]];
-  const agent = config[`${group}Agent`] ?? own.harness;
+  const useTicket = group === "dev" && ticketAgent != null && ticketAgent !== "";
+  const agent = useTicket ? ticketAgent : (config[`${group}Agent`] ?? own.harness);
   const entry = agent !== "harness" && Object.hasOwn(own, agent) ? own[agent] : undefined;
   const mine = typeof entry === "object" ? entry : undefined;
-  const model = config[`${group}Model`] ?? mine?.model;
-  const effort = config[`${group}Effort`] ?? mine?.effort;
+  const model = useTicket ? mine?.model : (config[`${group}Model`] ?? mine?.model);
+  const effort = useTicket ? mine?.effort : (config[`${group}Effort`] ?? mine?.effort);
 
   return {
     agent,
