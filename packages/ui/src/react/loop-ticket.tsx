@@ -1376,10 +1376,19 @@ export function TicketDrawer({
       ? t("loop.agent.projectDefault")
       : ((availableAgents ?? []).find((a) => a.id === currentAgent)?.name ?? currentAgent);
   const agentErrorText = (reason: LoopTicketAgentFailure, message?: string): string => {
-    if (message !== undefined && message.trim() !== "") return message;
     if (reason === "not_allowed" || reason === "agent_unavailable" || reason === "unsupported")
       return t(`loop.agent.fail.${reason}`);
-    return t(`loop.fail.${reason}`);
+    if (
+      reason === "no_server" ||
+      reason === "offline" ||
+      reason === "forbidden" ||
+      reason === "conflict" ||
+      reason === "not_found" ||
+      reason === "refused"
+    )
+      return t(`loop.fail.${reason}`);
+    if (message !== undefined && message.trim() !== "") return message;
+    return t("loop.fail.refused");
   };
   const changeAgent = async (next: string) => {
     if (loaded === undefined || !canEditAgent || agentSaving) return;
