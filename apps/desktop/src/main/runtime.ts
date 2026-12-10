@@ -237,6 +237,21 @@ export class Runtime {
         pluginsChanged: (agentId) => this.emit({ type: "plugins", locationId, agentId }),
         planUsage: (agent, usage) => this.emit({ type: "plan-usage", locationId, agent, usage }),
         docChanged: (d) => this.emit({ type: "doc-changed", locationId, ...d }),
+        ticketChanged: (change) => {
+          this.options.track?.("loop_agent_ticket_written", {
+            action: change.kind === "created" ? "create" : "update",
+            result: "ok",
+            count: 1,
+          });
+          this.emit({ type: "loop-ticket-changed", locationId, change });
+        },
+        ticketWriteFailed: (failed) => {
+          this.options.track?.("loop_agent_ticket_written", {
+            action: failed.action,
+            result: "failed",
+            count: 1,
+          });
+        },
         terminalsChanged: (sessionId, terminals) =>
           this.emit({ type: "terminals", locationId, sessionId, terminals }),
         terminalOutput: (o) => this.emit({ type: "terminal-output", locationId, ...o }),

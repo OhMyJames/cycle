@@ -57,7 +57,10 @@ export const notifyAttention = (deps: AttentionDeps): AttentionSink => ({
     const t = deps.translator().t;
     if (list.length >= MERGE_AT) {
       const loops = list.filter(isLoop);
-      const target = loops.find((n) => n.session.origin?.project && n.session.origin.run);
+      const target = loops.find(
+        (n) =>
+          n.session.origin?.kind === "loop" && n.session.origin.project && n.session.origin.run,
+      );
       for (const n of list) shown.dismiss(keyOf(n));
       summarized = new Set(list.map(keyOf));
       shown.show(
@@ -69,7 +72,7 @@ export const notifyAttention = (deps: AttentionDeps): AttentionSink => ({
         }),
         () => {
           const o = target?.session.origin;
-          if (loops.length * 2 > list.length && o?.project && o.run)
+          if (loops.length * 2 > list.length && o?.kind === "loop" && o.project && o.run)
             deps.emit({ type: "open-loop-ticket", projectKey: o.project, identifier: o.run });
         },
       );

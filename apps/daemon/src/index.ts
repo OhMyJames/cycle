@@ -7,11 +7,13 @@ export {
 } from "@cycle/harness";
 export * from "./agent-link.ts";
 export * from "./builtin-plugins.ts";
+export * from "./connectors/cloud-tickets-store.ts";
 export * from "./connectors/gateway.ts";
 export * from "./connectors/oauth.ts";
 export * from "./connectors/service.ts";
 export * from "./connectors/stdio-bridge.ts";
 export * from "./connectors/store.ts";
+export * from "./connectors/tickets-mcp.ts";
 export * from "./daemon.ts";
 export * from "./data-dir.ts";
 export * from "./db.ts";

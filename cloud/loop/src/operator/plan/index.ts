@@ -123,6 +123,7 @@ type TurnOpts = {
   fresh?: string;
   saveSession: (id: string) => Promise<void>;
   who: string;
+  ticketNumber?: number;
 };
 
 export class PlanFlow {
@@ -138,12 +139,19 @@ export class PlanFlow {
   #tracker = (): T.PlanningTracker =>
     planningTracker(this.#d.tracker, { ...this.#d.config, planning: this.#planning() });
   #rules = (): Pl.CandidateRules => ({ ...this.#d.config, planning: this.#planning() });
-  #createSession(key: string, role: T.SessionRole, title: string, wtName: string) {
-    const { config: c, sessions } = this.#d;
+  #createSession(
+    key: string,
+    role: T.SessionRole,
+    title: string,
+    wtName: string,
+    ticketNumber?: number,
+  ) {
+    const { config: c, sessions, store } = this.#d;
+    const ticketAgent = ticketNumber !== undefined ? store.ticketAgent(ticketNumber) : null;
     return sessions.create({
       role,
       run: key,
-      ...sessionAgent(c, role),
+      ...sessionAgent(c, role, ticketAgent),
       title,
       cwd: c.repoRoot,
       worktree: { base: c.baseRef, name: wtName, detach: true },
@@ -678,7 +686,8 @@ export class PlanFlow {
     const { config, store } = this.#d;
     const fresh = s.fresh ?? s.prompt;
     const create = async () => {
-      const id = (await this.#createSession(ctx.key, role, s.title, basename(wt))).sessionId;
+      const id = (await this.#createSession(ctx.key, role, s.title, basename(wt), s.ticketNumber))
+        .sessionId;
       await s.saveSession(id);
       return id;
     };
@@ -821,6 +830,7 @@ export class PlanFlow {
       fresh,
       saveSession: (id) => save({ shapeSessionId: id }),
       who: "加工",
+      ticketNumber: item.number,
     });
     const output = Pl.parseShape(res.text);
     const paths = Pl.collectShapeTestPaths(output);
@@ -875,6 +885,7 @@ export class PlanFlow {
         prompt,
         saveSession,
         who: "规划 QA",
+        ticketNumber: item.number,
       }).catch((e) => {
         if (e instanceof F.Blocked && !(e instanceof Tampered)) {
           last = e.message;

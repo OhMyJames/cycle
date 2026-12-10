@@ -12,7 +12,9 @@ import { type HostExtensionBundle, hostExtensions } from "./builtin-plugins.ts";
 import { Clients } from "./clients.ts";
 import { CloudDocumentStore, type DocumentProjectEntry } from "./cloud-document-store.ts";
 import * as cfg from "./config.ts";
+import { CloudTicketsStore } from "./connectors/cloud-tickets-store.ts";
 import { ConnectorService } from "./connectors/service.ts";
+import type { TicketsStore } from "./connectors/tickets-mcp.ts";
 import { blobsDir } from "./data-dir.ts";
 import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
 import { Docs } from "./docs.ts";
@@ -65,6 +67,7 @@ export type DaemonOptions = {
   connectors?: ConnectorService;
   documentStore?: DocumentStore;
   documentProjectKey?: string;
+  ticketsStore?: TicketsStore;
   executor?: boolean;
   log?: Logger;
   terminals?: Omit<term.TerminalsOptions, "onChanged" | "log">;
@@ -236,6 +239,13 @@ export class Daemon {
     this.#modelProviders = modelProviders;
     this.#gateway = gateway;
     if (opts.executor !== true) {
+      if (opts.ticketsStore) {
+        connectors.useTickets({
+          store: opts.ticketsStore,
+          onChange: (ev) => this.#onTicketChanged(ev),
+          onWriteFailed: (ev) => this.#clients.broadcast(P.TICKET_WRITE_FAILED, ev),
+        });
+      }
       if (opts.documentStore) {
         this.#documentStore = opts.documentStore;
         connectors.useDocuments({
@@ -245,6 +255,7 @@ export class Daemon {
       } else {
         const getBaseUrl = () => this.#gateway.readCredential().then((c) => c?.baseUrl);
         const getToken = () => this.#gateway.readCredential().then((c) => c?.token);
+        const getActor = () => this.#gateway.readCredential().then((c) => c?.email ?? c?.userId);
         const fallbackProjectKey = opts.documentProjectKey?.trim() || undefined;
         const projectResolver = new DocumentProjectResolver({
           baseUrl: getBaseUrl,
@@ -254,6 +265,31 @@ export class Daemon {
           trusts: (repo) => this.#trust.of(repo).trusted === true,
           ...(fallbackProjectKey ? { fallbackProjectKey } : {}),
         });
+        const cloudTicketsStore = opts.ticketsStore
+          ? undefined
+          : new CloudTicketsStore({
+              baseUrl: getBaseUrl,
+              getToken,
+              getActor,
+              projectResolver,
+              resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
+              resolveSessionProject: (sessionId) => {
+                const origin = this.#index.get(sessionId)?.origin;
+                return origin?.kind === "project_chat" ? origin.project : undefined;
+              },
+            });
+        const cloudTicketsHost: Parameters<ConnectorService["useTickets"]>[0] = cloudTicketsStore
+          ? {
+              store: cloudTicketsStore,
+              onChange: (ev) => this.#onTicketChanged(ev),
+              onWriteFailed: (ev) => this.#clients.broadcast(P.TICKET_WRITE_FAILED, ev),
+              canExposeFallback: fallbackProjectKey !== undefined,
+              canExpose: async (sessionId, cwd) => {
+                const outcome = await cloudTicketsStore.resolveOutcomeForSession(sessionId, cwd);
+                return outcome.status === "resolved";
+              },
+            }
+          : undefined;
         const DOCUMENT_PROJECTS_NS = "document_projects";
         const cloudStore = new CloudDocumentStore({
           baseUrl: getBaseUrl,
@@ -341,6 +377,7 @@ export class Daemon {
         const syncCloudDocs = (cred: StoredGatewayCredential | undefined) => {
           this.#documentStore = cred || opts.documentProjectKey ? cloudStore : undefined;
           connectors.useDocuments(cred ? cloudHost : undefined);
+          if (cloudTicketsHost) connectors.useTickets(cred ? cloudTicketsHost : undefined);
         };
         syncCloudDocs(initialGatewayCredential);
         this.#unsubGatewayDocs = gateway.onChange((_ev, next) => {
@@ -1612,6 +1649,21 @@ export class Daemon {
       });
     }
     this.#clients.broadcast(P.DOCUMENT_CHANGED, ev);
+  }
+
+  async #onTicketChanged(ev: P.TicketChanged): Promise<void> {
+    const s = await this.#session(ev.sessionId).catch(() => undefined);
+    if (s) {
+      const { sessionId: _sid, ...record } = ev;
+      await this.#write(s, {
+        kind: "update",
+        data: {
+          sessionUpdate: P.TICKET_CHANGED,
+          ...record,
+        },
+      });
+    }
+    this.#clients.broadcast(P.TICKET_CHANGED, ev);
   }
 
   async #write(s: sess.Session, rec: NewRecord): Promise<boolean> {

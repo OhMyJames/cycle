@@ -1,5 +1,5 @@
 import { type CommandLabel } from "./command-label.ts";
-import type { AgentItem, CompactionItem, Conversation, DocumentCardItem, Item, NoticeItem, PlanItem, StopReason, ThoughtItem, ToolItem, UserItem } from "./conversation.ts";
+import type { AgentItem, CompactionItem, Conversation, DocumentCardItem, Item, NoticeItem, PlanItem, StopReason, ThoughtItem, TicketCardItem, ToolItem, UserItem } from "./conversation.ts";
 import { type Review } from "./review.ts";
 export type Activity = "run" | "read" | "edit" | "search" | "list" | "fetch" | "advise" | "other";
 export declare const commandOf: (tool: ToolItem) => string | undefined;
@@ -36,6 +36,9 @@ export type LaidBlock = {
 } | {
     kind: "document-card";
     item: DocumentCardItem;
+} | {
+    kind: "ticket-card";
+    item: TicketCardItem;
 } | {
     kind: "work";
     tools: readonly ToolItem[];

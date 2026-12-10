@@ -10,6 +10,7 @@ import type {
   PlanItem,
   StopReason,
   ThoughtItem,
+  TicketCardItem,
   ToolItem,
   UserItem,
 } from "./conversation.ts";
@@ -107,6 +108,7 @@ export type LaidBlock = { key: string; turn: number; startsTurn: boolean } & (
   | { kind: "notice"; item: NoticeItem }
   | { kind: "compaction"; item: CompactionItem }
   | { kind: "document-card"; item: DocumentCardItem }
+  | { kind: "ticket-card"; item: TicketCardItem }
   | { kind: "work"; tools: readonly ToolItem[] }
   | { kind: "subagent"; tool: ToolItem }
   | { kind: "review"; tool: ToolItem; review: Review }
@@ -426,7 +428,13 @@ const folded = (turn: readonly LaidBlock[]): LaidBlock[] => {
   };
   turn.forEach((block, at) => {
     const running = block.kind === "subagent" && block.tool.subagent?.state === "running";
-    if (at >= reply || block.kind === "user" || block.kind === "document-card" || running) {
+    if (
+      at >= reply ||
+      block.kind === "user" ||
+      block.kind === "document-card" ||
+      block.kind === "ticket-card" ||
+      running
+    ) {
       close(block);
       out.push(block);
     } else run.push(block);

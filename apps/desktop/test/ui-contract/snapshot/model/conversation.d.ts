@@ -110,7 +110,22 @@ export type DocumentCardItem = InTurn & {
     version: number;
     change: "created" | "updated";
 };
-export type Item = UserItem | AgentItem | ThoughtItem | ToolItem | PlanItem | NoticeItem | CompactionItem | DocumentCardItem;
+export type TicketChangeField = "title" | "body" | "priority" | "type";
+export type TicketCardItem = InTurn & {
+    kind: "ticket-card";
+    id: string;
+    project: string;
+    ticketKey: string;
+    title: string;
+    previousTitle?: string;
+    changedFields: TicketChangeField[];
+    change: "created" | "updated";
+    ticketType?: string;
+    priority?: string | null;
+    previousPriority?: string | null;
+    updatedAt?: string | null;
+};
+export type Item = UserItem | AgentItem | ThoughtItem | ToolItem | PlanItem | NoticeItem | CompactionItem | DocumentCardItem | TicketCardItem;
 export type Status = "idle" | "running" | "requires_action";
 export type StopReason = {
     stopReason: string;

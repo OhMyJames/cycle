@@ -202,6 +202,8 @@ export class AppStore extends StoreBase {
         return this.#loop.setRuns(e.runs);
       case "loop-activity":
         return this.#loop.noteActivity(e.projectKeys);
+      case "loop-ticket-changed":
+        return this.#loop.noteTicketChanged(e.change);
       case "open-loop-ticket":
         return this.#loop.requestTicket(e.projectKey, e.identifier);
       case "session-gone":
@@ -360,7 +362,9 @@ export class AppStore extends StoreBase {
   createLoopTicket = this.#loop.createTicket;
   updateLoopTicket = this.#loop.updateTicket;
   saveLoopTicketSteps = this.#loop.saveTicketSteps;
+  setLoopTicketAgent = this.#loop.setTicketAgent;
   chatAboutLoopTicket = this.#loop.chat;
+  openLoopProjectChat = this.#loop.openProjectChat;
   loadLoopNotices = this.#loop.loadNotices;
   dismissLoopNotices = this.#loop.dismissNotices;
   loadLoopStats = this.#loop.loadStats;

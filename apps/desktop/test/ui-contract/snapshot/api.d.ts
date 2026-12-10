@@ -169,6 +169,9 @@ export type SessionOrigin = {
     project?: string;
     run?: string;
     role?: SessionOriginRole;
+} | {
+    kind: "project_chat";
+    project: string;
 };
 export type WorktreeSummary = {
     root: string;
@@ -910,6 +913,10 @@ export type AppEvent = {
 } | {
     type: "loop-activity";
     projectKeys: string[];
+} | {
+    type: "loop-ticket-changed";
+    locationId: string;
+    change: LoopTicketChangeEvent;
 };
 export type AnalyticsStatus = {
     available: boolean;
@@ -946,6 +953,7 @@ export type NewSession = {
     worktree?: {
         base?: string;
     };
+    origin?: SessionOrigin;
 };
 export type SendVia = "enter" | "shortcut" | "button";
 export type AppApi = {
@@ -1155,12 +1163,14 @@ export type AppApi = {
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
     loopDismissNotices(projectKey: string, target: LoopDismissNoticesTarget): Promise<LoopDismissNoticesResult>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
+    loopProjectChat(projectKey: string, agent?: string): Promise<LoopProjectChatResult>;
     loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
     loopCreateTicket(projectKey: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult>;
     loopUpdateTicket(projectKey: string, identifier: string, input: LoopUpdateTicketInput): Promise<LoopUpdateTicketResult>;
     loopSaveTicketSteps(projectKey: string, identifier: string, input: LoopSaveTicketStepsInput): Promise<LoopSaveTicketStepsResult>;
+    loopSetTicketAgent(projectKey: string, identifier: string, agent: string | null): Promise<LoopSetTicketAgentResult>;
 };
 export type LoopProjectInfo = {
     name: string;
@@ -1204,6 +1214,7 @@ export type LoopTicket = {
     chat?: LoopTicketChat;
     statusSince?: string | null;
     eligibility?: LoopTicketEligibility;
+    agent?: string | null;
 };
 export type LoopTicketChat = "new" | "watch" | "none";
 export type LoopEligibilityReasonCode = "unsupported_type" | "has_subtasks" | "blocked_by_issue" | "missing_description" | "missing_sections" | "missing_criteria" | "too_many_criteria" | "invalid_verify" | "conclusion_written" | "full_flow_docs" | "unknown";
@@ -1290,6 +1301,32 @@ export type LoopChatResult = {
     reason: LoopChatFailure;
     sessionId?: string;
     locationId?: string;
+};
+export type LoopProjectChatFailure = "no_agent" | "needs_model" | "no_server" | "offline" | "refused" | "failed" | "no_folder" | "auth_required";
+export type LoopProjectChatResult = {
+    kind: "started";
+    locationId: string;
+    sessionId: string;
+    created: boolean;
+} | {
+    kind: "failed";
+    reason: LoopProjectChatFailure;
+    sessionId?: string;
+    locationId?: string;
+};
+export type LoopTicketChangeField = "title" | "body" | "priority" | "type";
+export type LoopTicketChangeEvent = {
+    sessionId: string;
+    kind: "created" | "updated";
+    project: string;
+    key: string;
+    title: string;
+    previousTitle?: string | undefined;
+    changedFields: LoopTicketChangeField[];
+    type?: LoopTicketType | undefined;
+    priority?: LoopTicketPriority | null | undefined;
+    previousPriority?: LoopTicketPriority | null | undefined;
+    updatedAt?: string | null | undefined;
 };
 export type LoopAction = "approve" | "return" | "to_backlog" | "to_todo";
 export type LoopActFailure = "unconfirmed" | "no_server" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "invalid_verify" | "offline" | "refused";
@@ -1379,6 +1416,20 @@ export type LoopSaveTicketStepsResult = {
     kind: "failed";
     reason: LoopTicketWriteFailure;
 };
+export type LoopAgentOption = {
+    id: string;
+    name: string;
+};
+export type LoopTicketAgentFailure = "no_server" | "offline" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "agent_unavailable" | "refused" | "unsupported";
+export type LoopSetTicketAgentResult = {
+    kind: "ok";
+    identifier: string;
+    agent: string | null;
+} | {
+    kind: "failed";
+    reason: LoopTicketAgentFailure;
+    message?: string;
+};
 export type LoopNoticeKind = "permission" | "blocked" | "review" | "stuck" | "intent_stuck" | "supervisor" | "operator";
 export type LoopNotice = {
     id: string;
@@ -1430,6 +1481,8 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     links: string[];
     graph?: LoopGraph;
     updatedAt?: string | null;
+    agent?: string | null;
+    availableAgents?: LoopAgentOption[];
 };
 export type LoopTicketAnswer = {
     kind: "ok";

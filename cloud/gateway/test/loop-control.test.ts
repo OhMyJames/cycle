@@ -1294,9 +1294,13 @@ describe("review fixes (CYC-610)", () => {
     }
   });
 
-  test("injectVerifiedActor covers loop/tickets/create and loop/tickets/update", () => {
+  test("injectVerifiedActor covers loop/tickets/create, loop/tickets/update, and loop/ticket/agent/set", () => {
     const user = { name: "Alice Chen", email: "alice@example.com" };
-    for (const method of [LoopProtocol.LOOP_TICKETS_CREATE, LoopProtocol.LOOP_TICKETS_UPDATE]) {
+    for (const method of [
+      LoopProtocol.LOOP_TICKETS_CREATE,
+      LoopProtocol.LOOP_TICKETS_UPDATE,
+      LoopProtocol.LOOP_TICKET_AGENT_SET,
+    ]) {
       expect(
         injectVerifiedActor(
           method,
