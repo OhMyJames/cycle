@@ -831,6 +831,8 @@ export function Board({
   locationId,
   answer,
   openIdentifier,
+  projectChatOpen = false,
+  onToggleProjectChat,
   onOpen,
   onOpenConsole,
   onBack,
@@ -840,6 +842,8 @@ export function Board({
   locationId?: string | undefined;
   answer: LoopBoardAnswer | "loading" | undefined;
   openIdentifier: string | undefined;
+  projectChatOpen?: boolean | undefined;
+  onToggleProjectChat?: (() => void) | undefined;
   onOpen: (identifier: string) => void;
   onOpenConsole?: (() => void) | undefined;
   onBack: () => void;
@@ -1158,6 +1162,18 @@ export function Board({
               }}
             >
               {t(allGroupsOpen ? "loop.lanes.collapse" : "loop.lanes.expand")}
+            </Button>
+          ) : null}
+          {onToggleProjectChat !== undefined ? (
+            <Button
+              data-variant="outline"
+              data-kind="loop-project-chat"
+              data-active={projectChatOpen ? "" : undefined}
+              aria-pressed={projectChatOpen}
+              onClick={onToggleProjectChat}
+            >
+              <MessageIcon size={14} />
+              <span>{t("loop.projectChat.title")}</span>
             </Button>
           ) : null}
           <Button

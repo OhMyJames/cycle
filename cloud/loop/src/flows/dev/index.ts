@@ -232,12 +232,12 @@ export function createWtSession(
   role: T.SessionRole,
   title: string,
 ) {
-  const { config: cfg, sessions } = h.d;
+  const { config: cfg, sessions, store } = h.d;
   const worktree = { base: cfg.baseRef, name: F.branchOf(num) };
   return sessions.create({
     role,
     run,
-    ...sessionAgent(cfg, role),
+    ...sessionAgent(cfg, role, store.ticketAgent(num)),
     title,
     cwd: cfg.repoRoot,
     worktree,

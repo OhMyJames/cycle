@@ -32,12 +32,18 @@ import {
   PROMPT_LIMITS,
   QUEUE_UPDATE,
   QueueUpdateSchema,
+  SessionOriginSchema,
   seqOf,
+  TICKET_CHANGED,
+  TICKET_WRITE_FAILED,
+  TicketChangedSchema,
+  TicketWriteFailedSchema,
   ToolResultSchema,
   tsOf,
 } from "../src/index.ts";
 import {
   LOOP_DOCUMENT_TICKETS_LIST,
+  LOOP_TICKET_AGENT_SET,
   LOOP_TICKET_DOCUMENTS_ATTACH,
   LOOP_TICKET_DOCUMENTS_CREATE,
   LOOP_TICKET_DOCUMENTS_DETACH,
@@ -56,6 +62,9 @@ import {
   LoopGraphActResultSchema,
   LoopGraphNodeSchema,
   LoopRunDetailSchema,
+  LoopTicketAgentSetParamsSchema,
+  LoopTicketAgentSetResultSchema,
+  LoopTicketChangeRecordSchema,
   LoopTicketDetailSchema,
   LoopTicketDocumentErrorSchema,
   LoopTicketDocumentSchema,
@@ -1031,6 +1040,178 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       legacyDocuments: [
         { id: 10, title: "Spec", version: 2, locked: true, archived: false },
         { id: 11, title: "Old", version: 0, locked: false, archived: true },
+      ],
+    }).success,
+  ).toBe(true);
+
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "created",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "New ticket",
+      changedFields: ["title", "type"],
+      type: "Feature",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "updated",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Renamed ticket",
+      previousTitle: "New ticket",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "deleted",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Bad",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(false);
+
+  expect(TICKET_CHANGED).toBe("_cycle/tickets/changed");
+  expect(NOTIFICATIONS.ticketChanged).toBe(TICKET_CHANGED);
+  expect(
+    TicketChangedSchema.safeParse({
+      sessionId: "s-1",
+      kind: "updated",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Renamed ticket",
+      previousTitle: "New ticket",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(true);
+  expect(
+    TicketChangedSchema.safeParse({
+      sessionId: "",
+      kind: "created",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "New",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(false);
+  expect(TICKET_WRITE_FAILED).toBe("_cycle/tickets/write_failed");
+  expect(NOTIFICATIONS.ticketWriteFailed).toBe(TICKET_WRITE_FAILED);
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "create" }).success).toBe(
+    true,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "update" }).success).toBe(
+    true,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "", action: "create" }).success).toBe(
+    false,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "delete" }).success).toBe(
+    false,
+  );
+  expect(
+    SessionOriginSchema.safeParse({ kind: "project_chat", project: "infra.CYC" }).success,
+  ).toBe(true);
+  expect(SessionOriginSchema.safeParse({ kind: "project_chat", project: "" }).success).toBe(false);
+});
+
+test("loop/ticket/agent/set schema validates params, results, card agent, and ticket detail availableAgents", () => {
+  expect(LOOP_TICKET_AGENT_SET).toBe("loop/ticket/agent/set");
+  const actor = { actor: "alice", actorKind: "desktop" as const };
+  expect(
+    LoopTicketAgentSetParamsSchema.parse({
+      project: "infra.CYC",
+      key: "CYC-655",
+      agent: "  claude  ",
+      ...actor,
+    }),
+  ).toEqual({
+    project: "infra.CYC",
+    key: "CYC-655",
+    agent: "claude",
+    ...actor,
+  });
+  expect(
+    LoopTicketAgentSetParamsSchema.safeParse({
+      project: "infra.CYC",
+      key: "CYC-655",
+      agent: null,
+      ...actor,
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketAgentSetParamsSchema.safeParse({
+      project: "infra.CYC",
+      key: "CYC-655",
+      agent: "   ",
+      ...actor,
+    }).success,
+  ).toBe(false);
+  expect(
+    LoopTicketAgentSetParamsSchema.safeParse({
+      project: "infra.CYC",
+      key: "CYC-655",
+      agent: "claude",
+    }).success,
+  ).toBe(false);
+
+  expect(
+    LoopTicketAgentSetResultSchema.safeParse({ status: "ok", key: "CYC-655", agent: "claude" })
+      .success,
+  ).toBe(true);
+  expect(
+    LoopTicketAgentSetResultSchema.safeParse({ status: "ok", key: "CYC-655", agent: null }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketAgentSetResultSchema.safeParse({
+      status: "failed",
+      reason: "not_allowed",
+      message: "Backlog or Todo only",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketAgentSetResultSchema.safeParse({
+      status: "failed",
+      reason: "agent_unavailable",
+      message: "codex is unavailable",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketAgentSetResultSchema.safeParse({
+      status: "failed",
+      reason: "unknown_reason",
+    }).success,
+  ).toBe(false);
+
+  expect(
+    LoopCardSchema.safeParse({
+      key: "CYC-655",
+      title: "t",
+      type: null,
+      priority: null,
+      labels: [],
+      pendingReason: null,
+      phase: null,
+      agent: "claude",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketDetailSchema.safeParse({
+      identifier: "CYC-655",
+      title: "t",
+      priority: null,
+      column: "Backlog",
+      actions: [],
+      chat: "new",
+      body: "",
+      acceptance: [],
+      links: [],
+      agent: null,
+      availableAgents: [
+        { id: "claude", name: "Claude Code" },
+        { id: "agy", name: "Antigravity" },
       ],
     }).success,
   ).toBe(true);

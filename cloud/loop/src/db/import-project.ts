@@ -49,11 +49,12 @@ export const COPIED_TABLES: Readonly<Record<string, (row: Row, key: string) => R
   waits: (r, k) => ({ ...r, owner: scoped(k, r.owner), subject: scoped(k, r.subject) }),
   signals: (r, k) => ({ ...r, dedupe: scoped(k, r.dedupe), subject: scoped(k, r.subject) }),
   pr_reviews: idRow,
+  ticket_agents: pkRow,
   meta: (r, k) => (r.key === "plan_index" ? { ...r, key: scoped(k, r.key) } : undefined),
 };
 
 const PROJECT_COLUMN_TABLES =
-  "runs events intents notices actions heartbeats plans plan_memory".split(" ");
+  "runs events intents notices actions heartbeats plans plan_memory ticket_agents".split(" ");
 const RUN_KEYED_TABLES = "criteria progress ci_state run_graphs graph_nodes".split(" ");
 const ID_TABLES = [
   "progress",

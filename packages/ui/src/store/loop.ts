@@ -22,13 +22,16 @@ import type {
   LoopNoticesAnswer,
   LoopOperatorAction,
   LoopOperatorUndoResult,
+  LoopProjectChatResult,
   LoopProjectInfo,
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSetTicketAgentResult,
   LoopStats,
   LoopSurface,
   LoopTicketAnswer,
+  LoopTicketChangeEvent,
   LoopTicketDocumentsAnswer,
   LoopTimelineEntry,
   LoopUpdateTicketInput,
@@ -170,6 +173,17 @@ export class LoopSlice {
       if (l.notices[k] !== undefined) void this.loadNotices(k);
       if (l.operatorActions[k] !== undefined) void this.loadOperatorActions(k);
     }
+  };
+
+  noteTicketChanged = (change: LoopTicketChangeEvent): void => {
+    const k = change.project;
+    if (!k) return;
+    this.#patch((l) => ({
+      activity: { ...l.activity, [k]: (l.activity[k] ?? 0) + 1 },
+    }));
+    const l = this.#kit.state().loop;
+    if (l.boards[k] !== undefined) void this.loadBoard(k);
+    if (l.notices[k] !== undefined) void this.loadNotices(k);
   };
 
   loadStats = async (key: string): Promise<void> => {
@@ -499,6 +513,12 @@ export class LoopSlice {
         reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline",
       }),
     );
+  setTicketAgent = (
+    key: string,
+    id: string,
+    agent: string | null,
+  ): Promise<LoopSetTicketAgentResult> =>
+    this.#writeTicket(key, () => this.#kit.bridge.loopSetTicketAgent(key, id, agent));
 
   actMany = async (
     key: string,
@@ -552,4 +572,10 @@ export class LoopSlice {
         ? this.#kit.bridge.loopChat(key, id, agent)
         : this.#kit.bridge.loopChat(key, id)
     ).catch((): LoopChatResult => offline);
+
+  openProjectChat = (key: string, agent?: string): Promise<LoopProjectChatResult> =>
+    (agent !== undefined
+      ? this.#kit.bridge.loopProjectChat(key, agent)
+      : this.#kit.bridge.loopProjectChat(key)
+    ).catch((): LoopProjectChatResult => offline);
 }

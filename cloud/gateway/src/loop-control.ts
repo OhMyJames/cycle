@@ -16,6 +16,7 @@ const W0 = [
   LP.LOOP_TICKETS_ACT,
   LP.LOOP_TICKETS_CREATE,
   LP.LOOP_TICKETS_UPDATE,
+  LP.LOOP_TICKET_AGENT_SET,
   LP.LOOP_INTENTS_RETRY,
   LP.LOOP_GRAPH_ACT,
 ];
@@ -169,7 +170,18 @@ export async function createLoopControlPlane(
     maxC === undefined ? undefined : L.createGate(maxC),
     o.version ?? "gateway",
   ];
-  const loopApi: L.LoopApi = { version, startedAt: now(), now, log, projects: [] };
+  const sharedClient = o.sharedClient;
+  const listAgents = sharedClient
+    ? () => sharedClient.client.agents().then((r) => r.agents)
+    : undefined;
+  const loopApi: L.LoopApi = {
+    version,
+    startedAt: now(),
+    now,
+    log,
+    projects: [],
+    ...(listAgents ? { listAgents } : {}),
+  };
   const apiHandler = new L.LoopApiHandler(loopApi);
   const toCached = (r: ProjectRecord): Cached => {
     const pt = L.TuningSchema.safeParse(r.settings.tuning ?? {});

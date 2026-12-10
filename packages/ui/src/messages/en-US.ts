@@ -158,6 +158,12 @@ export const enUS = {
   "documentCard.updated": "Updated",
   "documentCard.version": "v{version}",
   "documentCard.open": "Open Artifact {title}",
+  "ticketCard.created": "Created",
+  "ticketCard.updated": "Updated",
+  "ticketCard.field.title": "title",
+  "ticketCard.field.body": "description",
+  "ticketCard.field.priority": "priority",
+  "ticketCard.field.type": "type",
   "documents.title": "Artifacts",
   "documents.loading": "Loading Artifacts",
   "documents.refresh": "Reload Artifacts",
@@ -923,6 +929,14 @@ export const enUS = {
   "loop.field.type": "Type",
   "loop.field.priority": "Priority",
   "loop.field.priorityNone": "No priority",
+  "loop.field.agent": "Agent",
+  "loop.agent.projectDefault": "Follow project settings",
+  "loop.agent.fail.not_allowed":
+    "Agent can only be changed in Backlog or Todo. Move the ticket back to Backlog first.",
+  "loop.agent.fail.agent_unavailable":
+    "This Loop cannot run the selected agent. The previous selection was kept.",
+  "loop.agent.fail.unsupported":
+    "This Loop server does not support choosing an agent per ticket yet.",
   "loop.type.Feature": "Feature",
   "loop.type.Bug": "Bug",
   "loop.type.Design": "Design",
@@ -950,6 +964,8 @@ export const enUS = {
   "loop.chat.openMade": "Open the conversation",
   "loop.chat.watch":
     "Loop is working on this ticket. You can read it here, but not change it with an agent.",
+  "loop.chat.fail.no_agent":
+    "No available agent is installed or enabled. Set up an agent in Settings, then try again.",
   "loop.chat.fail.needs_model":
     "No default model is set for this agent. Set one in Settings, then try again.",
   "loop.chat.fail.not_allowed":
@@ -961,6 +977,11 @@ export const enUS = {
     "No conversation was started: the agent could not start or did not take the message.",
   "loop.chat.fail.no_folder": "No conversation was started: its working folder could not be made.",
   "loop.chat.fail.auth_required": "Sign in to this agent in Settings, then try again.",
+  "loop.projectChat.title": "Project chat",
+  "loop.projectChat.close": "Close project chat",
+  "loop.projectChat.opening": "Opening project chat…",
+  "loop.projectChat.failedTitle": "Could not open project chat",
+  "loop.projectChat.retry": "Retry",
   "loop.detail.close": "Close ticket",
   "loop.detail.loading": "Loading ticket…",
   "loop.detail.failed": "Could not load the ticket",

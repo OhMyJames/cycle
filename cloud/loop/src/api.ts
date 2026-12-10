@@ -55,12 +55,14 @@ export type ProjectApi = {
   cancelRun?: (key: string) => Promise<boolean>;
   runIfInactive?: <V>(key: string, fn: () => V | Promise<V>) => Promise<InactiveRes<V>>;
 };
+export type LoopAgentProbe = { id: string; name: string; available: boolean };
 export type LoopApi = {
   version: string;
   startedAt: Date;
   now: () => Date;
   log: (line: string) => void;
   projects: ProjectApi[];
+  listAgents?: () => Promise<readonly LoopAgentProbe[]>;
 };
 export type ProjectScope = (projectKey: string) => boolean;
 export class ApiError extends Error {
@@ -118,6 +120,7 @@ const HANDLED = new Set<string>([
   P.LOOP_TICKETS_ACT,
   P.LOOP_TICKETS_CREATE,
   P.LOOP_TICKETS_UPDATE,
+  P.LOOP_TICKET_AGENT_SET,
   P.LOOP_INTENTS_RETRY,
   P.LOOP_GRAPH_ACT,
   P.LOOP_RUN_CANCEL,
@@ -578,6 +581,7 @@ export class LoopApiHandler {
     if (m === P.LOOP_TICKETS_ACT) return this.#act(params, scope);
     if (m === P.LOOP_TICKETS_CREATE) return this.#createTicket(params, scope);
     if (m === P.LOOP_TICKETS_UPDATE) return this.#updateTicket(params, scope);
+    if (m === P.LOOP_TICKET_AGENT_SET) return this.#setTicketAgent(params, scope);
     if (m === P.LOOP_INTENTS_RETRY) return this.#retry(params, scope);
     if (m === P.LOOP_GRAPH_ACT) return this.#graphAct(params, scope);
     if (m === P.LOOP_RUN_CANCEL) return this.#cancelRun(params, scope);
@@ -646,6 +650,8 @@ export class LoopApiHandler {
     const unfinished = await db.unfinished();
     const findRun = runFinder(unfinished, pk);
     const graphs = db.loadGraphs(unfinished.map((r) => r.key));
+    const ticketAgents =
+      typeof db.ticketAgents === "function" ? db.ticketAgents() : new Map<number, string>();
     const colRows = await Promise.all(
       setup.columns.map((c) =>
         tr.listRows(c.id, c.stateType === "completed" || c.stateType === "canceled" ? 30 : 100),
@@ -685,6 +691,7 @@ export class LoopApiHandler {
           actions: actionsOf(col.stateType, auto, role, pending),
           chat: chatOf(col.stateType, role, auto),
           statusSince: issue.statusSince ?? null,
+          agent: ticketAgents.get(issue.number) ?? null,
         };
         if (pending && reasonJobs.length < 20) reasonJobs.push({ card, issue });
         cards.push(card);
@@ -865,7 +872,24 @@ export class LoopApiHandler {
       ...(graph ? { graph: graphOf(graph, roles) } : {}),
       updatedAt: issue.updatedAt ?? null,
       ...(legacyDocuments ? { legacyDocuments } : {}),
+      agent: typeof db.ticketAgent === "function" ? db.ticketAgent(parsed.number) : null,
+      availableAgents: await this.#runnableAgents(),
     };
+  }
+
+  async #probeAgents(): Promise<readonly LoopAgentProbe[] | null> {
+    if (!this.#api.listAgents) return null;
+    try {
+      return await this.#api.listAgents();
+    } catch {
+      return null;
+    }
+  }
+
+  async #runnableAgents(): Promise<P.LoopAgentOption[]> {
+    const probed = await this.#probeAgents();
+    if (!probed) return [];
+    return probed.filter((a) => a.available).map(({ id, name }) => ({ id, name }));
   }
 
   #attention(
@@ -1438,6 +1462,78 @@ export class LoopApiHandler {
     return guarded.value;
   }
 
+  async #setTicketAgent(raw: unknown, scope?: ProjectScope): Promise<P.LoopTicketAgentSetResult> {
+    const d = parseActorParams(P.LoopTicketAgentSetParamsSchema, raw);
+    const p = this.#project(d.project, scope);
+    const pk = d.project;
+    const res = await this.#enqueueWrite(pk, async (): Promise<P.LoopTicketAgentSetResult> => {
+      try {
+        return await this.#setTicketAgentOne(p, d);
+      } catch (e) {
+        return { status: "failed", reason: failWord(e) };
+      }
+    });
+    this.#forgetBoard(pk);
+    return res;
+  }
+
+  async #setTicketAgentOne(
+    p: ProjectApi,
+    d: P.LoopTicketAgentSetParams,
+  ): Promise<P.LoopTicketAgentSetResult> {
+    const parsed = T.resolveProjectIssueKey(p.projectKey, d.key);
+    if (!parsed) return { status: "failed", reason: "not_found" };
+    const runKey = p.store.findRun(p.projectKey, d.key)?.key ?? parsed.shortKey;
+    const write = async (): Promise<P.LoopTicketAgentSetResult> => {
+      const [rawProject, issue] = await Promise.all([
+        p.tracker.getProject(),
+        this.#getOrNotFound(p, parsed.number),
+      ]);
+      const setup = setupOf(rawProject);
+      if (!issue) return { status: "failed", reason: "not_found" };
+      const stateType = setup.columns.find((c) => c.id === issue.columnId)?.stateType;
+      if (stateType !== "backlog" && stateType !== "unstarted")
+        return {
+          status: "failed",
+          reason: "not_allowed",
+          message: "只有在 Backlog 或 Todo 中的工单可以更改 Agent",
+        };
+      if (d.agent !== null) {
+        const agents = await this.#probeAgents();
+        if (agents === null)
+          return {
+            status: "failed",
+            reason: "agent_unavailable",
+            message: "无法获取当前 Loop 可用的 Agent 列表",
+          };
+        const found = agents.find((a) => a.id === d.agent);
+        if (!found)
+          return {
+            status: "failed",
+            reason: "agent_unavailable",
+            message: `当前 Loop 不支持 Agent「${d.agent}」`,
+          };
+        if (!found.available)
+          return {
+            status: "failed",
+            reason: "agent_unavailable",
+            message: `当前 Loop 无法运行 Agent「${found.name}」`,
+          };
+      }
+      p.store.setTicketAgent(
+        parsed.number,
+        d.agent,
+        { actor: d.actor, actorKind: d.actorKind },
+        issue.key,
+      );
+      return { status: "ok", key: issue.key, agent: d.agent };
+    };
+    if (!p.runIfInactive) return write();
+    const guarded = await p.runIfInactive(runKey, write);
+    if (guarded.status !== "ok") return { status: "failed", reason: "conflict" };
+    return guarded.value;
+  }
+
   async #actAll(ctx: ActCtx, keys: string[]): Promise<P.LoopTicketResult[]> {
     let setup: Setup | null = null;
     let setupFail: "offline" | "forbidden" | "conflict" | "refused" = "offline";
@@ -1765,6 +1861,10 @@ const counts = (method: string, result: unknown): string => {
   }
   if (method === P.LOOP_TICKETS_CREATE || method === P.LOOP_TICKETS_UPDATE)
     return r.status === "ok" ? `ok key=${r.key}` : `failed reason=${r.reason}`;
+  if (method === P.LOOP_TICKET_AGENT_SET)
+    return r.status === "ok"
+      ? `ok key=${r.key} agent=${r.agent ?? "default"}`
+      : `failed reason=${r.reason}`;
   if (method === P.LOOP_INTENTS_RETRY) return `retried=${r.retried}`;
   if (method === P.LOOP_OPERATOR_ACTIONS_LIST) return `actions=${list(r.actions).length}`;
   if (method === P.LOOP_NOTICES_LIST) return `notices=${list(r.notices).length}`;

@@ -32,7 +32,7 @@ export const SessionEntrySchema = z.object({
   systemPrompt: z.unknown().optional(),
   environment: z.unknown().optional(),
   plugins: z.array(z.string()).optional(),
-  origin: P.SessionOriginSchema.optional(),
+  origin: P.SessionOriginSchema.optional().catch(undefined),
   worktree: P.WorktreeSummarySchema.optional(),
   usage: P.SessionUsageSchema.optional(),
   archived: bOpt,

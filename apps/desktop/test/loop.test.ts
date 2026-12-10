@@ -25,16 +25,22 @@ import {
   detachTicketDocument,
   dismissBlockedLoopRun,
   dismissNotices,
+  fileProjectChatStore,
   type LoopGateway,
   listDocumentTickets,
   listTicketDocuments,
   loopFeed,
+  memoryProjectChatStore,
+  openProjectChat,
+  type ProjectChatDeps,
+  projectChatOpeningPrompt,
   readLoopProjects,
   readLoopRuns,
   readWorkspaceRepo,
   repoDisplayName,
   retireKeyFile,
   retryLoopIntents,
+  setTicketAgent,
   startTicketChat,
   undoOperatorAction,
   updateTicket,
@@ -2462,15 +2468,166 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
           expectedUpdatedAt: null,
         }),
       ).toEqual({ kind: "failed", reason: "refused" });
-      expect(
-        await updateTicket(loop, "CYC", "CYC-9", {
-          title: "Updated",
-        }),
-      ).toEqual({ kind: "failed", reason: "refused" });
+      expect(await updateTicket(loop, "CYC", "CYC-9", { title: "Updated" })).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
     } finally {
       await server.close();
     }
     expect(server.asked).toEqual([]);
+  });
+
+  describe("setTicketAgent and ticket/board agent pass-through", () => {
+    test("setTicketAgent forwards params with actor, handles agent and null, and returns ok or failure with message", async () => {
+      const server = await fakeLoop((asked) => {
+        if (asked.method !== "loop/ticket/agent/set") return { error: { code: -32601 } };
+        const params = asked.params as { key: string; agent: string | null };
+        if (params.agent === "codex") {
+          return {
+            result: {
+              status: "failed",
+              reason: "agent_unavailable",
+              message: "Codex is not available on this Loop",
+            },
+          };
+        }
+        return { result: { status: "ok", key: params.key, agent: params.agent } };
+      });
+      try {
+        const loop = { gateway: server.gateway, actor: () => " 小明 " };
+        expect(await setTicketAgent(loop, "CYC", "CYC-9", "  claude  ")).toEqual({
+          kind: "ok",
+          identifier: "CYC-9",
+          agent: "claude",
+        });
+        expect(await setTicketAgent(loop, "CYC", "CYC-9", null)).toEqual({
+          kind: "ok",
+          identifier: "CYC-9",
+          agent: null,
+        });
+        expect(await setTicketAgent(loop, "CYC", "CYC-9", "codex")).toEqual({
+          kind: "failed",
+          reason: "agent_unavailable",
+          message: "Codex is not available on this Loop",
+        });
+      } finally {
+        await server.close();
+      }
+
+      expect(server.asked[0]).toEqual({
+        method: "loop/ticket/agent/set",
+        params: {
+          project: "CYC",
+          key: "CYC-9",
+          agent: "claude",
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      });
+      expect(server.asked[1]).toEqual({
+        method: "loop/ticket/agent/set",
+        params: {
+          project: "CYC",
+          key: "CYC-9",
+          agent: null,
+          actor: "小明",
+          actorKind: "desktop",
+        },
+      });
+    });
+
+    test("setTicketAgent handles unsupported, no_server, and invalid inputs", async () => {
+      const unsupported = await fakeLoop(() => ({ error: { code: -32601 } }));
+      try {
+        expect(
+          await setTicketAgent({ gateway: unsupported.gateway }, "CYC", "CYC-9", "claude"),
+        ).toEqual({
+          kind: "failed",
+          reason: "unsupported",
+        });
+      } finally {
+        await unsupported.close();
+      }
+
+      expect(await setTicketAgent(undefined, "CYC", "CYC-9", "claude")).toEqual({
+        kind: "failed",
+        reason: "no_server",
+      });
+      expect(await setTicketAgent({ gateway: deadGateway() }, "CYC", "CYC-9", "claude")).toEqual({
+        kind: "failed",
+        reason: "no_server",
+      });
+      expect(await setTicketAgent({ gateway: deadGateway() }, "CYC", "OTHER-9", "claude")).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+      expect(await setTicketAgent({ gateway: deadGateway() }, "CYC", "CYC-9", "   ")).toEqual({
+        kind: "failed",
+        reason: "refused",
+      });
+    });
+
+    test("answerTicket and answerBoard pass through agent and availableAgents", async () => {
+      const server = await fakeLoop((asked) => {
+        if (asked.method === "loop/board/get") {
+          return {
+            result: {
+              project: "CYC",
+              stale: false,
+              readAt: "2026-12-10T00:00:00.000Z",
+              columns: [
+                {
+                  id: 1,
+                  name: "Backlog",
+                  stateType: "backlog",
+                  cards: [card("CYC-1", { agent: "claude" }), card("CYC-2", { agent: null })],
+                },
+              ],
+            },
+          };
+        }
+        if (asked.method === "loop/ticket/get") {
+          return {
+            result: {
+              identifier: "CYC-1",
+              title: "Ticket CYC-1",
+              priority: "high",
+              column: "Backlog",
+              actions: [],
+              chat: "new",
+              body: "",
+              acceptance: [],
+              links: [],
+              agent: "claude",
+              availableAgents: [
+                { id: "claude", name: "Claude Code" },
+                { id: "agy", name: "Antigravity" },
+              ],
+            },
+          };
+        }
+        return { error: { code: -32601 } };
+      });
+      try {
+        const b = await answerBoard({ gateway: server.gateway }, "CYC", () => {});
+        if (b.kind !== "ok") throw new Error("expected board");
+        expect(b.columns[0]?.tickets.map((t) => ({ id: t.identifier, agent: t.agent }))).toEqual([
+          { id: "CYC-1", agent: "claude" },
+          { id: "CYC-2", agent: null },
+        ]);
+
+        const d = await answerTicket({ gateway: server.gateway }, "CYC", "CYC-1", () => {});
+        if (d.kind !== "ok") throw new Error("expected ticket");
+        expect(d.ticket.agent).toBe("claude");
+        expect(d.ticket.availableAgents).toEqual([
+          { id: "claude", name: "Claude Code" },
+          { id: "agy", name: "Antigravity" },
+        ]);
+      } finally {
+        await server.close();
+      }
+    });
   });
 
   test("createTicket and updateTicket emit loop_ticket_written with enum-only action and result", async () => {
@@ -2518,6 +2675,432 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
       ["loop_ticket_written", { action: "update", result: "failure" }],
       ["loop_ticket_written", { action: "create", result: "failure" }],
     ]);
+  });
+
+  test("setTicketAgent emits loop_ticket_agent_set with enum-only agent kind and result", async () => {
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    const server = await fakeLoop((asked) => {
+      const a = asked.params?.agent;
+      if (a === "codex") {
+        return {
+          result: {
+            status: "failed",
+            reason: "agent_unavailable",
+            message: "Codex is not available",
+          },
+        };
+      }
+      return { result: { status: "ok", key: "CYC-655", agent: a ?? null } };
+    });
+    try {
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "claude", track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", null, track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "custom-local", track);
+      await setTicketAgent({ gateway: server.gateway }, "CYC", "CYC-655", "codex", track);
+      await setTicketAgent(undefined, "CYC", "CYC-655", "agy", track);
+    } finally {
+      await server.close();
+    }
+    expect(events).toEqual([
+      ["loop_ticket_agent_set", { agent: "claude", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "project_default", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "other", result: "success" }],
+      ["loop_ticket_agent_set", { agent: "codex", result: "failure" }],
+      ["loop_ticket_agent_set", { agent: "agy", result: "failure" }],
+    ]);
+  });
+});
+
+describe("openProjectChat", () => {
+  const signedInLoop = () => ({
+    gateway: {
+      status: () => ({ open: true, state: "signed-in" }),
+      client: () => ({ issuer: "http://127.0.0.1:1/gateway" }),
+      tokenFor: async () => "test-token",
+      renewNow: async () => ({}),
+    } satisfies LoopGateway,
+  });
+
+  const setup = (
+    defaults: Record<string, Record<string, string>> = {
+      codex: { model: "o3" },
+    },
+    overrides: Partial<ProjectChatDeps> = {},
+  ) => {
+    const made: {
+      cwd: string;
+      agent: string;
+      config: Record<string, string>;
+      origin?: unknown;
+    }[] = [];
+    const prompts: { sessionId: string; text: string }[] = [];
+    const events: [string, unknown][] = [];
+    const existing: {
+      sessionId: string;
+      agent?: string;
+      origin?: { kind: "project_chat"; project: string };
+    }[] = [];
+    const store = overrides.store ?? memoryProjectChatStore();
+    const deps: ProjectChatDeps = {
+      locationId: "local",
+      cwd: join(dir, "project-chat-work"),
+      agents: async () => [{ id: "codex", available: true }],
+      agentDefaults: async (agent) => defaults[agent] ?? {},
+      sessions: async () => [...existing],
+      createSession: async (p) => {
+        made.push(p);
+        const sid = `pc-${made.length}`;
+        existing.push({
+          sessionId: sid,
+          agent: p.agent,
+          ...(p.origin?.kind === "project_chat" ? { origin: p.origin } : {}),
+        });
+        return sid;
+      },
+      prompt: async (sessionId, text) => {
+        prompts.push({ sessionId, text });
+      },
+      store,
+      ...overrides,
+    };
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof openProjectChat>[3];
+    return { made, prompts, events, existing, store, deps, track };
+  };
+
+  test("first open creates a session marked as project_chat with cycle-intent prompt; second open reuses it", async () => {
+    const storePath = join(dir, "project-chats-reuse.json");
+    const store1 = fileProjectChatStore(storePath, () => "alice@example.com");
+    const s1 = setup({ codex: { model: "o3", effort: "high" } }, { store: store1 });
+
+    const first = await openProjectChat(signedInLoop(), s1.deps, "infra.CYC", s1.track);
+    expect(first).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: true,
+    });
+    expect(s1.made).toEqual([
+      {
+        cwd: join(dir, "project-chat-work"),
+        agent: "codex",
+        config: { model: "o3", effort: "high" },
+        origin: { kind: "project_chat", project: "infra.CYC" },
+      },
+    ]);
+    expect(s1.prompts).toHaveLength(1);
+    const opening = s1.prompts[0]?.text ?? "";
+    expect(opening).toBe(projectChatOpeningPrompt("infra.CYC"));
+    expect(opening).toContain("infra.CYC");
+    expect(opening.toLowerCase()).toContain("restate");
+    expect(opening.toLowerCase()).toContain("recommend");
+    expect(opening.toLowerCase()).toContain("backlog");
+    expect(opening.toLowerCase()).toContain("auto");
+    expect(opening.toLowerCase()).toContain("approve");
+
+    // Reopen with a fresh store reading the same persisted file -> reuses session without creating or prompting again.
+    const store2 = fileProjectChatStore(storePath, () => "alice@example.com");
+    const second = await openProjectChat(
+      signedInLoop(),
+      { ...s1.deps, store: store2 },
+      "infra.CYC",
+      s1.track,
+    );
+    expect(second).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: false,
+    });
+    expect(s1.made).toHaveLength(1);
+    expect(s1.prompts).toHaveLength(1);
+
+    // Analytics payload contains only enum/boolean fields, no project key or sessionId or free text.
+    expect(s1.events).toEqual([
+      ["loop_project_chat_opened", { result: "created", agent: "codex", picked: false }],
+      ["loop_project_chat_opened", { result: "reused", agent: "codex", picked: false }],
+    ]);
+  });
+
+  test("project chat mapping is isolated per project and per user", async () => {
+    const storePath = join(dir, "project-chats-iso.json");
+    let user = "alice@example.com";
+    const store = fileProjectChatStore(storePath, () => user);
+    const s = setup({ codex: { model: "o3" } }, { store });
+
+    const a1 = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    const a2 = await openProjectChat(signedInLoop(), s.deps, "OPS", s.track);
+    user = "bob@example.com";
+    const b1 = await openProjectChat(
+      signedInLoop(),
+      { ...s.deps, sessions: async () => [] },
+      "CYC",
+      s.track,
+    );
+
+    expect(a1).toEqual({ kind: "started", locationId: "local", sessionId: "pc-1", created: true });
+    expect(a2).toEqual({ kind: "started", locationId: "local", sessionId: "pc-2", created: true });
+    expect(b1).toEqual({ kind: "started", locationId: "local", sessionId: "pc-3", created: true });
+  });
+
+  test("recreates project chat if persisted session was deleted, and adopts existing project_chat session if store is empty", async () => {
+    const s = setup();
+    const first = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(first).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: true,
+    });
+
+    // Simulate deleted session in daemon.
+    s.existing.length = 0;
+    const recreated = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(recreated).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-2",
+      created: true,
+    });
+
+    // Fresh empty store adopts the existing project_chat session from daemon list.
+    const adopted = await openProjectChat(
+      signedInLoop(),
+      { ...s.deps, store: memoryProjectChatStore() },
+      "CYC",
+      s.track,
+    );
+    expect(adopted).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-2",
+      created: false,
+    });
+  });
+
+  test("returns typed failure reasons for no_agent, needs_model, no_server, offline, no_folder, auth_required, refused, and failed", async () => {
+    // invalid project key
+    const invalid = setup();
+    expect(await openProjectChat(signedInLoop(), invalid.deps, "bad key!", invalid.track)).toEqual({
+      kind: "failed",
+      reason: "refused",
+    });
+
+    // no_server
+    const noSrv = setup();
+    expect(await openProjectChat(undefined, noSrv.deps, "CYC", noSrv.track)).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+
+    // offline (gateway offline)
+    const offlineGw: LoopGateway = {
+      status: () => ({ open: false, state: "offline" }),
+      client: () => ({ issuer: "http://127.0.0.1:1/gateway" }),
+      tokenFor: async () => "t",
+      renewNow: async () => ({}),
+    };
+    const off1 = setup();
+    expect(await openProjectChat({ gateway: offlineGw }, off1.deps, "CYC", off1.track)).toEqual({
+      kind: "failed",
+      reason: "offline",
+    });
+
+    // offline (local daemon agents() throws)
+    const off2 = setup(
+      {},
+      {
+        agents: async () => {
+          throw new Error("daemon offline");
+        },
+      },
+    );
+    expect(await openProjectChat(signedInLoop(), off2.deps, "CYC", off2.track)).toEqual({
+      kind: "failed",
+      reason: "offline",
+    });
+
+    // no_agent (none available or preferred unavailable)
+    const noAg = setup({}, { agents: async () => [{ id: "codex", available: false }] });
+    expect(await openProjectChat(signedInLoop(), noAg.deps, "CYC", noAg.track)).toEqual({
+      kind: "failed",
+      reason: "no_agent",
+    });
+    const badPick = setup();
+    expect(
+      await openProjectChat(signedInLoop(), badPick.deps, "CYC", badPick.track, "claude"),
+    ).toEqual({
+      kind: "failed",
+      reason: "no_agent",
+    });
+
+    // needs_model (agent available but no model configured)
+    const noModel = setup({ codex: {} });
+    expect(await openProjectChat(signedInLoop(), noModel.deps, "CYC", noModel.track)).toEqual({
+      kind: "failed",
+      reason: "needs_model",
+    });
+
+    // no_folder
+    const noDir = setup({ codex: { model: "o3" } }, { cwd: "" });
+    expect(await openProjectChat(signedInLoop(), noDir.deps, "CYC", noDir.track)).toEqual({
+      kind: "failed",
+      reason: "no_folder",
+    });
+
+    // auth_required
+    const authReq = setup(
+      { codex: { model: "o3" } },
+      {
+        createSession: async () => {
+          throw Object.assign(new Error("login needed"), { code: -32000 });
+        },
+      },
+    );
+    expect(await openProjectChat(signedInLoop(), authReq.deps, "CYC", authReq.track)).toEqual({
+      kind: "failed",
+      reason: "auth_required",
+    });
+
+    // prompt failure keeps sessionId on failure result
+    const promptFail = setup(
+      { codex: { model: "o3" } },
+      {
+        prompt: async () => {
+          throw new Error("prompt down");
+        },
+      },
+    );
+    expect(await openProjectChat(signedInLoop(), promptFail.deps, "CYC", promptFail.track)).toEqual(
+      {
+        kind: "failed",
+        reason: "failed",
+        sessionId: "pc-1",
+        locationId: "local",
+      },
+    );
+
+    expect(noAg.events).toEqual([
+      ["loop_project_chat_opened", { result: "no_agent", agent: "other", picked: false }],
+    ]);
+    expect(noModel.events).toEqual([
+      ["loop_project_chat_opened", { result: "needs_model", agent: "codex", picked: false }],
+    ]);
+    expect(off1.events).toEqual([
+      ["loop_project_chat_opened", { result: "offline", agent: "other", picked: false }],
+    ]);
+  });
+
+  test("prompt failure on first open retries the opening prompt on next open instead of reusing a bare session", async () => {
+    let failPrompt = true;
+    const s = setup(
+      { codex: { model: "o3" } },
+      {
+        prompt: async (sessionId, text) => {
+          if (failPrompt) throw new Error("prompt down");
+          s.prompts.push({ sessionId, text });
+        },
+      },
+    );
+
+    const first = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(first).toEqual({
+      kind: "failed",
+      reason: "failed",
+      sessionId: "pc-1",
+      locationId: "local",
+    });
+    expect(s.prompts).toHaveLength(0);
+
+    failPrompt = false;
+    const second = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(second).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: false,
+    });
+    expect(s.made).toHaveLength(1);
+    expect(s.prompts).toHaveLength(1);
+    expect(s.prompts[0]?.text).toBe(projectChatOpeningPrompt("CYC"));
+
+    // Subsequent open does not re-send the opening prompt.
+    const third = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(third).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: false,
+    });
+    expect(s.prompts).toHaveLength(1);
+  });
+
+  test("archived stored project chat session is not reused; deletes mapping and creates or adopts a fresh session", async () => {
+    const archivedIds = new Set<string>();
+    const s = setup(
+      { codex: { model: "o3" } },
+      {
+        sessions: async () =>
+          s.existing.map((e) => ({ ...e, archived: archivedIds.has(e.sessionId) })),
+      },
+    );
+
+    const first = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(first).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: true,
+    });
+
+    archivedIds.add("pc-1");
+    const second = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(second).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-2",
+      created: true,
+    });
+    expect(s.made).toHaveLength(2);
+    expect(await s.store.get("CYC")).toMatchObject({ sessionId: "pc-2" });
+  });
+
+  test("fileProjectChatStore serializes concurrent writes without dropping entries", async () => {
+    const storePath = join(dir, "project-chats-concurrent.json");
+    const store = fileProjectChatStore(storePath, () => "alice@example.com");
+
+    await Promise.all([
+      store.set("CYC", { locationId: "local", sessionId: "s-cyc", agent: "codex" }),
+      store.set("OPS", { locationId: "local", sessionId: "s-ops", agent: "codex" }),
+      store.set("INF", { locationId: "local", sessionId: "s-inf", agent: "codex" }),
+      store.set("WEB", { locationId: "local", sessionId: "s-web", agent: "codex" }),
+    ]);
+
+    const fresh = fileProjectChatStore(storePath, () => "alice@example.com");
+    expect(await fresh.get("CYC")).toEqual({
+      locationId: "local",
+      sessionId: "s-cyc",
+      agent: "codex",
+    });
+    expect(await fresh.get("OPS")).toEqual({
+      locationId: "local",
+      sessionId: "s-ops",
+      agent: "codex",
+    });
+    expect(await fresh.get("INF")).toEqual({
+      locationId: "local",
+      sessionId: "s-inf",
+      agent: "codex",
+    });
+    expect(await fresh.get("WEB")).toEqual({
+      locationId: "local",
+      sessionId: "s-web",
+      agent: "codex",
+    });
   });
 });
 

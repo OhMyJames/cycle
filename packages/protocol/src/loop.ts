@@ -22,6 +22,7 @@ export const LOOP_TICKET_GET = "loop/ticket/get";
 export const LOOP_TICKETS_ACT = "loop/tickets/act";
 export const LOOP_TICKETS_CREATE = "loop/tickets/create";
 export const LOOP_TICKETS_UPDATE = "loop/tickets/update";
+export const LOOP_TICKET_AGENT_SET = "loop/ticket/agent/set";
 export const LOOP_INTENTS_RETRY = "loop/intents/retry";
 export const LOOP_STATUS = "loop/status";
 export const LOOP_GRAPH_ACT = "loop/graph/act";
@@ -177,6 +178,12 @@ export const LoopCardEligibilitySchema = obj({
 });
 export type LoopCardEligibility = z.infer<typeof LoopCardEligibilitySchema>;
 
+export const LoopAgentOptionSchema = obj({
+  id: S1,
+  name: S1,
+});
+export type LoopAgentOption = z.infer<typeof LoopAgentOptionSchema>;
+
 export const LoopCardSchema = obj({
   key: S1,
   title: S,
@@ -189,6 +196,7 @@ export const LoopCardSchema = obj({
   chat: LoopTicketChatSchema.optional(),
   statusSince: S1N.optional(),
   eligibility: LoopCardEligibilitySchema.optional(),
+  agent: S1N.optional(),
 });
 export type LoopCard = z.infer<typeof LoopCardSchema>;
 
@@ -320,6 +328,45 @@ export const LoopTicketsUpdateResultSchema = z.discriminatedUnion("status", [
 ]);
 export type LoopTicketsUpdateResult = z.infer<typeof LoopTicketsUpdateResultSchema>;
 
+export const LoopTicketChangeFieldSchema = zEnum("title body priority type");
+export type LoopTicketChangeField = z.infer<typeof LoopTicketChangeFieldSchema>;
+export const LoopTicketChangeRecordSchema = obj({
+  kind: zEnum("created updated"),
+  ...fields("project key", S1),
+  title: S,
+  previousTitle: S.optional(),
+  changedFields: arr(LoopTicketChangeFieldSchema),
+  type: LoopTicketTypeSchema.optional(),
+  priority: LoopTicketPrioritySchema.nullable().optional(),
+  previousPriority: LoopTicketPrioritySchema.nullable().optional(),
+  updatedAt: S1N.optional(),
+});
+export type LoopTicketChangeRecord = z.infer<typeof LoopTicketChangeRecordSchema>;
+
+export const LoopTicketAgentFailReasonSchema = zEnum(
+  "offline forbidden conflict refused not_found not_allowed agent_unavailable",
+);
+export type LoopTicketAgentFailReason = z.infer<typeof LoopTicketAgentFailReasonSchema>;
+
+export const LoopTicketAgentSetParamsSchema = obj({
+  project: S1,
+  key: S1,
+  agent: S.trim().min(1).max(100).nullable(),
+  actor: S1.max(100),
+  actorKind: LoopActorKindSchema,
+});
+export type LoopTicketAgentSetParams = z.infer<typeof LoopTicketAgentSetParamsSchema>;
+
+export const LoopTicketAgentSetResultSchema = z.discriminatedUnion("status", [
+  obj({ status: lit("ok"), key: S1, agent: S1N }),
+  obj({
+    status: lit("failed"),
+    reason: LoopTicketAgentFailReasonSchema,
+    message: S.max(300).optional(),
+  }),
+]);
+export type LoopTicketAgentSetResult = z.infer<typeof LoopTicketAgentSetResultSchema>;
+
 export const LoopIntentsRetryParamsSchema = obj({
   project: S1,
   id: N1.optional(),
@@ -357,6 +404,8 @@ export const LoopTicketDetailSchema = obj({
   graph: LoopGraphSchema.optional(),
   updatedAt: S1N.optional(),
   legacyDocuments: arr(LoopLegacyDocumentSchema).optional(),
+  agent: S1N.optional(),
+  availableAgents: arr(LoopAgentOptionSchema).optional(),
 });
 export type LoopTicketDetail = z.infer<typeof LoopTicketDetailSchema>;
 

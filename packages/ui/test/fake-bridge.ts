@@ -34,10 +34,12 @@ import type {
   LoopNoticesAnswer,
   LoopOperatorActionsAnswer,
   LoopOperatorUndoResult,
+  LoopProjectChatResult,
   LoopProjectsAnswer,
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSetTicketAgentResult,
   LoopStatsAnswer,
   LoopSurface,
   LoopTicketAnswer,
@@ -132,6 +134,12 @@ export const fakeBridge = (
     loopGraphAct?: LoopActResult;
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopChat?: LoopChatResult;
+    loopProjectChat?:
+      | LoopProjectChatResult
+      | ((
+          projectKey: string,
+          agent?: string,
+        ) => LoopProjectChatResult | Promise<LoopProjectChatResult>);
     /** What a state button comes to. Default: it worked. */
     /** What a batch comes to. Default: every ticket asked for worked. */
     loopActMany?: LoopManyResult;
@@ -181,6 +189,13 @@ export const fakeBridge = (
           identifier: string,
           input: LoopCreateTicketDocumentInput,
         ) => LoopCreateTicketDocumentResult | Promise<LoopCreateTicketDocumentResult>);
+    loopSetTicketAgent?:
+      | LoopSetTicketAgentResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          agent: string | null,
+        ) => LoopSetTicketAgentResult | Promise<LoopSetTicketAgentResult>);
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
     loopDismissNotices?:
@@ -1072,6 +1087,29 @@ export const fakeBridge = (
         typeof options.loopCreateTicketDocument === "function"
           ? options.loopCreateTicketDocument(projectKey, identifier, input)
           : (options.loopCreateTicketDocument ?? { kind: "failed", reason: "no_server" }),
+    ),
+    loopProjectChat: record(
+      "loopProjectChat",
+      async (projectKey: string, agent?: string): Promise<LoopProjectChatResult> =>
+        typeof options.loopProjectChat === "function"
+          ? options.loopProjectChat(projectKey, agent)
+          : (options.loopProjectChat ?? {
+              kind: "started",
+              locationId: "local",
+              sessionId: `project-chat-${projectKey}`,
+              created: true,
+            }),
+    ),
+    loopSetTicketAgent: record(
+      "loopSetTicketAgent",
+      async (
+        projectKey: string,
+        identifier: string,
+        agent: string | null,
+      ): Promise<LoopSetTicketAgentResult> =>
+        typeof options.loopSetTicketAgent === "function"
+          ? options.loopSetTicketAgent(projectKey, identifier, agent)
+          : (options.loopSetTicketAgent ?? { kind: "ok", identifier, agent }),
     ),
   };
   return {

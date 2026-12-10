@@ -18,6 +18,7 @@ const panel = z.enum([
   "trust",
   "connectors",
   "loop",
+  "project_chat",
 ]);
 const settingsSection = z.enum([
   "general",
@@ -103,6 +104,31 @@ export const EVENTS = {
   }),
   loop_ticket_document_acted: o({
     action: z.enum(["attach", "detach", "create", "view"]),
+  }),
+  loop_project_chat_opened: o({
+    result: z.enum([
+      "created",
+      "reused",
+      "no_agent",
+      "needs_model",
+      "no_server",
+      "offline",
+      "refused",
+      "failed",
+      "no_folder",
+      "auth_required",
+    ]),
+    agent,
+    picked: z.boolean(),
+  }),
+  loop_agent_ticket_written: o({
+    action: z.enum(["create", "update"]),
+    result: z.enum(["ok", "failed"]),
+    count,
+  }),
+  loop_ticket_agent_set: o({
+    agent: z.enum(["project_default", ...KNOWN_AGENTS, "other"]),
+    result: z.enum(["success", "failure"]),
   }),
   loop_notices_read: o({
     permission: z.number(),
