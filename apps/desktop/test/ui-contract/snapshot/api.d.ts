@@ -1169,6 +1169,7 @@ export type AppApi = {
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
     loopCreateTicket(projectKey: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult>;
     loopUpdateTicket(projectKey: string, identifier: string, input: LoopUpdateTicketInput): Promise<LoopUpdateTicketResult>;
+    loopSaveTicketSteps(projectKey: string, identifier: string, input: LoopSaveTicketStepsInput): Promise<LoopSaveTicketStepsResult>;
     loopSetTicketAgent(projectKey: string, identifier: string, agent: string | null): Promise<LoopSetTicketAgentResult>;
 };
 export type LoopProjectInfo = {
@@ -1381,6 +1382,36 @@ export type LoopUpdateTicketResult = {
     kind: "ok";
     identifier: string;
     updatedAt?: string | null;
+} | {
+    kind: "failed";
+    reason: LoopTicketWriteFailure;
+};
+export type LoopStepSpec = {
+    id: string;
+    title: string;
+    goal: string;
+    dependsOn: string[];
+    verify: string[];
+    filesHint?: string[];
+    role?: LoopGraphNodeRole;
+};
+export type LoopSaveTicketStepsInput = {
+    steps: LoopStepSpec[];
+    body: string;
+    expectedUpdatedAt: string | null;
+    column: string;
+    stateType?: string;
+};
+export type LoopSaveTicketStepsFailure = LoopTicketWriteFailure | "invalid_graph";
+export type LoopSaveTicketStepsResult = {
+    kind: "ok";
+    identifier: string;
+    body: string;
+    updatedAt?: string | null;
+} | {
+    kind: "failed";
+    reason: "invalid_graph";
+    reasons: string[];
 } | {
     kind: "failed";
     reason: LoopTicketWriteFailure;

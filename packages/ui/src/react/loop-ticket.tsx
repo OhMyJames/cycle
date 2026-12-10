@@ -1,14 +1,23 @@
 import { isComposing } from "@ui-sdk/core";
 import { Button } from "@ui-sdk/react/button";
 import { Field, FieldLabel } from "@ui-sdk/react/field";
-import { Menu, MenuContent, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu";
+import {
+  Menu,
+  MenuCheckboxItem,
+  MenuContent,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuTrigger,
+} from "@ui-sdk/react/menu";
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   LoopActFailure,
   LoopAction,
   LoopChatFailure,
   LoopEligibilityReasonCode,
+  LoopGraphNodeRole,
   LoopRunDetail,
+  LoopStepSpec,
   LoopSurface,
   LoopTicket,
   LoopTicketAgentFailure,
@@ -27,11 +36,14 @@ import {
   BugIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronUpIcon,
   DraftIcon,
   ErrorCircleIcon,
   FlaskIcon,
   MessageIcon,
+  PlusIcon,
   PriorityIcon,
+  TrashIcon,
   UndoCardIcon,
   WarningIcon,
 } from "./icons.tsx";
@@ -49,6 +61,7 @@ import {
 } from "./page-primitives.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
+import { Tip } from "./tip.tsx";
 
 const STAGE_SLOW_MS = 30 * 60_000;
 export const PRIORITIES = ["urgent", "high", "medium", "low"] as const;
@@ -620,6 +633,565 @@ export function CreateTicketDialog({
   );
 }
 
+type StepDraft = {
+  id: string;
+  title: string;
+  goal: string;
+  dependsOn: string[];
+  verifyText: string;
+  filesHint?: string[];
+  role?: LoopGraphNodeRole;
+};
+
+type ParsedBodySteps =
+  | { found: false; ok: true; steps: LoopStepSpec[] }
+  | { found: true; ok: true; steps: LoopStepSpec[] }
+  | { found: true; ok: false; steps: LoopStepSpec[] };
+
+const STEP_ROLES = new Set<LoopGraphNodeRole>(["dev", "qa", "research", "design"]);
+
+const GRAPH_HEADING_PATTERNS = [
+  /^(#{1,6})\s*执行图(?=\s*(?:[:：（(#]|$)|\s+[—–-])/,
+  /^(#{1,6})\s*Task Graph(?=\s*(?:[:：（(#]|$)|\s+[—–-])/,
+];
+
+type FenceState = { char: string; len: number } | undefined;
+
+const stepFence = (line: string, fence: FenceState): { fence: FenceState; fenced: boolean } => {
+  if (!fence) {
+    const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open) {
+      const delim = open[1] as string;
+      const ch = delim[0] as string;
+      if (ch !== "`" || !(open[2] ?? "").includes("`"))
+        return { fence: { char: ch, len: delim.length }, fenced: true };
+    }
+    return { fence: undefined, fenced: false };
+  }
+  const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  if (close) {
+    const delim = close[1] as string;
+    if (delim[0] === fence.char && delim.length >= fence.len)
+      return { fence: undefined, fenced: true };
+  }
+  return { fence, fenced: true };
+};
+
+const toStringList = (v: unknown): string[] | undefined => {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) return undefined;
+  const out: string[] = [];
+  for (const item of v) {
+    if (typeof item !== "string") return undefined;
+    const trimmed = item.trim();
+    if (trimmed !== "") out.push(trimmed);
+  }
+  return out;
+};
+
+const parseBodySteps = (body: string): ParsedBodySteps => {
+  const lines = body.split(/\r?\n/);
+  let sectionLines: string[] | undefined;
+  for (const pattern of GRAPH_HEADING_PATTERNS) {
+    let fence: FenceState;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? "";
+      const st = stepFence(line, fence);
+      fence = st.fence;
+      if (st.fenced) continue;
+      const match = pattern.exec(line.trim());
+      if (!match) continue;
+      const level = (match[1] ?? "").length;
+      let endIdx = i + 1;
+      let inner: FenceState;
+      while (endIdx < lines.length) {
+        const nextLine = lines[endIdx] ?? "";
+        const nextSt = stepFence(nextLine, inner);
+        inner = nextSt.fence;
+        if (!nextSt.fenced) {
+          const nextHeading = /^(#{1,6})\s/.exec(nextLine.trim());
+          if (nextHeading && (nextHeading[1] ?? "").length <= level) break;
+        }
+        endIdx++;
+      }
+      sectionLines = lines.slice(i + 1, endIdx);
+      break;
+    }
+    if (sectionLines !== undefined) break;
+  }
+  if (sectionLines === undefined) return { found: false, ok: true, steps: [] };
+  const match = /```json[ \t]*\n([\s\S]*?)```/i.exec(sectionLines.join("\n"));
+  if (!match) return { found: true, ok: false, steps: [] };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(match[1] ?? "");
+  } catch {
+    return { found: true, ok: false, steps: [] };
+  }
+  const nodes =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw) && "nodes" in raw
+      ? (raw as { nodes: unknown }).nodes
+      : raw;
+  if (!Array.isArray(nodes)) return { found: true, ok: false, steps: [] };
+  const steps: LoopStepSpec[] = [];
+  for (const item of nodes) {
+    if (typeof item !== "object" || item === null) return { found: true, ok: false, steps: [] };
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || rec.id.trim() === "")
+      return { found: true, ok: false, steps: [] };
+    if (typeof rec.title !== "string" || typeof rec.goal !== "string")
+      return { found: true, ok: false, steps: [] };
+    const dependsOn = toStringList(rec.dependsOn);
+    const verify = toStringList(rec.verify);
+    const filesHint = toStringList(rec.filesHint);
+    if (!dependsOn || !verify || !filesHint) return { found: true, ok: false, steps: [] };
+    const role =
+      typeof rec.role === "string" && STEP_ROLES.has(rec.role as LoopGraphNodeRole)
+        ? (rec.role as LoopGraphNodeRole)
+        : undefined;
+    steps.push({
+      id: rec.id.trim(),
+      title: rec.title,
+      goal: rec.goal,
+      dependsOn,
+      verify,
+      ...(filesHint.length > 0 ? { filesHint } : {}),
+      ...(role !== undefined ? { role } : {}),
+    });
+  }
+  return { found: true, ok: true, steps };
+};
+
+const toStepDraft = (step: LoopStepSpec): StepDraft => ({
+  id: step.id,
+  title: step.title,
+  goal: step.goal,
+  dependsOn: [...step.dependsOn],
+  verifyText: step.verify.join("\n"),
+  ...(step.filesHint && step.filesHint.length > 0 ? { filesHint: [...step.filesHint] } : {}),
+  ...(step.role !== undefined ? { role: step.role } : {}),
+});
+
+const fromStepDraft = (step: StepDraft): LoopStepSpec => ({
+  id: step.id,
+  title: step.title.trim(),
+  goal: step.goal.trim(),
+  dependsOn: [...step.dependsOn],
+  verify: step.verifyText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== ""),
+  ...(step.filesHint && step.filesHint.length > 0 ? { filesHint: [...step.filesHint] } : {}),
+  ...(step.role !== undefined ? { role: step.role } : {}),
+});
+
+const nextStepId = (steps: readonly StepDraft[]): string => {
+  const used = new Set(steps.map((s) => s.id));
+  let n = 1;
+  while (used.has(`step-${n}`)) n++;
+  return `step-${n}`;
+};
+
+function StepDependencyPicker({
+  step,
+  steps,
+  disabled,
+  onToggle,
+}: {
+  step: StepDraft;
+  steps: readonly StepDraft[];
+  disabled: boolean;
+  onToggle: (depId: string, checked: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const labelId = useId();
+  const otherSteps = steps.filter((other) => other.id !== step.id);
+  const labelOf = (target: StepDraft) =>
+    target.title.trim() || t("loop.steps.stepNumber", { index: steps.indexOf(target) + 1 });
+  const selectedText =
+    step.dependsOn.length === 0
+      ? t("loop.steps.dependsNone")
+      : step.dependsOn
+          .map((id) => {
+            const match = steps.find((s) => s.id === id);
+            return match ? labelOf(match) : id;
+          })
+          .join(", ");
+
+  return (
+    <Field name={`step-deps-${step.id}`}>
+      <FieldLabel id={labelId}>{t("loop.steps.dependsOn")}</FieldLabel>
+      <Menu>
+        <MenuTrigger
+          data-variant="outline"
+          data-kind="loop-step-deps"
+          aria-labelledby={labelId}
+          disabled={disabled || otherSteps.length === 0}
+        >
+          <span data-slot="loop-step-deps-value">{selectedText}</span>
+          <ChevronDownIcon size={12} />
+        </MenuTrigger>
+        <MenuContent>
+          {otherSteps.map((other) => (
+            <MenuCheckboxItem
+              key={other.id}
+              value={other.id}
+              checked={step.dependsOn.includes(other.id)}
+              closeOnSelect={false}
+              onCheckedChange={(checked) => onToggle(other.id, checked)}
+            >
+              {labelOf(other)}
+            </MenuCheckboxItem>
+          ))}
+        </MenuContent>
+      </Menu>
+    </Field>
+  );
+}
+
+function TicketSteps({
+  projectKey,
+  ticket,
+  stateType,
+  editable,
+  onSaved,
+  onReloadNeeded,
+}: {
+  projectKey: string;
+  ticket: LoopTicketDetail;
+  stateType: string | undefined;
+  editable: boolean;
+  onSaved: (body: string, updatedAt: string | null | undefined) => void;
+  onReloadNeeded: () => void;
+}) {
+  const { t } = useI18n();
+  const store = useAppStore();
+  const parsed = useMemo(() => parseBodySteps(ticket.body), [ticket.body]);
+  const [steps, setSteps] = useState<StepDraft[]>(() => parsed.steps.map(toStepDraft));
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<{ summary: string; reasons?: string[] } | undefined>();
+  const [savedNotice, setSavedNotice] = useState(false);
+  const lastBodyRef = useRef(ticket.body);
+
+  useEffect(() => {
+    if (lastBodyRef.current === ticket.body) return;
+    lastBodyRef.current = ticket.body;
+    if (!dirty) {
+      setSteps(parsed.steps.map(toStepDraft));
+      setError(undefined);
+    }
+  }, [ticket.body, parsed, dirty]);
+
+  const mutate = (updater: (prev: StepDraft[]) => StepDraft[]) => {
+    setSteps(updater);
+    setDirty(true);
+    setError(undefined);
+    setSavedNotice(false);
+  };
+
+  const addStep = () => {
+    store.track("loop_steps_edited", { action: "add" });
+    mutate((prev) => [
+      ...prev,
+      {
+        id: nextStepId(prev),
+        title: "",
+        goal: "",
+        dependsOn: [],
+        verifyText: "",
+      },
+    ]);
+  };
+
+  const removeStep = (id: string) => {
+    store.track("loop_steps_edited", { action: "remove" });
+    mutate((prev) =>
+      prev
+        .filter((s) => s.id !== id)
+        .map((s) =>
+          s.dependsOn.includes(id)
+            ? { ...s, dependsOn: s.dependsOn.filter((dep) => dep !== id) }
+            : s,
+        ),
+    );
+  };
+
+  const moveStep = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= steps.length) return;
+    store.track("loop_steps_edited", { action: "reorder" });
+    mutate((prev) => {
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const current = next[index];
+      const swapped = next[target];
+      if (!current || !swapped) return prev;
+      next[index] = swapped;
+      next[target] = current;
+      return next;
+    });
+  };
+
+  const updateStep = (id: string, patch: Partial<StepDraft>) => {
+    mutate((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+  };
+
+  const toggleDependency = (stepId: string, depId: string, checked: boolean) => {
+    mutate((prev) =>
+      prev.map((s) => {
+        if (s.id !== stepId) return s;
+        const nextDeps = checked
+          ? s.dependsOn.includes(depId)
+            ? s.dependsOn
+            : [...s.dependsOn, depId]
+          : s.dependsOn.filter((d) => d !== depId);
+        return { ...s, dependsOn: nextDeps };
+      }),
+    );
+  };
+
+  const resetDraft = () => {
+    setSteps(parsed.steps.map(toStepDraft));
+    setDirty(false);
+    setError(undefined);
+    setSavedNotice(false);
+  };
+
+  const saveSteps = async () => {
+    if (saving || !editable) return;
+    setSaving(true);
+    setError(undefined);
+    setSavedNotice(false);
+    const res = await store.saveLoopTicketSteps(projectKey, ticket.identifier, {
+      steps: steps.map(fromStepDraft),
+      body: ticket.body,
+      expectedUpdatedAt: ticket.updatedAt ?? null,
+      column: ticket.column,
+      ...(stateType !== undefined ? { stateType } : {}),
+    });
+    setSaving(false);
+    if (res.kind === "failed") {
+      if (res.reason === "invalid_graph") {
+        setError({ summary: t("loop.steps.invalid"), reasons: res.reasons });
+      } else {
+        setError({ summary: t(`loop.fail.${res.reason}`) });
+        if (
+          res.reason === "conflict" ||
+          res.reason === "not_found" ||
+          res.reason === "not_allowed"
+        ) {
+          onReloadNeeded();
+        }
+      }
+      return;
+    }
+    setDirty(false);
+    setSavedNotice(true);
+    onSaved(res.body, res.updatedAt);
+  };
+
+  if (!editable) {
+    const titleById = new Map(parsed.steps.map((s) => [s.id, s.title || s.id]));
+    return (
+      <DetailSection title={t("loop.steps.title")} count={parsed.steps.length}>
+        {parsed.steps.length === 0 ? (
+          <p data-slot="loop-detail-empty">{t("loop.steps.emptyReadOnly")}</p>
+        ) : (
+          <>
+            <p data-slot="loop-steps-note">{t("loop.steps.readOnlyNote")}</p>
+            <ol data-slot="loop-steps-readonly">
+              {parsed.steps.map((step, idx) => (
+                <li key={step.id} data-slot="loop-step-readonly">
+                  <div data-slot="loop-step-readonly-head">
+                    <span data-slot="loop-step-index">
+                      {t("loop.steps.stepNumber", { index: idx + 1 })}
+                    </span>
+                    <span data-slot="loop-step-readonly-title">{step.title}</span>
+                  </div>
+                  <dl data-slot="loop-graph-detail">
+                    {step.goal ? (
+                      <div data-slot="loop-graph-field">
+                        <dt>{t("loop.steps.goal")}</dt>
+                        <dd>{step.goal}</dd>
+                      </div>
+                    ) : null}
+                    {step.dependsOn.length > 0 ? (
+                      <div data-slot="loop-graph-field">
+                        <dt>{t("loop.steps.dependsOn")}</dt>
+                        <dd>{step.dependsOn.map((id) => titleById.get(id) ?? id).join(", ")}</dd>
+                      </div>
+                    ) : null}
+                    {step.verify.length > 0 ? (
+                      <div data-slot="loop-graph-field">
+                        <dt>{t("loop.steps.verify")}</dt>
+                        <dd>
+                          <ul data-slot="loop-graph-mono-list">
+                            {keyedStrings(step.verify).map(({ key, item }) => (
+                              <li key={key}>{item}</li>
+                            ))}
+                          </ul>
+                        </dd>
+                      </div>
+                    ) : null}
+                  </dl>
+                </li>
+              ))}
+            </ol>
+          </>
+        )}
+      </DetailSection>
+    );
+  }
+
+  return (
+    <DetailSection title={t("loop.steps.title")} count={steps.length}>
+      {parsed.found && !parsed.ok && !dirty ? (
+        <p data-slot="loop-steps-note">{t("loop.steps.parseError")}</p>
+      ) : null}
+      {steps.length === 0 ? (
+        <p data-slot="loop-detail-empty">{t("loop.steps.empty")}</p>
+      ) : (
+        <ol data-slot="loop-steps-list">
+          {steps.map((step, idx) => (
+            <li key={step.id} data-slot="loop-step-card">
+              <div data-slot="loop-step-head">
+                <span data-slot="loop-step-index">
+                  {t("loop.steps.stepNumber", { index: idx + 1 })}
+                </span>
+                <div data-slot="loop-step-controls">
+                  <Tip label={t("loop.steps.moveUp", { index: idx + 1 })}>
+                    <Button
+                      type="button"
+                      data-variant="ghost"
+                      data-kind="loop-step-icon"
+                      aria-disabled={saving || idx === 0 ? "true" : undefined}
+                      onClick={() => {
+                        if (!saving && idx > 0) moveStep(idx, -1);
+                      }}
+                    >
+                      <ChevronUpIcon size={14} />
+                    </Button>
+                  </Tip>
+                  <Tip label={t("loop.steps.moveDown", { index: idx + 1 })}>
+                    <Button
+                      type="button"
+                      data-variant="ghost"
+                      data-kind="loop-step-icon"
+                      aria-disabled={saving || idx === steps.length - 1 ? "true" : undefined}
+                      onClick={() => {
+                        if (!saving && idx < steps.length - 1) moveStep(idx, 1);
+                      }}
+                    >
+                      <ChevronDownIcon size={14} />
+                    </Button>
+                  </Tip>
+                  <Tip label={t("loop.steps.remove", { index: idx + 1 })}>
+                    <Button
+                      type="button"
+                      data-variant="ghost"
+                      data-kind="loop-step-icon"
+                      data-danger=""
+                      aria-disabled={saving ? "true" : undefined}
+                      onClick={() => {
+                        if (!saving) removeStep(step.id);
+                      }}
+                    >
+                      <TrashIcon size={14} />
+                    </Button>
+                  </Tip>
+                </div>
+              </div>
+              <div data-slot="loop-step-fields">
+                <TextField
+                  name={`step-title-${step.id}`}
+                  label={t("loop.steps.stepTitle")}
+                  maxLength={200}
+                  disabled={saving}
+                  value={step.title}
+                  onChange={(e) => updateStep(step.id, { title: e.currentTarget.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && isComposing(e)) e.preventDefault();
+                  }}
+                />
+                <StepDependencyPicker
+                  step={step}
+                  steps={steps}
+                  disabled={saving}
+                  onToggle={(depId, checked) => toggleDependency(step.id, depId, checked)}
+                />
+                <AreaField
+                  name={`step-goal-${step.id}`}
+                  label={t("loop.steps.goal")}
+                  kind="loop-step-goal"
+                  rows={2}
+                  disabled={saving}
+                  value={step.goal}
+                  onChange={(e) => updateStep(step.id, { goal: e.currentTarget.value })}
+                />
+                <AreaField
+                  name={`step-verify-${step.id}`}
+                  label={t("loop.steps.verify")}
+                  hint={t("loop.steps.verifyHint")}
+                  kind="loop-step-verify"
+                  rows={2}
+                  disabled={saving}
+                  value={step.verifyText}
+                  onChange={(e) => updateStep(step.id, { verifyText: e.currentTarget.value })}
+                />
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+      {error !== undefined ? (
+        <div data-slot="loop-steps-error" role="alert">
+          <p data-slot="loop-problem">{error.summary}</p>
+          {error.reasons && error.reasons.length > 0 ? (
+            <ul data-slot="loop-steps-reasons">
+              {keyedStrings(error.reasons).map(({ key, item }) => (
+                <li key={key}>{item}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : savedNotice ? (
+        <p data-slot="loop-steps-saved" role="status">
+          {t("loop.steps.saved")}
+        </p>
+      ) : null}
+      <div data-slot="loop-steps-actions">
+        <Button
+          type="button"
+          data-variant="outline"
+          data-kind="loop-steps-add"
+          disabled={saving}
+          onClick={addStep}
+        >
+          <PlusIcon size={14} />
+          <span>{t("loop.steps.add")}</span>
+        </Button>
+        <div data-slot="loop-steps-actions-end">
+          {dirty ? (
+            <Button type="button" data-variant="ghost" disabled={saving} onClick={resetDraft}>
+              {t("loop.steps.reset")}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            data-variant="solid"
+            data-kind="loop-steps-save"
+            disabled={saving || !dirty}
+            onClick={() => void saveSteps()}
+          >
+            {t("loop.steps.save")}
+          </Button>
+        </div>
+      </div>
+    </DetailSection>
+  );
+}
+
 type EditDraft = {
   title: string;
   body: string;
@@ -730,23 +1302,34 @@ export function TicketDrawer({
 
   const loaded = typeof ticket === "object" ? ticket : undefined;
   const headTicket = loaded ?? summary;
+  const columnMeta = useMemo(() => {
+    if (loaded === undefined) return undefined;
+    if (typeof board === "object" && board.kind === "ok") {
+      return board.columns.find((c) => c.name === loaded.column);
+    }
+    return undefined;
+  }, [board, loaded]);
   const isBacklog = useMemo(() => {
     if (loaded === undefined) return false;
-    if (typeof board === "object" && board.kind === "ok") {
-      const col = board.columns.find((c) => c.name === loaded.column);
-      if (col !== undefined) return col.stateType === "backlog";
-    }
+    if (columnMeta !== undefined) return columnMeta.stateType === "backlog";
     return (loaded.column ?? "").toLowerCase() === "backlog";
-  }, [board, loaded]);
+  }, [columnMeta, loaded]);
+  const isStepsEditable = useMemo(() => {
+    if (loaded === undefined) return false;
+    if (runKey === "running" || run?.state === "active") return false;
+    if (columnMeta !== undefined) {
+      return columnMeta.stateType === "backlog" || columnMeta.stateType === "unstarted";
+    }
+    const norm = (loaded.column ?? "").trim().toLowerCase();
+    return norm === "backlog" || norm === "todo" || norm === "to do";
+  }, [loaded, columnMeta, runKey, run]);
   const canEditAgent = useMemo(() => {
     if (loaded === undefined) return false;
-    if (typeof board === "object" && board.kind === "ok") {
-      const col = board.columns.find((c) => c.name === loaded.column);
-      if (col !== undefined) return col.stateType === "backlog" || col.stateType === "unstarted";
-    }
+    if (columnMeta !== undefined)
+      return columnMeta.stateType === "backlog" || columnMeta.stateType === "unstarted";
     const lower = (loaded.column ?? "").toLowerCase();
     return lower === "backlog" || lower === "todo";
-  }, [board, loaded]);
+  }, [columnMeta, loaded]);
   const currentAgent = loaded?.agent ?? null;
   const availableAgents = loaded?.availableAgents;
   const agentItems = useMemo(() => {
@@ -1130,6 +1713,26 @@ export function TicketDrawer({
               onJoin={onChatStarted}
             />
           ) : null}
+
+          <TicketSteps
+            projectKey={projectKey}
+            ticket={ticket}
+            stateType={columnMeta?.stateType}
+            editable={isStepsEditable}
+            onSaved={(body, updatedAt) => {
+              setTicket((prev) =>
+                typeof prev === "object"
+                  ? {
+                      ...prev,
+                      body,
+                      ...(updatedAt !== undefined ? { updatedAt } : {}),
+                    }
+                  : prev,
+              );
+              setRetryCount((n) => n + 1);
+            }}
+            onReloadNeeded={() => setRetryCount((n) => n + 1)}
+          />
 
           <DetailSection title={t("loop.detail.body")}>
             {ticket.body.trim() === "" ? (

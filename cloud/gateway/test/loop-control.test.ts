@@ -823,6 +823,25 @@ describe("Projects in cloud (CYC-610)", () => {
       expect(await call("cyc_gw_bob", "events/list", { projectKey: "team.ALPHA" })).toEqual(
         await call("cyc_gw_bob", "events/list", { projectKey: "team.NOPE" }),
       );
+      expect(
+        await call("cyc_gw_bob", LoopProtocol.LOOP_GRAPH_VALIDATE, {
+          project: "team.ALPHA",
+          nodes: [],
+        }),
+      ).toEqual(
+        await call("cyc_gw_bob", LoopProtocol.LOOP_GRAPH_VALIDATE, {
+          project: "team.NOPE",
+          nodes: [],
+        }),
+      );
+      expect(
+        await call("cyc_gw_bob", LoopProtocol.LOOP_GRAPH_VALIDATE, {
+          project: "team.BETA",
+          nodes: [{ id: "n1", title: "Step 1", goal: "Do it", verify: ["bun run check"] }],
+        }),
+      ).toMatchObject({
+        result: { ok: true, nodes: [{ id: "n1", title: "Step 1" }] },
+      });
 
       // Every method, pointed at the hidden Project, returns nothing of it and changes nothing in it.
       const methods = Object.entries(LoopProtocol)

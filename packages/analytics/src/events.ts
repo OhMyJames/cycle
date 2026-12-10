@@ -235,6 +235,24 @@ export const EVENTS = {
       "refused",
     ]),
   }),
+  loop_steps_edited: o({
+    action: z.enum(["add", "remove", "reorder"]),
+  }),
+  loop_steps_saved: o({
+    result: z.enum([
+      "ok",
+      "invalid_graph",
+      "no_server",
+      "offline",
+      "forbidden",
+      "conflict",
+      "not_allowed",
+      "not_found",
+      "refused",
+      "unsupported",
+    ]),
+    cleared: z.boolean(),
+  }),
   loop_project_view_opened: o({
     view: z.enum(["console", "kanban", "timeline", "documents"]),
     from: z.enum(["sidebar", "overview", "timeline", "notification", "board"]),
@@ -538,6 +556,7 @@ export const UI_EVENTS = [
   "loop_run_viewed",
   "loop_graph_viewed",
   "loop_graph_node_opened",
+  "loop_steps_edited",
   "loop_project_view_opened",
   "loop_console_shown",
   "loop_console_filtered",
