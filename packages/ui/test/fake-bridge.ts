@@ -17,6 +17,8 @@ import type {
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopCreateTicketInput,
+  LoopCreateTicketResult,
   LoopDismissBlockedRunResult,
   LoopDismissNoticesResult,
   LoopDismissNoticesTarget,
@@ -35,6 +37,8 @@ import type {
   LoopSurface,
   LoopTicketAnswer,
   LoopTimelineAnswer,
+  LoopUpdateTicketInput,
+  LoopUpdateTicketResult,
   PlanUsage,
   PluginFailure,
   PluginInfo,
@@ -125,6 +129,19 @@ export const fakeBridge = (
     /** What a state button comes to. Default: it worked. */
     /** What a batch comes to. Default: every ticket asked for worked. */
     loopActMany?: LoopManyResult;
+    loopCreateTicket?:
+      | LoopCreateTicketResult
+      | ((
+          projectKey: string,
+          input: LoopCreateTicketInput,
+        ) => LoopCreateTicketResult | Promise<LoopCreateTicketResult>);
+    loopUpdateTicket?:
+      | LoopUpdateTicketResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          input: LoopUpdateTicketInput,
+        ) => LoopUpdateTicketResult | Promise<LoopUpdateTicketResult>);
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
     loopDismissNotices?:
@@ -948,6 +965,24 @@ export const fakeBridge = (
           kind: "done",
           results: identifiers.map((identifier) => ({ identifier, outcome: "ok" as const })),
         },
+    ),
+    loopCreateTicket: record(
+      "loopCreateTicket",
+      async (projectKey: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult> =>
+        typeof options.loopCreateTicket === "function"
+          ? options.loopCreateTicket(projectKey, input)
+          : (options.loopCreateTicket ?? { kind: "ok", identifier: `${projectKey}-999` }),
+    ),
+    loopUpdateTicket: record(
+      "loopUpdateTicket",
+      async (
+        projectKey: string,
+        identifier: string,
+        input: LoopUpdateTicketInput,
+      ): Promise<LoopUpdateTicketResult> =>
+        typeof options.loopUpdateTicket === "function"
+          ? options.loopUpdateTicket(projectKey, identifier, input)
+          : (options.loopUpdateTicket ?? { kind: "ok", identifier }),
     ),
   };
   return {

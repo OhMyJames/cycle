@@ -773,3 +773,46 @@ describe("CYC-638 loop_notices_dismissed analytics", () => {
     expect(sent).toHaveLength(3);
   });
 });
+
+describe("CYC-648 loop_ticket_written analytics", () => {
+  test("accepts action create|update and result success|failure only, rejecting free text", () => {
+    expect(isUiEvent("loop_ticket_written")).toBe(false);
+    const { analytics, sent } = make();
+    for (const action of ["create", "update"] as const) {
+      for (const result of ["success", "failure"] as const) {
+        analytics.track("loop_ticket_written", { action, result });
+      }
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent[0]?.event).toBe("loop_ticket_written");
+    expect(sent[0]?.properties).toMatchObject({ action: "create", result: "success" });
+
+    expect(
+      analytics.trackUnchecked("loop_ticket_written", {
+        action: "create",
+        result: "success",
+        title: "Secret title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_written", {
+        action: "update",
+        result: "failure",
+        body: "Secret body",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_written", {
+        action: "delete",
+        result: "success",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_written", {
+        action: "create",
+        result: "conflict",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(4);
+  });
+});

@@ -7,6 +7,8 @@ import type {
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopCreateTicketInput,
+  LoopCreateTicketResult,
   LoopDismissNoticesTarget,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
@@ -24,6 +26,8 @@ import type {
   LoopSurface,
   LoopTicketAnswer,
   LoopTimelineEntry,
+  LoopUpdateTicketInput,
+  LoopUpdateTicketResult,
 } from "../api.ts";
 import { RequestGate, type StoreKit } from "./core.ts";
 
@@ -423,6 +427,29 @@ export class LoopSlice {
         : this.#kit.bridge.loopGraphAct(key, id, nodeId, action),
       offline,
     );
+
+  async #writeTicket<T extends { kind: string }>(
+    key: string,
+    call: () => Promise<T>,
+  ): Promise<T | { kind: "failed"; reason: "unsupported" | "offline" }> {
+    try {
+      const res = await call();
+      if (res.kind === "ok") await this.#reload(key);
+      return res;
+    } catch (e) {
+      return { kind: "failed", reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline" };
+    }
+  }
+
+  createTicket = (key: string, input: LoopCreateTicketInput): Promise<LoopCreateTicketResult> =>
+    this.#writeTicket(key, () => this.#kit.bridge.loopCreateTicket(key, input));
+
+  updateTicket = (
+    key: string,
+    id: string,
+    input: LoopUpdateTicketInput,
+  ): Promise<LoopUpdateTicketResult> =>
+    this.#writeTicket(key, () => this.#kit.bridge.loopUpdateTicket(key, id, input));
 
   actMany = async (
     key: string,

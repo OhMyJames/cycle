@@ -16,6 +16,7 @@ import { loadConfig } from "../src/config.ts";
 import { generateSigningKey } from "../src/keys.ts";
 import {
   createLoopControlPlane,
+  injectVerifiedActor,
   type LoopControlPlane,
   MAX_LOOP_RPC_BODY_BYTES,
 } from "../src/loop-control.ts";
@@ -1271,6 +1272,24 @@ describe("review fixes (CYC-610)", () => {
     } finally {
       await loop.close();
       gwStore.close();
+    }
+  });
+
+  test("injectVerifiedActor covers loop/tickets/create and loop/tickets/update", () => {
+    const user = { name: "Alice Chen", email: "alice@example.com" };
+    for (const method of [LoopProtocol.LOOP_TICKETS_CREATE, LoopProtocol.LOOP_TICKETS_UPDATE]) {
+      expect(
+        injectVerifiedActor(
+          method,
+          { project: "team.ALPHA", title: "x", actor: "spoofed", actorKind: "operator" },
+          user,
+        ),
+      ).toEqual({
+        project: "team.ALPHA",
+        title: "x",
+        actor: "Alice Chen (alice@example.com)",
+        actorKind: "desktop",
+      });
     }
   });
 });

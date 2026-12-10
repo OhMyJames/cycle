@@ -25,6 +25,13 @@ export type ApiTracker = Pick<Tracker, "get" | "listComments" | "comment"> & {
   moveToColumn(issue: Pick<T.Issue, "id">, columnId: number): Promise<void>;
   setLabelIds(issue: Pick<T.Issue, "id">, labelIds: number[]): Promise<void>;
   setDescription?(issue: T.Issue, description: string): Promise<void>;
+  setTitle?(issue: T.Issue, title: string): Promise<void>;
+  setPriority?(issue: T.Issue, priority: T.Priority | null): Promise<void>;
+  createIssue?: Tracker["createIssue"];
+  updateIssue?(
+    issue: Pick<T.Issue, "id">,
+    patch: { title?: string; description?: string; priority?: T.Priority | null },
+  ): Promise<void>;
   listIssueDocuments?: Tracker["listIssueDocuments"];
   getDocumentContent?: Tracker["getDocumentContent"];
 };
@@ -71,9 +78,13 @@ const must = <V>(v: V | null | undefined, reason: string): V => {
   if (v == null) throw invalid(reason);
   return v;
 };
-const [BOARD_TTL_MS, ELIGIBILITY_TTL_MS, ELIGIBILITY_BUDGET, PERMISSION_TTL_MS] = [
-  15_000, 60_000, 40, 86_400_000,
-];
+const [
+  BOARD_TTL_MS,
+  ELIGIBILITY_TTL_MS,
+  ELIGIBILITY_BUDGET,
+  PERMISSION_TTL_MS,
+  CREATE_IDEMPOTENCY_TTL_MS,
+] = [15_000, 60_000, 40, 86_400_000, 600_000];
 export const STALE_HEARTBEAT_MS = 15 * 60_000;
 const DEFAULT_ELIGIBILITY: EligibilityCfg = {
   maxCriteria: 8,
@@ -105,6 +116,8 @@ const HANDLED = new Set<string>([
   P.LOOP_NOTICES_DISMISS,
   P.LOOP_TICKET_GET,
   P.LOOP_TICKETS_ACT,
+  P.LOOP_TICKETS_CREATE,
+  P.LOOP_TICKETS_UPDATE,
   P.LOOP_INTENTS_RETRY,
   P.LOOP_GRAPH_ACT,
   P.LOOP_RUN_CANCEL,
@@ -499,6 +512,7 @@ export class LoopApiHandler {
   readonly #eligibilityGen = new Map<string, number>();
   readonly #reading = new Map<string, Promise<P.LoopBoard>>();
   readonly #writing = new Map<string, Promise<unknown>>();
+  readonly #createKeys = new Map<string, { key: string; at: number }>();
 
   constructor(api: LoopApi) {
     this.#api = api;
@@ -562,6 +576,8 @@ export class LoopApiHandler {
       return this.#ticket(p, d.key, d.roles);
     }
     if (m === P.LOOP_TICKETS_ACT) return this.#act(params, scope);
+    if (m === P.LOOP_TICKETS_CREATE) return this.#createTicket(params, scope);
+    if (m === P.LOOP_TICKETS_UPDATE) return this.#updateTicket(params, scope);
     if (m === P.LOOP_INTENTS_RETRY) return this.#retry(params, scope);
     if (m === P.LOOP_GRAPH_ACT) return this.#graphAct(params, scope);
     if (m === P.LOOP_RUN_CANCEL) return this.#cancelRun(params, scope);
@@ -832,6 +848,7 @@ export class LoopApiHandler {
       acceptance: acceptanceOf(issue.description),
       links: linksOf(issue.development, issue.description),
       ...(graph ? { graph: graphOf(graph, roles) } : {}),
+      updatedAt: issue.updatedAt ?? null,
     };
   }
 
@@ -1250,6 +1267,16 @@ export class LoopApiHandler {
     return res;
   }
 
+  #enqueueWrite<V>(pk: string, fn: () => Promise<V>): Promise<V> {
+    const run = (this.#writing.get(pk) ?? Promise.resolve()).then(fn);
+    this.#writing.set(
+      pk,
+      run.catch(() => {}),
+    );
+    this.#forgetBoard(pk);
+    return run;
+  }
+
   async #act(raw: unknown, scope?: ProjectScope): Promise<{ results: P.LoopTicketResult[] }> {
     const d = parseActorParams(P.LoopTicketsActParamsSchema, raw);
     const p = this.#project(d.project, scope);
@@ -1264,18 +1291,135 @@ export class LoopApiHandler {
       actor: d.actor,
       actorKind: d.actorKind,
     };
-    const run = (this.#writing.get(pk) ?? Promise.resolve()).then(() => this.#actAll(ctx, d.keys));
-    this.#writing.set(
-      pk,
-      run.catch(() => {}),
-    );
-    this.#forgetBoard(pk);
-    const results = await run;
+    const results = await this.#enqueueWrite(pk, () => this.#actAll(ctx, d.keys));
     const kept = this.#eligibility.get(pk);
     for (const key of d.keys) for (const k of keyForms(pk, key)) kept?.delete(k);
     this.#eligibilityGen.set(pk, (this.#eligibilityGen.get(pk) ?? 0) + 1);
     this.#forgetBoard(pk);
     return { results };
+  }
+
+  async #createTicket(raw: unknown, scope?: ProjectScope): Promise<P.LoopTicketsCreateResult> {
+    const d = parseActorParams(P.LoopTicketsCreateParamsSchema, raw);
+    const p = this.#project(d.project, scope);
+    const pk = d.project;
+    const res = await this.#enqueueWrite(pk, async (): Promise<P.LoopTicketsCreateResult> => {
+      let out: P.LoopTicketsCreateResult;
+      try {
+        out = await this.#createOne(p, d);
+      } catch (e) {
+        out = { status: "failed", reason: failWord(e) };
+      }
+      const extra = out.status === "failed" ? { reason: out.reason } : {};
+      p.store.action(out.status === "ok" ? out.key : "ticket:create", "ticket_create", {
+        actor: d.actor,
+        actorKind: d.actorKind,
+        status: out.status,
+        ...extra,
+      });
+      return out;
+    });
+    this.#eligibilityGen.set(pk, (this.#eligibilityGen.get(pk) ?? 0) + 1);
+    this.#forgetBoard(pk);
+    return res;
+  }
+
+  async #createOne(
+    p: ProjectApi,
+    d: z.infer<typeof P.LoopTicketsCreateParamsSchema>,
+  ): Promise<P.LoopTicketsCreateResult> {
+    if (!p.tracker.createIssue) return { status: "failed", reason: "refused" };
+    const nowMs = this.#api.now().getTime();
+    const idemKey = d.idempotencyKey ? `${p.projectKey}:${d.idempotencyKey}` : undefined;
+    if (idemKey !== undefined) {
+      for (const [k, v] of this.#createKeys)
+        if (nowMs - v.at >= CREATE_IDEMPOTENCY_TTL_MS) this.#createKeys.delete(k);
+      const hit = this.#createKeys.get(idemKey);
+      if (hit !== undefined) return { status: "ok", key: hit.key };
+    }
+    const setup = setupOf(await p.tracker.getProject());
+    const backlog = setup.columns.find((c) => c.stateType === "backlog");
+    const typeId = resolveTypeId(p, setup, d.type);
+    if (!backlog || typeId === undefined) return { status: "failed", reason: "refused" };
+    const created = await p.tracker.createIssue({
+      typeId,
+      title: d.title,
+      description: d.body,
+      columnId: backlog.id,
+      parentId: null,
+      ...(d.priority ? { priority: d.priority } : {}),
+    });
+    const key = `${T.shortProjectKey(p.projectKey)}-${created.number}`;
+    if (idemKey !== undefined) this.#createKeys.set(idemKey, { key, at: nowMs });
+    return { status: "ok", key };
+  }
+
+  async #updateTicket(raw: unknown, scope?: ProjectScope): Promise<P.LoopTicketsUpdateResult> {
+    const d = parseActorParams(P.LoopTicketsUpdateParamsSchema, raw);
+    const p = this.#project(d.project, scope);
+    const pk = d.project;
+    const res = await this.#enqueueWrite(pk, async (): Promise<P.LoopTicketsUpdateResult> => {
+      let out: P.LoopTicketsUpdateResult;
+      try {
+        out = await this.#updateOne(p, d);
+      } catch (e) {
+        out = { status: "failed", reason: failWord(e) };
+      }
+      const extra = out.status === "failed" ? { reason: out.reason } : {};
+      p.store.action(d.key, "ticket_update", {
+        actor: d.actor,
+        actorKind: d.actorKind,
+        status: out.status,
+        ...extra,
+      });
+      return out;
+    });
+    const kept = this.#eligibility.get(pk);
+    for (const k of keyForms(pk, d.key)) kept?.delete(k);
+    this.#eligibilityGen.set(pk, (this.#eligibilityGen.get(pk) ?? 0) + 1);
+    this.#forgetBoard(pk);
+    return res;
+  }
+
+  async #updateOne(
+    p: ProjectApi,
+    d: P.LoopTicketsUpdateParams,
+  ): Promise<P.LoopTicketsUpdateResult> {
+    const parsed = T.resolveProjectIssueKey(p.projectKey, d.key);
+    if (!parsed) return { status: "failed", reason: "not_found" };
+    const runKey = p.store.findRun(p.projectKey, d.key)?.key ?? parsed.shortKey;
+    const write = async (): Promise<P.LoopTicketsUpdateResult> => {
+      const [rawProject, issue] = await Promise.all([
+        p.tracker.getProject(),
+        this.#getOrNotFound(p, parsed.number),
+      ]);
+      const setup = setupOf(rawProject);
+      if (!issue) return { status: "failed", reason: "not_found" };
+      if (setup.columns.find((c) => c.id === issue.columnId)?.stateType !== "backlog")
+        return { status: "failed", reason: "not_allowed" };
+      if (
+        p.store.pendingIntents().some((i) => {
+          const rp = T.resolveProjectIssueKey(p.projectKey, i.runKey);
+          return rp?.number === parsed.number;
+        })
+      )
+        return { status: "failed", reason: "conflict" };
+      if (!issue.updatedAt || !d.expectedUpdatedAt || issue.updatedAt !== d.expectedUpdatedAt)
+        return { status: "failed", reason: "conflict" };
+      const patch: { title?: string; description?: string; priority?: T.Priority | null } = {
+        ...(d.title !== undefined ? { title: d.title } : {}),
+        ...(d.body !== undefined ? { description: d.body } : {}),
+        ...(d.priority !== undefined ? { priority: d.priority } : {}),
+      };
+      if (!(await writeIssuePatch(p.tracker, issue, patch)))
+        return { status: "failed", reason: "refused" };
+      const fresh = await this.#getOrNotFound(p, parsed.number).catch(() => null);
+      return { status: "ok", key: issue.key, updatedAt: fresh?.updatedAt ?? null };
+    };
+    if (!p.runIfInactive) return write();
+    const guarded = await p.runIfInactive(runKey, write);
+    if (guarded.status !== "ok") return { status: "failed", reason: "conflict" };
+    return guarded.value;
   }
 
   async #actAll(ctx: ActCtx, keys: string[]): Promise<P.LoopTicketResult[]> {
@@ -1556,6 +1700,46 @@ const reasonSummary = (reason: unknown): string => {
   return text.length > 200 ? `${text.slice(0, 199)}…` : text;
 };
 
+const resolveTypeId = (p: ProjectApi, s: Setup, type: P.LoopTicketType): number | undefined => {
+  const opts = p.eligibility ?? DEFAULT_ELIGIBILITY;
+  const preferred =
+    type === "Feature"
+      ? opts.featureType
+      : type === "Bug"
+        ? opts.bugType
+        : type === "Design"
+          ? opts.designType
+          : opts.researchType;
+  for (const candidate of [preferred, type]) {
+    if (!candidate) continue;
+    const lo = candidate.toLowerCase();
+    const hit = [...s.types].find(([, n]) => n.toLowerCase() === lo)?.[0];
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+};
+
+const writeIssuePatch = async (
+  tr: ApiTracker,
+  issue: T.Issue,
+  patch: { title?: string; description?: string; priority?: T.Priority | null },
+): Promise<boolean> => {
+  if (tr.updateIssue) {
+    await tr.updateIssue(issue, patch);
+    return true;
+  }
+  if (
+    (patch.title !== undefined && !tr.setTitle) ||
+    (patch.description !== undefined && !tr.setDescription) ||
+    (patch.priority !== undefined && !tr.setPriority)
+  )
+    return false;
+  if (patch.title !== undefined) await tr.setTitle?.(issue, patch.title);
+  if (patch.description !== undefined) await tr.setDescription?.(issue, patch.description);
+  if (patch.priority !== undefined) await tr.setPriority?.(issue, patch.priority);
+  return true;
+};
+
 const counts = (method: string, result: unknown): string => {
   const r = rec(result);
   if (method === P.LOOP_TICKETS_ACT) {
@@ -1563,6 +1747,8 @@ const counts = (method: string, result: unknown): string => {
     const n = (s: string) => res.filter((x) => x.status === s).length;
     return `ok=${n("ok")} skipped=${n("skipped")} failed=${n("failed")}`;
   }
+  if (method === P.LOOP_TICKETS_CREATE || method === P.LOOP_TICKETS_UPDATE)
+    return r.status === "ok" ? `ok key=${r.key}` : `failed reason=${r.reason}`;
   if (method === P.LOOP_INTENTS_RETRY) return `retried=${r.retried}`;
   if (method === P.LOOP_OPERATOR_ACTIONS_LIST) return `actions=${list(r.actions).length}`;
   if (method === P.LOOP_NOTICES_LIST) return `notices=${list(r.notices).length}`;

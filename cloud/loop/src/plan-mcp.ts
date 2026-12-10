@@ -361,6 +361,10 @@ export class PlanTracker implements Tracker {
   }
   #writeIssue = async (issueId: number, patch: Record<string, unknown>) =>
     void (await this.#write("update_issue", { issueId, ...patch }));
+  updateIssue = (
+    issue: Pick<T.Issue, "id">,
+    patch: { title?: string; description?: string; priority?: T.Priority | null },
+  ) => this.#writeIssue(issue.id, patch);
   setLabelIds = (issue: Pick<T.Issue, "id">, labelIds: number[]) =>
     this.#writeIssue(issue.id, { labelIds });
   setDescription = (issue: T.Issue, description: string) =>
