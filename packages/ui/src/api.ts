@@ -1510,6 +1510,7 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
   updatedAt?: string | null;
   agent?: string | null;
   availableAgents?: LoopAgentOption[];
+  chatSession?: { locationId: string; sessionId: string };
 };
 export type LoopTicketAnswer =
   | { kind: "ok"; ticket: LoopTicketDetail }

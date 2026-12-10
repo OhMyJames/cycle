@@ -505,17 +505,48 @@ const readTicket = async (
   };
 };
 
+const findExistingTicketChat = async (
+  chat: Pick<ChatDeps, "locationId" | "store" | "sessions"> | undefined,
+  project: string,
+  key: string,
+): Promise<{ locationId: string; sessionId: string } | undefined> => {
+  if (!chat) return undefined;
+  const storeKey = `${project}/${key}`;
+  const stored = await chat.store?.get(storeKey).catch(() => undefined);
+  const list = chat.sessions ? await chat.sessions().catch(() => undefined) : undefined;
+  if (stored) {
+    const match = list?.find((s) => s.sessionId === stored.sessionId);
+    if (list === undefined || (match !== undefined && !match.archived)) {
+      return { locationId: stored.locationId, sessionId: stored.sessionId };
+    }
+  }
+  const adopted = list?.find(
+    (s) =>
+      !s.archived &&
+      s.origin?.kind === "ticket_chat" &&
+      s.origin.project === project &&
+      s.origin.ticket === key,
+  );
+  if (adopted) return { locationId: chat.locationId, sessionId: adopted.sessionId };
+  return undefined;
+};
+
 export const answerTicket = async (
   l: LoopOpt,
   k: unknown,
   id: unknown,
   t: Track,
+  chat?: Pick<ChatDeps, "locationId" | "store" | "sessions">,
 ): Promise<UI.LoopTicketAnswer> => {
   if (!l) return NO_SERVER;
   const key = idOf(k, id);
   if (!key) return UNREACHABLE;
   const ans = await readTicket(l, k as string, key);
-  if (ans.kind === "ok") t("loop_ticket_opened", {});
+  if (ans.kind === "ok") {
+    t("loop_ticket_opened", {});
+    const chatSession = await findExistingTicketChat(chat, k as string, key);
+    if (chatSession) return { kind: "ok", ticket: { ...ans.ticket, chatSession } };
+  }
   return ans;
 };
 

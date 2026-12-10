@@ -1233,6 +1233,46 @@ describe("a conversation about a ticket (CYC-389)", () => {
       prompted: true,
     });
   });
+
+  test("answerTicket surfaces an existing ticket chat session (including for watch tickets) and skips archived sessions", async () => {
+    const { loop, close } = await withChat("watch");
+    const store = memoryTicketChatStore();
+    await store.set("CYC/CYC-9", { locationId: "local", sessionId: "tc-saved", prompted: true });
+
+    const fromStore = await answerTicket(loop, "CYC", "CYC-9", (() => {}) as never, {
+      locationId: "local",
+      store,
+      sessions: async () => [{ sessionId: "tc-saved", archived: false }],
+    });
+    expect(fromStore.kind === "ok" && fromStore.ticket.chatSession).toEqual({
+      locationId: "local",
+      sessionId: "tc-saved",
+    });
+
+    const archived = await answerTicket(loop, "CYC", "CYC-9", (() => {}) as never, {
+      locationId: "local",
+      store,
+      sessions: async () => [{ sessionId: "tc-saved", archived: true }],
+    });
+    expect(archived.kind === "ok" && archived.ticket.chatSession).toBeUndefined();
+
+    const fromOrigin = await answerTicket(loop, "CYC", "CYC-9", (() => {}) as never, {
+      locationId: "local",
+      store: memoryTicketChatStore(),
+      sessions: async () => [
+        {
+          sessionId: "tc-origin",
+          archived: false,
+          origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-9" },
+        },
+      ],
+    });
+    expect(fromOrigin.kind === "ok" && fromOrigin.ticket.chatSession).toEqual({
+      locationId: "local",
+      sessionId: "tc-origin",
+    });
+    await close();
+  });
 });
 
 type Reply = (method: string, params: Record<string, unknown>) => unknown;

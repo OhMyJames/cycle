@@ -343,14 +343,18 @@ export function TicketStage({
   );
 }
 
+export type OpenTicketChat = (identifier: string, locationId: string, sessionId: string) => void;
+
 function TicketChat({
   projectKey,
   ticket,
   onStarted,
+  onOpenTicketChat,
 }: {
   projectKey: string;
   ticket: LoopTicketDetail;
   onStarted: () => void;
+  onOpenTicketChat?: OpenTicketChat | undefined;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -359,13 +363,15 @@ function TicketChat({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<LoopChatFailure | undefined>();
   const [orphan, setOrphan] = useState<{ locationId: string; sessionId: string } | undefined>();
-  if (ticket.chat === "none") return null;
-  if (ticket.chat === "watch")
-    return (
-      <p data-slot="loop-chat-note" data-kind="loop-watch">
-        {t("loop.chat.watch")}
-      </p>
-    );
+  if (ticket.chat !== "new") return null;
+  const openSession = (locationId: string, sessionId: string) => {
+    if (onOpenTicketChat !== undefined) {
+      onOpenTicketChat(ticket.identifier, locationId, sessionId);
+      return;
+    }
+    onStarted();
+    void store.selectSession(locationId, sessionId);
+  };
   const selectedAgent =
     chosenAgent !== "auto" && localAgents.some((a) => a.id === chosenAgent) ? chosenAgent : "auto";
   const selectedLabel =
@@ -388,8 +394,7 @@ function TicketChat({
         setOrphan({ locationId: result.locationId, sessionId: result.sessionId });
       return;
     }
-    onStarted();
-    await store.selectSession(result.locationId, result.sessionId);
+    openSession(result.locationId, result.sessionId);
   };
   return (
     <span data-slot="loop-chat">
@@ -437,10 +442,7 @@ function TicketChat({
         <Button
           data-variant="outline"
           data-kind="loop-chat-open"
-          onClick={() => {
-            onStarted();
-            void store.selectSession(orphan.locationId, orphan.sessionId);
-          }}
+          onClick={() => openSession(orphan.locationId, orphan.sessionId)}
         >
           {t("loop.chat.openMade")}
         </Button>
@@ -642,6 +644,7 @@ export function TicketDrawer({
   busyAction,
   onClose,
   onChatStarted,
+  onOpenTicketChat,
   problem,
   version,
 }: {
@@ -655,6 +658,7 @@ export function TicketDrawer({
   busyAction?: string | undefined;
   onClose: () => void;
   onChatStarted: () => void;
+  onOpenTicketChat?: OpenTicketChat | undefined;
   problem: ReactNode;
   version: number;
 }) {
@@ -729,6 +733,20 @@ export function TicketDrawer({
   }, [store, projectKey, identifier, activity, closing, runKey]);
 
   const loaded = typeof ticket === "object" ? ticket : undefined;
+  const existingFromSessions = useAppState((s) => {
+    for (const list of Object.values(s.sessions)) {
+      const hit = list.find(
+        (x) =>
+          !x.archived &&
+          x.origin?.kind === "ticket_chat" &&
+          x.origin.project === projectKey &&
+          x.origin.ticket === identifier,
+      );
+      if (hit !== undefined) return { locationId: hit.locationId, sessionId: hit.sessionId };
+    }
+    return undefined;
+  });
+  const existingChat = loaded?.chatSession ?? existingFromSessions;
   const headTicket = loaded ?? summary;
   const isBacklog = useMemo(() => {
     if (loaded === undefined) return false;
@@ -1015,7 +1033,8 @@ export function TicketDrawer({
 
           {isBacklog ||
           ticket.actions.length > 0 ||
-          ticket.chat !== "none" ||
+          ticket.chat === "new" ||
+          existingChat !== undefined ||
           ticket.attention !== undefined ||
           waitingOn(ticket.identifier) ? (
             <div data-slot="loop-detail-actions">
@@ -1040,13 +1059,41 @@ export function TicketDrawer({
                 />
               ) : null}
               {ticket.chat === "new" ? (
-                <TicketChat projectKey={projectKey} ticket={ticket} onStarted={onChatStarted} />
+                <TicketChat
+                  projectKey={projectKey}
+                  ticket={ticket}
+                  onStarted={onChatStarted}
+                  onOpenTicketChat={onOpenTicketChat}
+                />
+              ) : existingChat !== undefined ? (
+                <Button
+                  data-variant="outline"
+                  data-kind="loop-chat-existing"
+                  aria-label={`${t("loop.chat.openExisting")} ${ticket.identifier}`}
+                  onClick={() => {
+                    if (onOpenTicketChat !== undefined) {
+                      onOpenTicketChat(
+                        ticket.identifier,
+                        existingChat.locationId,
+                        existingChat.sessionId,
+                      );
+                    } else {
+                      onChatStarted();
+                      void store.selectSession(existingChat.locationId, existingChat.sessionId);
+                    }
+                  }}
+                >
+                  <MessageIcon size={14} />
+                  <span>{t("loop.chat.openExisting")}</span>
+                </Button>
               ) : null}
             </div>
           ) : null}
 
           {ticket.chat === "watch" ? (
-            <TicketChat projectKey={projectKey} ticket={ticket} onStarted={onChatStarted} />
+            <p data-slot="loop-chat-note" data-kind="loop-watch">
+              {t("loop.chat.watch")}
+            </p>
           ) : null}
 
           <div data-slot="loop-detail-agent">
@@ -1178,6 +1225,7 @@ export function useTicketDrawer(
   onOpen: (identifier: string) => void,
   onBack: () => void,
   onChatStarted: () => void,
+  onOpenTicketChat?: OpenTicketChat | undefined,
 ) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -1293,6 +1341,7 @@ export function useTicketDrawer(
         act={act}
         busyAction={busyAction}
         onChatStarted={onChatStarted}
+        onOpenTicketChat={onOpenTicketChat}
         onClose={() => {
           setProblem(undefined);
           onBack();

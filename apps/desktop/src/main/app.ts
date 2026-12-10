@@ -434,7 +434,7 @@ export const startApp = async (options: AppOptions) => {
     loopBoard: (k) => Loop.answerBoard(lp(), k, track),
     loopTimeline: (k, opts) => Loop.answerTimeline(lp(), k, opts, track),
     loopStats: (k) => Loop.answerStats(lp(), k, track),
-    loopTicket: (k, id) => Loop.answerTicket(lp(), k, id, track),
+    loopTicket: (k, id) => Loop.answerTicket(lp(), k, id, track, chatDeps(ticketChatStore)),
     loopRun: (k, id) => Loop.answerRun(lp(), k, id),
     loopCancelRun: (k, id) => Loop.cancelLoopRun(lp(), k, id, track),
     loopDismissBlockedRun: (k, id) => Loop.dismissBlockedLoopRun(lp(), k, id, track),
