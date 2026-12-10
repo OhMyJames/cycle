@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
@@ -61,8 +62,8 @@ export class SocketAdapter {
 }
 
 export class AlreadyRunningError extends Error {
-  constructor(path: string) {
-    super(`Something is already listening on ${path}`);
+  constructor(path: string, message = `Something is already listening on ${path}`) {
+    super(message);
     this.name = "AlreadyRunningError";
   }
 }
@@ -154,7 +155,9 @@ export const listenUnix = async (opts: {
   return {
     close: () => {
       server.stop(true);
-      void rm(path, { force: true });
+      try {
+        rmSync(path, { force: true });
+      } catch {}
     },
   };
 };

@@ -16,7 +16,14 @@ import { CloudTicketsStore } from "./connectors/cloud-tickets-store.ts";
 import { ConnectorService } from "./connectors/service.ts";
 import type { TicketsStore } from "./connectors/tickets-mcp.ts";
 import { blobsDir } from "./data-dir.ts";
-import { AgentDefaults, CycleDb, commandsKey, isCommandsData, SqliteLogStore } from "./db.ts";
+import {
+  AgentDefaults,
+  CycleDb,
+  type CycleDbRetryOptions,
+  commandsKey,
+  isCommandsData,
+  SqliteLogStore,
+} from "./db.ts";
 import { Docs } from "./docs.ts";
 import { documentStoreDocAdapter, isDocVersionConflict } from "./documents/doc-adapter.ts";
 import { DocumentProjectResolver } from "./documents/project-resolver.ts";
@@ -79,6 +86,7 @@ export type DaemonOptions = {
   extensions?: HostExtensionBundle;
   updateState?: () => P.DaemonUpdateState;
   onSettled?: () => void;
+  dbOpen?: CycleDbRetryOptions;
 };
 
 export const defaultTerminals = (
@@ -453,7 +461,11 @@ export class Daemon {
   static async start(
     options: Omit<DaemonOptions, "agents"> & { agents: AgentDefinition[] | AgentsFactory },
   ): Promise<Daemon> {
-    const db = CycleDb.open(options.dataDir);
+    const dbLog = options.dbOpen?.log ?? options.log;
+    const db = await CycleDb.openWithRetry(options.dataDir, {
+      ...options.dbOpen,
+      ...(dbLog ? { log: dbLog } : {}),
+    });
     try {
       const agentSettings = new settings.AgentSettings(db, options.log);
       const clients = new Clients(options.log ?? silentLogger);

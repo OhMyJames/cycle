@@ -4,9 +4,10 @@ import * as fsp from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import * as ch from "./channel.ts";
 import type { Paths } from "./config.ts";
-import type { Logger } from "./logger.ts";
+import { errorText, type Logger } from "./logger.ts";
 import { startDetached } from "./proxy.ts";
 import type { ReleaseKeys } from "./release-keys.ts";
+import { isStartLocked } from "./start-lock.ts";
 import { isListening } from "./transport/server.ts";
 import { olderThan, VERSION_FORMAT } from "./version.ts";
 
@@ -111,8 +112,48 @@ export const checkFolder =
     }
   };
 
-export const startAndWait = async (paths: Paths, exe: string, ms = 30_000) => {
-  const child = startDetached(paths, [exe]);
+export type StartAndWaitResult = {
+  listening: boolean;
+  kill: () => void;
+  exited?: () => boolean;
+  reason?: "exited" | "timeout";
+};
+export type StartAndWaitDeps = {
+  spawn?: typeof startDetached;
+  listening?: (socket: string) => Promise<boolean>;
+  pollMs?: number;
+};
+
+export const cleanStaleSocket = async (socketPath: string): Promise<boolean> => {
+  const found = await fsp.lstat(socketPath).catch(() => undefined);
+  if (!found?.isSocket()) return false;
+  if (await isListening(socketPath)) return false;
+  await fsp.rm(socketPath, { force: true });
+  return true;
+};
+
+export const startAndWait = async (
+  paths: Paths,
+  exe: string,
+  ms = 30_000,
+  deps?: StartAndWaitDeps,
+): Promise<StartAndWaitResult> => {
+  const listening = deps?.listening ?? isListening;
+  const spawn = deps?.spawn ?? startDetached;
+  const pollMs = deps?.pollMs ?? 100;
+  const noop = () => {};
+  const at = Date.now();
+  if (await listening(paths.socket)) return { listening: true, kill: noop };
+  while (
+    (await isStartLocked(paths.dataDir, { socketPath: paths.socket, listening })) &&
+    Date.now() - at < ms
+  ) {
+    if (await listening(paths.socket)) return { listening: true, kill: noop };
+    await Bun.sleep(pollMs);
+  }
+  if (await listening(paths.socket)) return { listening: true, kill: noop };
+  if (Date.now() - at >= ms) return { listening: false, kill: noop, reason: "timeout" };
+  const child = spawn(paths, [exe]);
   const kill = () => {
     if (!child.exited()) {
       try {
@@ -120,11 +161,115 @@ export const startAndWait = async (paths: Paths, exe: string, ms = 30_000) => {
       } catch {}
     }
   };
-  for (const at = Date.now(); Date.now() - at < ms; await Bun.sleep(100)) {
-    if (await isListening(paths.socket)) return { listening: true, kill };
-    if (child.exited()) break;
+  const exited = () => child.exited();
+  for (; Date.now() - at < ms; await Bun.sleep(pollMs)) {
+    if (await listening(paths.socket)) return { listening: true, kill, exited };
+    if (
+      child.exited() &&
+      !(await isStartLocked(paths.dataDir, { socketPath: paths.socket, listening }))
+    )
+      break;
   }
-  return { listening: await isListening(paths.socket), kill };
+  const up = await listening(paths.socket);
+  return {
+    listening: up,
+    kill,
+    exited,
+    ...(up ? {} : { reason: child.exited() ? "exited" : "timeout" }),
+  };
+};
+
+export type SwitchOptions = {
+  paths: Paths;
+  installDir: string;
+  stateFile: string;
+  fromVersion: string;
+  staged: Staged;
+  close: (beforeRelease?: () => Promise<void>) => Promise<void>;
+  log: Pick<Logger, "info" | "warn"> & { close?: () => void };
+  startTimeoutMs?: number;
+  startDeps?: StartAndWaitDeps;
+  rollbackTimeoutMs?: number;
+  rollbackDeps?: StartAndWaitDeps;
+  onDone?: () => void;
+};
+
+export type SwitchOutcome = {
+  outcome: "switched" | "rolled_back";
+  reason?: string;
+};
+
+const waitUntilSettled = async (
+  paths: Paths,
+  exited?: () => boolean,
+  maxMs = 2_000,
+): Promise<void> => {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    const childDone = exited ? exited() : true;
+    if (childDone && !(await isStartLocked(paths.dataDir, { socketPath: paths.socket }))) return;
+    await Bun.sleep(25);
+  }
+};
+
+export const applySwitch = async (opts: SwitchOptions): Promise<SwitchOutcome> => {
+  const { paths, installDir, stateFile, fromVersion, staged, close, log } = opts;
+  let swapped = false;
+  let swapError: unknown;
+  await close(async () => {
+    try {
+      await swapIn(installDir);
+      swapped = true;
+    } catch (e) {
+      swapError = e;
+      throw e;
+    }
+  });
+  const program = join(installDir, "cycle");
+  let rollbackReason: string;
+  try {
+    if (swapped) {
+      const started = await startAndWait(paths, program, opts.startTimeoutMs, opts.startDeps);
+      if (started.listening) return { outcome: "switched" };
+      rollbackReason =
+        started.reason === "exited"
+          ? "new daemon exited before listening"
+          : "new daemon did not start listening in time";
+      started.kill();
+      await waitUntilSettled(paths, started.exited);
+      await cleanStaleSocket(paths.socket).catch(() => false);
+      await swapBack(installDir).catch((e: unknown) =>
+        log.warn("self_update_swap_back_failed", { error: errorText(e) }),
+      );
+    } else {
+      rollbackReason =
+        swapError !== undefined ? `swap failed: ${errorText(swapError)}` : "swap failed";
+      await forgetStaged(installDir).catch(() => {});
+      await cleanStaleSocket(paths.socket).catch(() => false);
+    }
+    await recordBad(stateFile, staged.version).catch(() => {});
+    log.warn("self_update_rolled_back", {
+      from: fromVersion,
+      to: staged.version,
+      reason: rollbackReason,
+    });
+    const rolledBack = await startAndWait(
+      paths,
+      program,
+      opts.rollbackTimeoutMs,
+      opts.rollbackDeps,
+    ).catch(() => ({ listening: false, kill: () => {} }));
+    if (!rolledBack.listening) {
+      log.warn("self_update_rollback_start_failed", {
+        from: fromVersion,
+        to: staged.version,
+      });
+    }
+    return { outcome: "rolled_back", reason: rollbackReason };
+  } finally {
+    log.close?.();
+    opts.onDone?.();
+  }
 };
 
 export const whyNotUpdatable = (o: {
@@ -321,12 +466,16 @@ export class SelfUpdate {
   }
 
   async #adoptStaged(): Promise<void> {
+    const bad = await readBad(this.#d.stateFile);
+    if (this.#pending && bad.includes(this.#pending.version)) {
+      this.#d.log.warn("self_update_failed_before", { to: this.#pending.version });
+      this.#pending = undefined;
+      this.#skipped = "failed_before";
+      this.#resetPhase();
+    }
     const staged = await readStaged(this.#d.installDir);
     if (!staged) return;
-    if (
-      !olderThan(this.#d.version, staged.version) ||
-      (await readBad(this.#d.stateFile)).includes(staged.version)
-    ) {
+    if (!olderThan(this.#d.version, staged.version) || bad.includes(staged.version)) {
       await forgetStaged(this.#d.installDir);
       return;
     }
