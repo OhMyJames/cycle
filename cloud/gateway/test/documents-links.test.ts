@@ -12,6 +12,7 @@ import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 import type {
   DocumentRecord,
   DocumentTicketLinkRecord,
+  DocumentVersionRecord,
   ProjectInput,
   TicketDocumentRecord,
   User,
@@ -26,7 +27,8 @@ const _scopeChecks: [
   AssertExact<FirstParam<SqliteGatewayStore["detachDocumentFromTicket"]>, DocumentScope>,
   AssertExact<FirstParam<SqliteGatewayStore["listTicketDocuments"]>, DocumentScope>,
   AssertExact<FirstParam<SqliteGatewayStore["listDocumentTickets"]>, DocumentScope>,
-] = [true, true, true, true];
+  AssertExact<FirstParam<SqliteGatewayStore["createDocumentForTicket"]>, DocumentScope>,
+] = [true, true, true, true, true];
 void _scopeChecks;
 
 const BASE = "https://cycle.test/gateway";
@@ -549,5 +551,172 @@ describe("document-ticket links: membership, cross-project rejection, auth", () 
     expect(listRes.status).toBe(200);
     const listed = (await listRes.json()) as { documents: TicketDocumentRecord[] };
     expect(listed.documents.map((d) => d.id)).toEqual([created.document.id]);
+  });
+});
+
+describe("document-ticket links: create and attach in one step", () => {
+  test("creates a document under tickets/<ticketKey>/ and attaches it atomically", async () => {
+    const alice = login("alice");
+    store.createProject(makeProject("alpha"));
+    store.addProjectMember("alpha", alice.id);
+    const token = accessJwt(alice.id);
+
+    const res1 = await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", token, {
+      path: "spec.md",
+      content: "# Spec\n",
+      contentType: "text/markdown",
+      via: "desktop",
+    });
+    expect(res1.status).toBe(201);
+    const body1 = (await res1.json()) as {
+      document: DocumentRecord;
+      version: DocumentVersionRecord;
+      link: DocumentTicketLinkRecord;
+    };
+    expect(body1.document).toMatchObject({
+      projectKey: "alpha",
+      path: "tickets/CYC-653/spec.md",
+      createdBy: alice.id,
+      latestVersion: 1,
+    });
+    expect(body1.version).toMatchObject({
+      documentId: body1.document.id,
+      version: 1,
+      contentType: "text/markdown",
+      via: "desktop",
+    });
+    expect(body1.link).toEqual({
+      projectKey: "alpha",
+      ticketKey: "CYC-653",
+      documentId: body1.document.id,
+      createdBy: alice.id,
+      createdAt: body1.document.createdAt,
+    });
+
+    const res2 = await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", token, {
+      path: "tickets/CYC-653/design/v1.md",
+      content: "# Design\n",
+      contentType: "text/markdown",
+    });
+    expect(res2.status).toBe(201);
+    const body2 = (await res2.json()) as { document: DocumentRecord };
+    expect(body2.document.path).toBe("tickets/CYC-653/design/v1.md");
+
+    const byTicket = (await (
+      await call("GET", "/v1/projects/alpha/tickets/CYC-653/documents", token)
+    ).json()) as { documents: TicketDocumentRecord[] };
+    expect(byTicket.documents.map((d) => d.path)).toEqual([
+      "tickets/CYC-653/design/v1.md",
+      "tickets/CYC-653/spec.md",
+    ]);
+
+    const byProject = (await (await call("GET", "/v1/projects/alpha/documents", token)).json()) as {
+      documents: DocumentRecord[];
+    };
+    expect(byProject.documents.map((d) => d.path)).toEqual([
+      "tickets/CYC-653/design/v1.md",
+      "tickets/CYC-653/spec.md",
+    ]);
+
+    const readBack = await call("GET", `/v1/projects/alpha/documents/${body1.document.id}`, token);
+    expect(readBack.status).toBe(200);
+    expect(((await readBack.json()) as { content: string }).content).toBe("# Spec\n");
+
+    const dup = await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", token, {
+      path: "spec.md",
+      content: "# Duplicate\n",
+    });
+    expect(dup.status).toBe(409);
+    expect(await dup.json()).toEqual({ error: "document_exists" });
+
+    const conflict = await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", token, {
+      path: "spec.md/nested.md",
+      content: "# Conflict\n",
+    });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toEqual({ error: "path_conflict" });
+  });
+
+  test("enforces membership, auth, and path validation on create-and-attach", async () => {
+    const alice = login("alice");
+    const bob = login("bob");
+    store.createProject(makeProject("alpha"));
+    store.createProject(makeProject("beta"));
+    store.addProjectMember("alpha", alice.id);
+    store.addProjectMember("beta", bob.id);
+    const aliceToken = accessJwt(alice.id);
+    const bobToken = accessJwt(bob.id);
+
+    const nonMember = await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", bobToken, {
+      path: "secret.md",
+      content: "nope",
+    });
+    const missingProj = await call(
+      "POST",
+      "/v1/projects/ghost/tickets/CYC-653/documents",
+      bobToken,
+      { path: "secret.md", content: "nope" },
+    );
+    expect(nonMember.status).toBe(404);
+    expect(missingProj.status).toBe(404);
+    expect(await nonMember.text()).toBe(await missingProj.text());
+    expect(objects.keys()).toEqual([]);
+
+    expect(
+      (
+        await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", undefined, {
+          path: "spec.md",
+          content: "hi",
+        })
+      ).status,
+    ).toBe(401);
+
+    const execToken = mintToken(alice.id, "runner", [EXECUTOR_TOKEN_SCOPE]);
+    expect(
+      (
+        await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", execToken, {
+          path: "spec.md",
+          content: "hi",
+        })
+      ).status,
+    ).toBe(403);
+
+    for (const badPath of [
+      "",
+      "   ",
+      "/abs.md",
+      "../escape.md",
+      "dir/",
+      "tickets/CYC-653",
+      "tickets/CYC-653/",
+    ]) {
+      const res = await call("POST", "/v1/projects/alpha/tickets/CYC-653/documents", aliceToken, {
+        path: badPath,
+        content: "hi",
+      });
+      expect(res.status).toBe(400);
+    }
+
+    const ambiguous = await call(
+      "POST",
+      "/v1/projects/alpha/tickets/CYC-653/documents",
+      aliceToken,
+      {
+        documentId: "some-id",
+        path: "spec.md",
+        content: "hi",
+      },
+    );
+    expect(ambiguous.status).toBe(400);
+
+    const bobScope = buildProjectScope(store, bob);
+    expect(
+      store.createDocumentForTicket(bobScope, "CYC-653", {
+        projectKey: "alpha",
+        path: "tickets/CYC-653/x.md",
+        size: 2,
+        sha256: "ab",
+      }),
+    ).toEqual({ ok: false, reason: "not_found" });
   });
 });

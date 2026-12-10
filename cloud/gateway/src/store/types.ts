@@ -120,4 +120,12 @@ export type AttachDocumentToTicketResult =
 export type DetachDocumentFromTicketResult =
   | { ok: true; detached: boolean }
   | { ok: false; reason: "not_found" };
+export type CreateTicketDocumentResult =
+  | {
+      ok: true;
+      document: DocumentRecord;
+      version: DocumentVersionRecord;
+      link: DocumentTicketLinkRecord;
+    }
+  | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
 export type GatewayStore = SqliteGatewayStore;

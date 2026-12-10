@@ -411,41 +411,63 @@ export class SqliteGatewayStore {
     const conflict = this.#findDocumentPathConflict(projectKey, path);
     return conflict ? { ok: false, reason: conflict } : { ok: true, id: generateDocumentId() };
   }
+  #insertDocument(scope: DocumentScope, input: T.CreateDocumentInput): T.CreateDocumentResult {
+    if (!this.getProject(input.projectKey)) return { ok: false, reason: "not_found" };
+    const conflict = this.#findDocumentPathConflict(input.projectKey, input.path);
+    if (conflict) return { ok: false, reason: conflict };
+    const id = input.id ?? generateDocumentId();
+    const now = this.#ts();
+    const createdBy = input.createdBy ?? scope.userId;
+    const contentType = input.contentType ?? "application/octet-stream";
+    const sessionId = input.sessionId ?? null;
+    const via = input.via ?? "api";
+    const docSql = `INSERT INTO documents VALUES (?,?,?,?,?,1) RETURNING ${DC}`;
+    const document = this.#must<T.DocumentRecord>(
+      docSql,
+      id,
+      input.projectKey,
+      input.path,
+      createdBy,
+      now,
+    );
+    const verSql = `INSERT INTO document_versions VALUES (?,1,?,?,?,?,?,?,?) RETURNING ${VC}`;
+    const version = this.#must<T.DocumentVersionRecord>(
+      verSql,
+      id,
+      input.size,
+      input.sha256,
+      contentType,
+      createdBy,
+      sessionId,
+      now,
+      via,
+    );
+    return { ok: true, document, version };
+  }
   createDocument(scope: DocumentScope, input: T.CreateDocumentInput): T.CreateDocumentResult {
     if (!isVisibleInScope(scope, { projectKey: input.projectKey }))
       return { ok: false, reason: "not_found" };
-    return this.transaction((): T.CreateDocumentResult => {
-      if (!this.getProject(input.projectKey)) return { ok: false, reason: "not_found" };
-      const conflict = this.#findDocumentPathConflict(input.projectKey, input.path);
-      if (conflict) return { ok: false, reason: conflict };
-      const id = input.id ?? generateDocumentId();
-      const now = this.#ts();
-      const createdBy = input.createdBy ?? scope.userId;
-      const contentType = input.contentType ?? "application/octet-stream";
-      const sessionId = input.sessionId ?? null;
-      const via = input.via ?? "api";
-      const docSql = `INSERT INTO documents VALUES (?,?,?,?,?,1) RETURNING ${DC}`;
-      const document = this.#must<T.DocumentRecord>(
-        docSql,
-        id,
+    return this.transaction(() => this.#insertDocument(scope, input));
+  }
+  createDocumentForTicket(
+    scope: DocumentScope,
+    ticketKey: string,
+    input: T.CreateDocumentInput,
+  ): T.CreateTicketDocumentResult {
+    if (!isVisibleInScope(scope, { projectKey: input.projectKey }))
+      return { ok: false, reason: "not_found" };
+    return this.transaction((): T.CreateTicketDocumentResult => {
+      const created = this.#insertDocument(scope, input);
+      if (!created.ok) return created;
+      const link = this.#must<T.DocumentTicketLinkRecord>(
+        `INSERT INTO document_ticket_links (project_key,ticket_key,document_id,created_by,created_at) VALUES (?,?,?,?,?) RETURNING ${DTL}`,
         input.projectKey,
-        input.path,
-        createdBy,
-        now,
+        ticketKey,
+        created.document.id,
+        created.document.createdBy,
+        created.document.createdAt,
       );
-      const verSql = `INSERT INTO document_versions VALUES (?,1,?,?,?,?,?,?,?) RETURNING ${VC}`;
-      const version = this.#must<T.DocumentVersionRecord>(
-        verSql,
-        id,
-        input.size,
-        input.sha256,
-        contentType,
-        createdBy,
-        sessionId,
-        now,
-        via,
-      );
-      return { ok: true, document, version };
+      return { ok: true, document: created.document, version: created.version, link };
     });
   }
   getDocument(
