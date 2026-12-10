@@ -8,6 +8,7 @@ import type {
   LoopProjectInfo,
   LoopProjectsAnswer,
   LoopTicket,
+  LoopTicketAgentFailure,
   LoopTicketDetail,
 } from "../../src/api.ts";
 import { fakeBridge, summary } from "../fake-bridge.ts";
@@ -4246,12 +4247,35 @@ test("CYC-655 ticket drawer shows Agent read-only outside Backlog and Todo", asy
   expect(within(doneDrawer).getByText("Follow project settings")).toBeTruthy();
 });
 
-test("CYC-655 ticket drawer shows failure reason and keeps previous Agent selection on error", async () => {
+test("CYC-655 ticket drawer shows localized failure for known reasons, falls back to server text for unknown reasons, and keeps previous Agent selection", async () => {
   const todoItem = ticket(934, "Todo");
   const availableAgents = [
     { id: "claude", name: "Claude Code" },
     { id: "codex", name: "Codex" },
+    { id: "agy", name: "Antigravity" },
   ];
+  const replies: Array<{
+    kind: "failed";
+    reason: LoopTicketAgentFailure;
+    message?: string;
+  }> = [
+    {
+      kind: "failed",
+      reason: "agent_unavailable",
+      message: "当前 Loop 无法运行 Agent「Codex」",
+    },
+    {
+      kind: "failed",
+      reason: "not_allowed",
+      message: "只有在 Backlog 或 Todo 中的工单可以更改 Agent",
+    },
+    {
+      kind: "failed",
+      reason: "future_reason" as LoopTicketAgentFailure,
+      message: "Custom server reason",
+    },
+  ];
+  let attempt = 0;
 
   const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
@@ -4259,11 +4283,11 @@ test("CYC-655 ticket drawer shows failure reason and keeps previous Agent select
     loopTickets: {
       "CYC-934": detailOf(todoItem, { agent: "claude", availableAgents }),
     },
-    loopSetTicketAgent: () => ({
-      kind: "failed",
-      reason: "agent_unavailable",
-      message: "Codex is not available on this Loop",
-    }),
+    loopSetTicketAgent: () =>
+      replies[attempt++] ?? {
+        kind: "failed",
+        reason: "agent_unavailable",
+      },
   });
 
   await user.click(await screen.findByRole("button", { name: "Ticket 934" }));
@@ -4273,8 +4297,29 @@ test("CYC-655 ticket drawer shows failure reason and keeps previous Agent select
 
   await user.click(select);
   await user.click(screen.getByRole("option", { name: "Codex" }));
+  const alert1 = await within(drawer).findByRole("alert");
+  expect(alert1.textContent).toContain(
+    "This Loop cannot run the selected agent. The previous selection was kept.",
+  );
+  expect(alert1.textContent).not.toContain("当前 Loop");
+  expect(select.textContent).toContain("Claude Code");
 
-  const alert = await within(drawer).findByRole("alert");
-  expect(alert.textContent).toContain("Codex is not available on this Loop");
+  await user.click(select);
+  await user.click(screen.getByRole("option", { name: "Antigravity" }));
+  await waitFor(() => {
+    const alert = within(drawer).getByRole("alert");
+    expect(alert.textContent).toContain(
+      "Agent can only be changed in Backlog or Todo. Move the ticket back to Backlog first.",
+    );
+    expect(alert.textContent).not.toContain("只有在 Backlog");
+  });
+  expect(select.textContent).toContain("Claude Code");
+
+  await user.click(select);
+  await user.click(screen.getByRole("option", { name: "Codex" }));
+  await waitFor(() => {
+    const alert = within(drawer).getByRole("alert");
+    expect(alert.textContent).toContain("Custom server reason");
+  });
   expect(select.textContent).toContain("Claude Code");
 });
