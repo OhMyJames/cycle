@@ -1919,6 +1919,110 @@ export const openProjectChat = async (
   });
 };
 
+export type OriginChatManager = {
+  createSession: (
+    loc: string,
+    p: UI.NewSession,
+  ) => Promise<string | { problem: UI.EnvironmentRefusal }>;
+  prompt: (
+    loc: string,
+    sid: string,
+    content: string | UI.PromptBlock[],
+    o?: { steer?: boolean; via?: unknown },
+  ) => Promise<void>;
+};
+
+export const withOriginChatPrompts = <T extends OriginChatManager>(
+  manager: T,
+  stores: {
+    projectChatStore: ProjectChatStore;
+    ticketChatStore: TicketChatStore;
+  },
+): T => {
+  type ChatOrigin = Extract<UI.SessionOrigin, { kind: "project_chat" | "ticket_chat" }>;
+  const pending = new Map<string, { origin: ChatOrigin; agent?: string }>();
+  const keyOf = (loc: string, sid: string) => `${loc}\0${sid}`;
+  const storeTarget = (origin: ChatOrigin) =>
+    origin.kind === "project_chat"
+      ? { store: stores.projectChatStore, key: origin.project }
+      : { store: stores.ticketChatStore, key: `${origin.project}/${origin.ticket}` };
+
+  const createSession = async (
+    loc: string,
+    p: UI.NewSession,
+  ): Promise<string | { problem: UI.EnvironmentRefusal }> => {
+    const res = await manager.createSession(loc, p);
+    if (
+      typeof res === "string" &&
+      (p.origin?.kind === "project_chat" || p.origin?.kind === "ticket_chat")
+    ) {
+      const origin = p.origin;
+      const agent = typeof p.agent === "string" && p.agent ? p.agent : undefined;
+      pending.set(keyOf(loc, res), { origin, ...(agent ? { agent } : {}) });
+      const { store, key } = storeTarget(origin);
+      const existing = await store.get(key).catch(() => undefined);
+      if (existing === undefined) {
+        await store
+          .set(key, {
+            locationId: loc,
+            sessionId: res,
+            ...(agent ? { agent } : {}),
+            prompted: false,
+          })
+          .catch(() => {});
+      }
+    }
+    return res;
+  };
+
+  const prompt = async (
+    loc: string,
+    sid: string,
+    content: string | UI.PromptBlock[],
+    o?: { steer?: boolean; via?: unknown },
+  ): Promise<void> => {
+    const k = keyOf(loc, sid);
+    const entry = pending.get(k);
+    if (!entry) return manager.prompt(loc, sid, content, o);
+    pending.delete(k);
+    const opening =
+      entry.origin.kind === "project_chat"
+        ? projectChatOpeningPrompt(entry.origin.project)
+        : ticketChatOpeningPrompt(entry.origin.project, entry.origin.ticket);
+    const combined: string | UI.PromptBlock[] =
+      typeof content === "string"
+        ? `${opening}\n\n${content}`
+        : [{ type: "text", text: opening }, ...content];
+    try {
+      await manager.prompt(loc, sid, combined, o);
+    } catch (error) {
+      pending.set(k, entry);
+      throw error;
+    }
+    const { store, key } = storeTarget(entry.origin);
+    const stored = await store.get(key).catch(() => undefined);
+    if (stored === undefined || (stored.locationId === loc && stored.sessionId === sid)) {
+      await store
+        .set(key, {
+          locationId: loc,
+          sessionId: sid,
+          ...(entry.agent ? { agent: entry.agent } : {}),
+          prompted: true,
+        })
+        .catch(() => {});
+    }
+  };
+
+  return new Proxy(manager, {
+    get(target, prop) {
+      if (prop === "createSession") return createSession;
+      if (prop === "prompt") return prompt;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+};
+
 export const retireKeyFile = (path: string, tell: () => void): Promise<boolean> =>
   rm(path).then(
     () => {

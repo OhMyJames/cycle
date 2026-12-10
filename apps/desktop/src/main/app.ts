@@ -538,7 +538,11 @@ export const startApp = async (options: AppOptions) => {
     incoming.start();
   });
 
-  const call = dispatch(manager, methods, () => account.status().open);
+  const call = dispatch(
+    Loop.withOriginChatPrompts(manager, { projectChatStore, ticketChatStore }),
+    methods,
+    () => account.status().open,
+  );
   for (const method of UA.API_METHODS) {
     E.ipcMain.removeHandler(UA.channel(method));
     E.ipcMain.handle(UA.channel(method), (ev, ...args: unknown[]) => {

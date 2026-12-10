@@ -531,11 +531,17 @@ export function BlankConversationView({
       });
     return null;
   })();
+  const blankTitle =
+    blank.origin?.kind === "project_chat"
+      ? t("sessions.tree.newProjectChat")
+      : blank.origin?.kind === "ticket_chat"
+        ? t("sessions.tree.newTicketChat", { id: blank.origin.ticket })
+        : t("blank.title");
   return (
     <>
       <ShellTitle>
         <div data-slot="session-heading">
-          <h1>{t("blank.title")}</h1>
+          <h1>{blankTitle}</h1>
         </div>
       </ShellTitle>
       {}

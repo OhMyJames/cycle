@@ -10,12 +10,20 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { AccountStatus, PermissionRequest, SessionSummary, UnsavedWork } from "../api.ts";
+import type {
+  AccountStatus,
+  PermissionRequest,
+  SessionOrigin,
+  SessionSummary,
+  UnsavedWork,
+} from "../api.ts";
 import { SOURCE_LOCALE } from "../i18n.ts";
 import { resolveLanguage, translatorFor } from "../languages.ts";
 import { contextOf } from "../model/conversation.ts";
 import { pins } from "../pins.ts";
+import { buildSessionTree } from "../session-tree.ts";
 import { sessionKey } from "../sessions.ts";
+import { sameOrigin } from "../store/blank.ts";
 import { viewKey } from "../store/index.ts";
 import { AccountMenu, SignInPage } from "./account.tsx";
 import { useSessionPanel, useSidebarFold } from "./app-layout.ts";
@@ -425,11 +433,55 @@ function AppWindow() {
     return matchLoopProject(loopProjects, workspaceRepos[workspace.cwd]);
   };
   const currentLoopProject = matchedProjectOf(nav.current);
+  const currentProjectKey = currentLoopProject?.projectKey;
+  const currentLoopBoard = useAppState((s) =>
+    currentProjectKey !== undefined ? s.loop.boards[currentProjectKey] : undefined,
+  );
+  const currentLoopTimeline = useAppState((s) =>
+    currentProjectKey !== undefined ? s.loop.timelines[currentProjectKey] : undefined,
+  );
+  const loopRuns = useAppState((s) => s.loop.runs);
   useEffect(() => {
-    if (!ready || loopConnected !== true || currentLoopProject === undefined) return;
-    if (Object.hasOwn(knownLoopSessions, currentLoopProject.projectKey)) return;
-    void store.loadLoopTimeline(currentLoopProject.projectKey);
-  }, [ready, loopConnected, currentLoopProject, knownLoopSessions, store]);
+    if (!ready || loopConnected !== true || currentProjectKey === undefined) return;
+    if (!Object.hasOwn(knownLoopSessions, currentProjectKey)) {
+      void store.loadLoopTimeline(currentProjectKey);
+    }
+    if (currentLoopBoard === undefined) {
+      void store.loadLoopBoard(currentProjectKey);
+    }
+  }, [ready, loopConnected, currentProjectKey, knownLoopSessions, currentLoopBoard, store]);
+  const sessionTree = useMemo(() => {
+    if (currentProjectKey === undefined || nav.current === undefined) return undefined;
+    const activeKeys =
+      loopRuns?.kind === "ok" ? (loopRuns.running[currentProjectKey] ?? []) : undefined;
+    return buildSessionTree({
+      projectKey: currentProjectKey,
+      sessions: [...nav.current.sessions, ...nav.current.loopSessions],
+      columns:
+        typeof currentLoopBoard === "object" && currentLoopBoard.kind === "ok"
+          ? currentLoopBoard.columns
+          : undefined,
+      boardPending:
+        loopConnected !== false &&
+        (currentLoopBoard === undefined || currentLoopBoard === "loading"),
+      runs: activeKeys?.map((key) => ({ key, state: "active" as const })),
+      timeline:
+        typeof currentLoopTimeline === "object" && currentLoopTimeline.kind === "ok"
+          ? currentLoopTimeline.entries
+          : undefined,
+      knownLoopSessionIds,
+      listOptions: nav.listOptions,
+    });
+  }, [
+    currentProjectKey,
+    nav.current,
+    nav.listOptions,
+    currentLoopBoard,
+    currentLoopTimeline,
+    loopConnected,
+    loopRuns,
+    knownLoopSessionIds,
+  ]);
   const syncWorkspaceForProject = (projectKey: string) => {
     const project = loopProjects.find((p) => p.projectKey === projectKey);
     if (project === undefined) return;
@@ -486,9 +538,10 @@ function AppWindow() {
     const found = locations.find((h) => h.id === targetLocation);
     return found !== undefined && found.kind !== "local" ? found : undefined;
   }, [locations, targetLocation]);
-  const newSession = (via: "click" | "shortcut" = "click") => {
+  const newSession = (via: "click" | "shortcut" = "click", origin?: SessionOrigin) => {
     places.closePage();
-    if (blank !== undefined) return store.openBlank({ locationId: blank.locationId });
+    if (blank !== undefined && sameOrigin(blank.origin, origin))
+      return store.openBlank({ locationId: blank.locationId, origin: blank.origin });
     const { startOn } = nav;
     const locationId =
       startOn?.locationId ??
@@ -499,6 +552,7 @@ function AppWindow() {
     store.openBlank({
       locationId,
       cwd: startOn?.locationId === locationId ? startOn.cwd : undefined,
+      origin,
     });
   };
 
@@ -630,6 +684,7 @@ function AppWindow() {
             : undefined
         }
         list={nav.list}
+        tree={sessionTree}
         selected={place.id === "sessions" ? nav.openKey : undefined}
         away={nav.away}
         showArchived={nav.showArchived}
@@ -644,6 +699,7 @@ function AppWindow() {
           if (place.id !== "sessions") places.leaveLoop();
           if (!alreadyOpen) void store.selectSession(chosen.locationId, chosen.sessionId);
         }}
+        onNewTreeSession={(origin) => newSession("click", origin)}
         onSessionAction={(chosen, action) => {
           switch (action) {
             case "pin":

@@ -362,9 +362,11 @@ test("workspacesOf with excludeLoop omits Loop-origin and known legacy Loop sess
   const autoOnlyWs = workspaces.find((w) => w.cwd === "/work/auto-only");
 
   expect(cycleWs?.sessions.map((s) => s.sessionId)).toEqual(["h1"]);
+  expect(cycleWs?.loopSessions.map((s) => s.sessionId)).toEqual(["l2", "l1"]);
   expect(cycleWs?.counts).toEqual({ "needs-you": 0, running: 0, background: 0, unread: 0 });
   // A workspace that only has Loop sessions still appears so its Kanban & Timeline stay reachable.
   expect(autoOnlyWs?.sessions).toEqual([]);
+  expect(autoOnlyWs?.loopSessions.map((s) => s.sessionId)).toEqual(["l3"]);
   expect(autoOnlyWs?.counts).toEqual({ "needs-you": 0, running: 0, background: 0, unread: 0 });
 
   // When every workspace only contains Loop sessions, currentWorkspace falls back to the first workspace.
