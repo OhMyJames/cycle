@@ -8,6 +8,7 @@ import { errMsg, forbidden, json, readBoundedJson } from "./http.ts";
 import type { GatewayStore } from "./store/types.ts";
 
 const MAX_PATH_LENGTH = 1024;
+const MAX_TICKET_KEY_LENGTH = 128;
 const JSON_ENVELOPE_OVERHEAD_BYTES = 64 * 1024;
 
 const utf8Encoder = new TextEncoder();
@@ -20,6 +21,9 @@ const MEDIA_TYPE_RE =
 const COLLECTION_RE = /^\/v1\/projects\/([^/]+)\/documents$/;
 const ITEM_RE = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)$/;
 const VERSIONS_RE = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)\/versions$/;
+const DOC_TICKETS_RE = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)\/tickets$/;
+const TICKET_DOCS_RE = /^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)\/documents$/;
+const TICKET_DOC_ITEM_RE = /^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)\/documents\/([^/]+)$/;
 
 const TEXT_APPLICATION_TYPES = new Set([
   "application/json",
@@ -43,6 +47,9 @@ const CreateBodySchema = z.object({ path: z.string(), ...CommonWriteFields });
 const AppendVersionBodySchema = z.object({
   baseVersion: z.number().int().min(1),
   ...CommonWriteFields,
+});
+const AttachTicketDocumentBodySchema = z.object({
+  documentId: z.string().trim().min(1).max(255),
 });
 
 export type DocumentsApi = {
@@ -101,6 +108,27 @@ function hasControlChar(s: string): boolean {
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
+}
+
+export function validateTicketKey(
+  raw: string,
+): { ok: true; ticketKey: string } | { ok: false; message: string } {
+  if (!raw || raw.trim() !== raw) {
+    return { ok: false, message: "ticketKey must be a non-empty trimmed string" };
+  }
+  if (raw.length > MAX_TICKET_KEY_LENGTH) {
+    return { ok: false, message: `ticketKey exceeds ${MAX_TICKET_KEY_LENGTH} characters` };
+  }
+  if (
+    hasControlChar(raw) ||
+    raw.includes("/") ||
+    raw.includes("\\") ||
+    raw === "." ||
+    raw === ".."
+  ) {
+    return { ok: false, message: "ticketKey contains invalid characters" };
+  }
+  return { ok: true, ticketKey: raw };
 }
 
 export function validateDocumentPath(
@@ -210,7 +238,10 @@ function encodeContentForRead(
 type RouteMatch =
   | { kind: "collection"; projectKey: string }
   | { kind: "item"; projectKey: string; documentId: string }
-  | { kind: "versions"; projectKey: string; documentId: string };
+  | { kind: "versions"; projectKey: string; documentId: string }
+  | { kind: "doc_tickets"; projectKey: string; documentId: string }
+  | { kind: "ticket_docs"; projectKey: string; ticketKey: string }
+  | { kind: "ticket_doc_item"; projectKey: string; ticketKey: string; documentId: string };
 
 function matchRoute(path: string): RouteMatch | "invalid_param" | null {
   const col = COLLECTION_RE.exec(path);
@@ -230,6 +261,31 @@ function matchRoute(path: string): RouteMatch | "invalid_param" | null {
     const documentId = decodeParam(ver[2] ?? "");
     return projectKey && documentId
       ? { kind: "versions", projectKey, documentId }
+      : "invalid_param";
+  }
+  const docTickets = DOC_TICKETS_RE.exec(path);
+  if (docTickets) {
+    const projectKey = decodeParam(docTickets[1] ?? "");
+    const documentId = decodeParam(docTickets[2] ?? "");
+    return projectKey && documentId
+      ? { kind: "doc_tickets", projectKey, documentId }
+      : "invalid_param";
+  }
+  const ticketDocs = TICKET_DOCS_RE.exec(path);
+  if (ticketDocs) {
+    const projectKey = decodeParam(ticketDocs[1] ?? "");
+    const ticketKey = decodeParam(ticketDocs[2] ?? "");
+    return projectKey && ticketKey
+      ? { kind: "ticket_docs", projectKey, ticketKey }
+      : "invalid_param";
+  }
+  const ticketDocItem = TICKET_DOC_ITEM_RE.exec(path);
+  if (ticketDocItem) {
+    const projectKey = decodeParam(ticketDocItem[1] ?? "");
+    const ticketKey = decodeParam(ticketDocItem[2] ?? "");
+    const documentId = decodeParam(ticketDocItem[3] ?? "");
+    return projectKey && ticketKey && documentId
+      ? { kind: "ticket_doc_item", projectKey, ticketKey, documentId }
       : "invalid_param";
   }
   return null;
@@ -434,6 +490,69 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     });
   }
 
+  async function handleListTicketDocuments(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+  ) {
+    const checked = validateTicketKey(ticketKey);
+    if (!checked.ok) return badRequest(checked.message);
+    const documents = store.listTicketDocuments(scope, projectKey, checked.ticketKey);
+    return documents === null ? notFound() : json(200, { documents });
+  }
+
+  async function handleAttachTicketDocument(
+    req: Request,
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+  ) {
+    const checked = validateTicketKey(ticketKey);
+    if (!checked.ok) return badRequest(checked.message);
+    const parsedJson = await readBoundedJson(req, JSON_ENVELOPE_OVERHEAD_BYTES);
+    if (parsedJson === "too_large") return payloadTooLarge(JSON_ENVELOPE_OVERHEAD_BYTES);
+    if (parsedJson === "invalid") return badRequest("invalid json body");
+    const parsed = AttachTicketDocumentBodySchema.safeParse(parsedJson.value);
+    if (!parsed.success) return badRequest("invalid request body");
+    const attached = store.attachDocumentToTicket(
+      scope,
+      projectKey,
+      checked.ticketKey,
+      parsed.data.documentId,
+    );
+    if (!attached.ok) return notFound();
+    return json(attached.created ? 201 : 200, {
+      link: attached.link,
+      document: attached.document,
+    });
+  }
+
+  async function handleDetachTicketDocument(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+  ) {
+    const checked = validateTicketKey(ticketKey);
+    if (!checked.ok) return badRequest(checked.message);
+    const detached = store.detachDocumentFromTicket(
+      scope,
+      projectKey,
+      checked.ticketKey,
+      documentId,
+    );
+    return detached.ok ? json(200, { detached: detached.detached }) : notFound();
+  }
+
+  async function handleListDocumentTickets(
+    scope: DocumentScope,
+    projectKey: string,
+    documentId: string,
+  ) {
+    const tickets = store.listDocumentTickets(scope, projectKey, documentId);
+    return tickets === null ? notFound() : json(200, { tickets });
+  }
+
   return {
     async handle(req, path) {
       const route = matchRoute(path);
@@ -454,13 +573,39 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
         if (req.method === "GET") return handleRead(req, scope, route.projectKey, route.documentId);
         return badMethod("GET");
       }
-      if (req.method === "GET") {
-        return handleListVersions(scope, route.projectKey, route.documentId);
+      if (route.kind === "versions") {
+        if (req.method === "GET") {
+          return handleListVersions(scope, route.projectKey, route.documentId);
+        }
+        if (req.method === "POST") {
+          return handleAppendVersion(req, scope, route.projectKey, route.documentId);
+        }
+        return badMethod("GET, POST");
       }
-      if (req.method === "POST") {
-        return handleAppendVersion(req, scope, route.projectKey, route.documentId);
+      if (route.kind === "doc_tickets") {
+        if (req.method === "GET") {
+          return handleListDocumentTickets(scope, route.projectKey, route.documentId);
+        }
+        return badMethod("GET");
       }
-      return badMethod("GET, POST");
+      if (route.kind === "ticket_docs") {
+        if (req.method === "GET") {
+          return handleListTicketDocuments(scope, route.projectKey, route.ticketKey);
+        }
+        if (req.method === "POST") {
+          return handleAttachTicketDocument(req, scope, route.projectKey, route.ticketKey);
+        }
+        return badMethod("GET, POST");
+      }
+      if (req.method === "DELETE") {
+        return handleDetachTicketDocument(
+          scope,
+          route.projectKey,
+          route.ticketKey,
+          route.documentId,
+        );
+      }
+      return badMethod("DELETE");
     },
   };
 }
