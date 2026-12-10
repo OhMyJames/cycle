@@ -10,11 +10,22 @@ const rowWithRole = (role: string): SessionRow =>
   }) as unknown as SessionRow;
 
 test("an operator session keeps its role in the desktop", () => {
-  expect(sessionSummary("loc", rowWithRole("operator")).origin?.role).toBe("operator");
+  const origin = sessionSummary("loc", rowWithRole("operator")).origin;
+  expect(origin?.kind === "loop" ? origin.role : undefined).toBe("operator");
 });
 
 test("an unknown role is dropped", () => {
-  expect(sessionSummary("loc", rowWithRole("nope")).origin?.role).toBeUndefined();
+  const origin = sessionSummary("loc", rowWithRole("nope")).origin;
+  expect(origin?.kind === "loop" ? origin.role : undefined).toBeUndefined();
+});
+
+test("a project_chat session keeps its origin in the desktop", () => {
+  const origin = sessionSummary("loc", {
+    sessionId: "s-pc",
+    cwd: "/tmp",
+    _meta: { "cycle/origin": { kind: "project_chat", project: "infra.CYC" } },
+  } as unknown as SessionRow).origin;
+  expect(origin).toEqual({ kind: "project_chat", project: "infra.CYC" });
 });
 
 test("cycle/artifactDir is mapped onto SessionSummary when present and omitted otherwise", () => {

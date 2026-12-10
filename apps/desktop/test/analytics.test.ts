@@ -186,3 +186,45 @@ test("the project is the build's, or the environment's when it names one, or non
     host: "http://localhost:8000",
   });
 });
+
+test("project chat and agent ticket write analytics accept enum/count/boolean only and drop free text", async () => {
+  const r = recording();
+  const control = await start(r.sink, await told());
+  control.analytics.track("loop_project_chat_opened", {
+    result: "created",
+    agent: "codex",
+    picked: false,
+  });
+  control.analytics.track("loop_agent_ticket_written", {
+    action: "create",
+    result: "ok",
+    count: 1,
+  });
+  control.analytics.trackUnchecked("loop_project_chat_opened", {
+    result: "created",
+    agent: "codex",
+    picked: false,
+    project: "infra.CYC",
+  });
+  control.analytics.trackUnchecked("loop_agent_ticket_written", {
+    action: "update",
+    result: "ok",
+    count: 1,
+    title: "Secret ticket title",
+  });
+  expect(r.sent).toHaveLength(2);
+  expect(r.sent[0]?.event).toBe("loop_project_chat_opened");
+  expect(r.sent[0]?.properties).toMatchObject({
+    ...context,
+    result: "created",
+    agent: "codex",
+    picked: false,
+  });
+  expect(r.sent[1]?.event).toBe("loop_agent_ticket_written");
+  expect(r.sent[1]?.properties).toMatchObject({
+    ...context,
+    action: "create",
+    result: "ok",
+    count: 1,
+  });
+});

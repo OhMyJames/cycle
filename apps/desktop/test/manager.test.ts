@@ -2328,3 +2328,70 @@ test("a comment on a stored cloud document is read, given to the agent, and its 
   const after = await m.docReadStored("local", created.documentId);
   expect(after.threads[0]?.comments.map((c) => c.authorKind)).toEqual(["human", "agent"]);
 });
+
+test("agent ticket writes emit loop_agent_ticket_written for both ok and failed outcomes", async () => {
+  const fake = fakeAgent({}, { mcpHttp: true });
+  let failCreate = false;
+  const ticketsStore = {
+    resolveProject: () => "infra.CYC",
+    listTickets: async () => [],
+    readTicket: async () => undefined,
+    createTicket: async () =>
+      failCreate
+        ? ({ status: "failed", reason: "forbidden" } as const)
+        : ({ status: "ok", key: "CYC-901" } as const),
+    updateTicket: async () => ({ status: "failed", reason: "not_found" }) as const,
+  };
+  const s = await setup(fake, undefined, { ticketsStore });
+  const tracked: Array<{ event: string; props: unknown }> = [];
+  const { m, events } = await s.manager("app", undefined, undefined, (event, props) => {
+    tracked.push({ event, props });
+  });
+  await m.connect("local");
+  const workspace = join(dir, "ticket-ws");
+  await mkdir(workspace, { recursive: true });
+  const sessionId = await m.createSession("local", { cwd: workspace });
+  if (typeof sessionId !== "string") throw new Error("the session was not made");
+
+  const srv = (
+    (fake.log.news[0]?.mcpServers as Array<{
+      type: "http";
+      name: string;
+      url: string;
+      headers: { name: string; value: string }[];
+    }>) ?? []
+  ).find((x) => x.name === "cycle-tickets");
+  expect(srv).toBeDefined();
+
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const hdrs = Object.fromEntries((srv?.headers ?? []).map((h) => [h.name, h.value]));
+    return fetch(srv?.url as string, {
+      method: "POST",
+      headers: { ...hdrs, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    });
+  };
+
+  await callTool("create_ticket", { title: "Good ticket" });
+  failCreate = true;
+  await callTool("create_ticket", { title: "Denied ticket" });
+  await callTool("update_ticket", { key: "CYC-404", title: "Missing", expectedUpdatedAt: null });
+
+  await until(
+    () => tracked.filter((t) => t.event === "loop_agent_ticket_written").length === 3,
+    "all 3 agent ticket write analytics events",
+  );
+  expect(
+    tracked.filter((t) => t.event === "loop_agent_ticket_written").map((t) => t.props),
+  ).toEqual([
+    { action: "create", result: "ok", count: 1 },
+    { action: "create", result: "failed", count: 1 },
+    { action: "update", result: "failed", count: 1 },
+  ]);
+  expect(of(events, "loop-ticket-changed")).toHaveLength(1);
+});

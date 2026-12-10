@@ -32,13 +32,21 @@ import {
   shownBlocks,
   sliceOf,
   spaceOf,
+  type TicketCardItem,
   textOf,
 } from "../model/index.ts";
 import { blockHolds, heldIds, reveal } from "../reveal.ts";
 import { BLANK_KEY } from "../store/index.ts";
 import { CopyButton } from "./copy-button.tsx";
 import { useI18n } from "./i18n.tsx";
-import { ArrowDownIcon, AttachIcon, ChevronRightIcon, FileIcon, FolderIcon } from "./icons.tsx";
+import {
+  ArrowDownIcon,
+  AttachIcon,
+  ChevronRightIcon,
+  FileIcon,
+  FolderIcon,
+  KanbanIcon,
+} from "./icons.tsx";
 import { ImageBlockView } from "./image.tsx";
 import { LoaderClaims, LoaderClaimsProvider } from "./loader-claim.ts";
 import { type FileLinks, FileLinksContext, Markdown } from "./markdown.tsx";
@@ -90,6 +98,9 @@ const sessionMentionsOf = (blocks: readonly Block[]): SessionMention[] =>
 
 const OpenSessionContext = createContext<
   ((locationId: string, sessionId: string) => void) | undefined
+>(undefined);
+const OpenTicketContext = createContext<
+  ((projectKey: string, ticketKey: string) => void) | undefined
 >(undefined);
 
 function SessionChip({ said, name, sessionId }: SessionMention) {
@@ -376,6 +387,71 @@ function DocumentCard({ item }: { item: DocumentCardItem }) {
   );
 }
 
+function TicketChangeCard({ item }: { item: TicketCardItem }) {
+  const { t, list } = useI18n();
+  const onOpenTicket = useContext(OpenTicketContext);
+  const status = t(item.change === "created" ? "ticketCard.created" : "ticketCard.updated");
+  const fields =
+    item.change === "updated"
+      ? item.changedFields.map((field) => t(`ticketCard.field.${field}`))
+      : [];
+  const titleChanged =
+    item.change === "updated" &&
+    item.previousTitle !== undefined &&
+    item.previousTitle !== item.title;
+  const open =
+    onOpenTicket !== undefined ? () => onOpenTicket(item.project, item.ticketKey) : undefined;
+  return (
+    <button
+      type="button"
+      data-slot="ticket-card"
+      data-change={item.change}
+      disabled={open === undefined}
+      aria-label={`${status} ${item.ticketKey}: ${item.title}`}
+      onClick={open}
+    >
+      <span data-slot="ticket-card-icon" aria-hidden="true">
+        <KanbanIcon size={16} />
+      </span>
+      <span data-slot="ticket-card-body">
+        <span data-slot="ticket-card-meta">
+          <span data-slot="ticket-card-key">{item.ticketKey}</span>
+          <span data-slot="ticket-card-sep" aria-hidden="true">
+            ·
+          </span>
+          <span data-slot="ticket-card-kind">{status}</span>
+          {fields.length > 0 ? (
+            <>
+              <span data-slot="ticket-card-sep" aria-hidden="true">
+                ·
+              </span>
+              <span data-slot="ticket-card-fields">{list(fields)}</span>
+            </>
+          ) : null}
+        </span>
+        <span data-slot="ticket-card-titles" data-diff={titleChanged ? "" : undefined}>
+          {titleChanged ? (
+            <>
+              <span data-slot="ticket-card-prev-title" title={item.previousTitle}>
+                {item.previousTitle}
+              </span>
+              <span data-slot="ticket-card-arrow" aria-hidden="true">
+                →
+              </span>
+            </>
+          ) : null}
+          <span data-slot="ticket-card-title" title={item.title}>
+            {item.title}
+          </span>
+        </span>
+      </span>
+      {open !== undefined ? (
+        <ChevronRightIcon size={14} data-slot="ticket-card-chevron" aria-hidden="true" />
+      ) : null}
+    </button>
+  );
+}
+
 const BlockView = memo(function BlockView(props: {
   block: LaidBlock;
   streaming: boolean;
@@ -459,6 +535,8 @@ const BlockView = memo(function BlockView(props: {
       return <Notice severity={block.item.severity} title={block.item.title} />;
     case "document-card":
       return <DocumentCard item={block.item} />;
+    case "ticket-card":
+      return <TicketChangeCard item={block.item} />;
     case "fold":
       return <FoldBlock block={block} />;
   }
@@ -536,8 +614,17 @@ export function ConversationView(props: {
   sessionKey: string;
   follow: number;
   onOpenSession?: ((locationId: string, sessionId: string) => void) | undefined;
+  onOpenTicket?: ((projectKey: string, ticketKey: string) => void) | undefined;
 }) {
-  const { conversation, loading, awaitingApproval, sessionKey, follow, onOpenSession } = props;
+  const {
+    conversation,
+    loading,
+    awaitingApproval,
+    sessionKey,
+    follow,
+    onOpenSession,
+    onOpenTicket,
+  } = props;
   const { t } = useI18n();
   const cache = useRef<BlockCache>(new Map());
   const mode = useDisplayMode(sessionKey);
@@ -976,52 +1063,54 @@ export function ConversationView(props: {
   if (prev < blocks.length - 1) rows.push(gapOf(prev + 1, blocks.length));
   return (
     <OpenSessionContext.Provider value={onOpenSession}>
-      <FileLinksContext.Provider value={fileLinks}>
-        <LoaderClaimsProvider value={claims}>
-          <div
-            data-slot="conversation"
-            ref={ref}
-            onScroll={onScroll}
-            role="log"
-            tabIndex={-1}
-            aria-label={t("conversation.label")}
-            aria-busy={loading}
-          >
-            {loading ? (
-              <div data-slot="loading">
-                <StateBlock tone="loading" title={t("conversation.loading")} />
-              </div>
-            ) : null}
-            {!loading && conversation.items.length === 0 ? (
-              <div data-slot="conversation-empty">
-                <StateBlock tone="empty" title={t("conversation.empty")} />
-              </div>
-            ) : null}
-            {rows}
-            {!loading ? (
-              <StepLine
-                conversation={conversation}
-                awaitingApproval={awaitingApproval}
-                sessionKey={sessionKey}
-              />
-            ) : null}
-            <div data-slot="to-end">
-              {away && !loading ? (
-                <Tip label={fresh ? t("conversation.toEndFresh") : t("conversation.toEnd")}>
-                  <button
-                    type="button"
-                    data-slot="to-end-button"
-                    data-fresh={fresh || undefined}
-                    onClick={toEnd}
-                  >
-                    <ArrowDownIcon size={16} />
-                  </button>
-                </Tip>
+      <OpenTicketContext.Provider value={onOpenTicket}>
+        <FileLinksContext.Provider value={fileLinks}>
+          <LoaderClaimsProvider value={claims}>
+            <div
+              data-slot="conversation"
+              ref={ref}
+              onScroll={onScroll}
+              role="log"
+              tabIndex={-1}
+              aria-label={t("conversation.label")}
+              aria-busy={loading}
+            >
+              {loading ? (
+                <div data-slot="loading">
+                  <StateBlock tone="loading" title={t("conversation.loading")} />
+                </div>
               ) : null}
+              {!loading && conversation.items.length === 0 ? (
+                <div data-slot="conversation-empty">
+                  <StateBlock tone="empty" title={t("conversation.empty")} />
+                </div>
+              ) : null}
+              {rows}
+              {!loading ? (
+                <StepLine
+                  conversation={conversation}
+                  awaitingApproval={awaitingApproval}
+                  sessionKey={sessionKey}
+                />
+              ) : null}
+              <div data-slot="to-end">
+                {away && !loading ? (
+                  <Tip label={fresh ? t("conversation.toEndFresh") : t("conversation.toEnd")}>
+                    <button
+                      type="button"
+                      data-slot="to-end-button"
+                      data-fresh={fresh || undefined}
+                      onClick={toEnd}
+                    >
+                      <ArrowDownIcon size={16} />
+                    </button>
+                  </Tip>
+                ) : null}
+              </div>
             </div>
-          </div>
-        </LoaderClaimsProvider>
-      </FileLinksContext.Provider>
+          </LoaderClaimsProvider>
+        </FileLinksContext.Provider>
+      </OpenTicketContext.Provider>
     </OpenSessionContext.Provider>
   );
 }

@@ -105,6 +105,8 @@ export const NOTIFICATIONS = {
   gatewayAuthNeeded: "_cycle/gateway_auth_needed",
   daemonUpdate: "_cycle/daemon/update",
   documentChanged: "_cycle/documents/changed",
+  ticketChanged: "_cycle/tickets/changed",
+  ticketWriteFailed: "_cycle/tickets/write_failed",
 } as const;
 
 export const DaemonUpdateStateSchema = obj({
@@ -232,6 +234,26 @@ export const DocumentChangedSchema = obj({
   kind: DocumentChangeKindSchema,
 });
 export type DocumentChanged = z.infer<typeof DocumentChangedSchema>;
+export const TICKET_CHANGED = NOTIFICATIONS.ticketChanged;
+export const TicketChangedSchema = obj({
+  sessionId: S.min(1),
+  kind: zEnum("created updated"),
+  ...fields("project key", S.min(1)),
+  title: S,
+  previousTitle: S.optional(),
+  changedFields: arr(zEnum("title body priority type")),
+  type: zEnum("Feature Bug Design Research").optional(),
+  priority: zEnum("urgent high medium low").nullable().optional(),
+  previousPriority: zEnum("urgent high medium low").nullable().optional(),
+  updatedAt: S.min(1).nullable().optional(),
+});
+export type TicketChanged = z.infer<typeof TicketChangedSchema>;
+export const TICKET_WRITE_FAILED = NOTIFICATIONS.ticketWriteFailed;
+export const TicketWriteFailedSchema = obj({
+  sessionId: S.min(1),
+  action: zEnum("create update"),
+});
+export type TicketWriteFailed = z.infer<typeof TicketWriteFailedSchema>;
 export const DocumentErrorReasonSchema = zEnum(
   "not_found forbidden not_configured unauthenticated unavailable",
 );

@@ -32,7 +32,12 @@ import {
   PROMPT_LIMITS,
   QUEUE_UPDATE,
   QueueUpdateSchema,
+  SessionOriginSchema,
   seqOf,
+  TICKET_CHANGED,
+  TICKET_WRITE_FAILED,
+  TicketChangedSchema,
+  TicketWriteFailedSchema,
   ToolResultSchema,
   tsOf,
 } from "../src/index.ts";
@@ -49,6 +54,7 @@ import {
   LoopRunDetailSchema,
   LoopTicketAgentSetParamsSchema,
   LoopTicketAgentSetResultSchema,
+  LoopTicketChangeRecordSchema,
   LoopTicketDetailSchema,
   LoopTicketsCreateParamsSchema,
   LoopTicketsCreateResultSchema,
@@ -1013,6 +1019,78 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       updatedAt: "2026-12-09T09:00:00.000Z",
     }).success,
   ).toBe(true);
+
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "created",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "New ticket",
+      changedFields: ["title", "type"],
+      type: "Feature",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "updated",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Renamed ticket",
+      previousTitle: "New ticket",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "deleted",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Bad",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(false);
+
+  expect(TICKET_CHANGED).toBe("_cycle/tickets/changed");
+  expect(NOTIFICATIONS.ticketChanged).toBe(TICKET_CHANGED);
+  expect(
+    TicketChangedSchema.safeParse({
+      sessionId: "s-1",
+      kind: "updated",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Renamed ticket",
+      previousTitle: "New ticket",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(true);
+  expect(
+    TicketChangedSchema.safeParse({
+      sessionId: "",
+      kind: "created",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "New",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(false);
+  expect(TICKET_WRITE_FAILED).toBe("_cycle/tickets/write_failed");
+  expect(NOTIFICATIONS.ticketWriteFailed).toBe(TICKET_WRITE_FAILED);
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "create" }).success).toBe(
+    true,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "update" }).success).toBe(
+    true,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "", action: "create" }).success).toBe(
+    false,
+  );
+  expect(TicketWriteFailedSchema.safeParse({ sessionId: "s-1", action: "delete" }).success).toBe(
+    false,
+  );
+  expect(
+    SessionOriginSchema.safeParse({ kind: "project_chat", project: "infra.CYC" }).success,
+  ).toBe(true);
+  expect(SessionOriginSchema.safeParse({ kind: "project_chat", project: "" }).success).toBe(false);
 });
 
 test("loop/ticket/agent/set schema validates params, results, card agent, and ticket detail availableAgents", () => {

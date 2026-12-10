@@ -817,6 +817,53 @@ describe("CYC-648 loop_ticket_written analytics", () => {
   });
 });
 
+describe("CYC-649 project chat and agent ticket analytics", () => {
+  test("loop_project_chat_opened and loop_agent_ticket_written accept strict enums/count/boolean only", () => {
+    expect(isUiEvent("loop_project_chat_opened")).toBe(false);
+    expect(isUiEvent("loop_agent_ticket_written")).toBe(false);
+    const { analytics, sent } = make();
+    for (const result of [
+      "created",
+      "reused",
+      "no_agent",
+      "needs_model",
+      "no_server",
+      "offline",
+      "refused",
+      "failed",
+      "no_folder",
+      "auth_required",
+    ] as const) {
+      analytics.track("loop_project_chat_opened", {
+        result,
+        agent: "codex",
+        picked: false,
+      });
+    }
+    analytics.track("loop_agent_ticket_written", { action: "create", result: "ok", count: 1 });
+    analytics.track("loop_agent_ticket_written", { action: "update", result: "failed", count: 1 });
+    analytics.track("panel_opened", { panel: "project_chat", via: "click" });
+    expect(sent).toHaveLength(13);
+    expect(
+      analytics.trackUnchecked("loop_project_chat_opened", {
+        result: "created",
+        agent: "codex",
+        picked: false,
+        project: "infra.CYC",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_agent_ticket_written", {
+        action: "create",
+        result: "ok",
+        count: 1,
+        key: "CYC-1",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(13);
+  });
+});
+
 describe("CYC-655 loop_ticket_agent_set analytics", () => {
   test("accepts fixed agent kind and result enums only, rejecting free text and UI emission", () => {
     expect(isUiEvent("loop_ticket_agent_set")).toBe(false);

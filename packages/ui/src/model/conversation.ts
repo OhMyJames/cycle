@@ -82,6 +82,21 @@ export type DocumentCardItem = InTurn & {
   version: number;
   change: "created" | "updated";
 };
+export type TicketChangeField = "title" | "body" | "priority" | "type";
+export type TicketCardItem = InTurn & {
+  kind: "ticket-card";
+  id: string;
+  project: string;
+  ticketKey: string;
+  title: string;
+  previousTitle?: string;
+  changedFields: TicketChangeField[];
+  change: "created" | "updated";
+  ticketType?: string;
+  priority?: string | null;
+  previousPriority?: string | null;
+  updatedAt?: string | null;
+};
 
 export type Item =
   | UserItem
@@ -91,7 +106,8 @@ export type Item =
   | PlanItem
   | NoticeItem
   | CompactionItem
-  | DocumentCardItem;
+  | DocumentCardItem
+  | TicketCardItem;
 
 export type Status = "idle" | "running" | "requires_action";
 
@@ -134,6 +150,7 @@ const SCHEDULE_UPDATE = "_cycle/schedule_update";
 const PROMPT_SUGGESTION_UPDATE = "_cycle/prompt_suggestion";
 const CHILD_UPDATE = "_cycle/child_update";
 const DOCUMENT_CHANGED_UPDATE = "_cycle/documents/changed";
+const TICKET_CHANGED_UPDATE = "_cycle/tickets/changed";
 const TASK_KINDS = ["shell", "monitor", "workflow", "mcp", "other"] as const;
 const TASK_STATES = ["running", "completed", "failed", "stopped", "unknown"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -1133,6 +1150,56 @@ const applyOne = (
             title,
             version,
             change,
+          },
+          draft,
+        ),
+      };
+    }
+    case TICKET_CHANGED_UPDATE: {
+      const project = textOr(u.project);
+      const ticketKey = textOr(u.key);
+      const title = textOr(u.title);
+      const change = u.kind === "created" || u.kind === "updated" ? u.kind : undefined;
+      if (
+        project === undefined ||
+        ticketKey === undefined ||
+        title === undefined ||
+        change === undefined
+      )
+        return { ...c, ignored: c.ignored + 1 };
+      const previousTitle = textOr(u.previousTitle);
+      const changedFields = Array.isArray(u.changedFields)
+        ? u.changedFields.filter(
+            (f): f is TicketChangeField =>
+              f === "title" || f === "body" || f === "priority" || f === "type",
+          )
+        : [];
+      const updatedAt = textOr(u.updatedAt);
+      const ticketType = textOr(u.type);
+      const priority = u.priority === null ? null : textOr(u.priority);
+      const previousPriority = u.previousPriority === null ? null : textOr(u.previousPriority);
+      const suffix = updatedAt ?? String(c.items.length);
+      const id = `ticket-${ticketKey}-${change}-${suffix}`;
+      const old = find(c.items, "ticket-card", id);
+      return {
+        ...c,
+        items: upsert(
+          c.items,
+          {
+            kind: "ticket-card",
+            id,
+            turn: old?.turn ?? c.turns,
+            ...began(old, when),
+            project,
+            ticketKey,
+            title,
+            ...(previousTitle !== undefined ? { previousTitle } : {}),
+            changedFields,
+            change,
+            ...(ticketType !== undefined ? { ticketType } : {}),
+            ...(priority !== undefined ? { priority } : {}),
+            ...(previousPriority !== undefined ? { previousPriority } : {}),
+            ...(updatedAt !== undefined ? { updatedAt } : {}),
           },
           draft,
         ),

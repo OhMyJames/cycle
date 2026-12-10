@@ -359,14 +359,25 @@ export const startApp = async (options: AppOptions) => {
     track: (action) => track("browser_used", { action }),
   });
 
+  const projectChatStore = Loop.fileProjectChatStore(
+    join(userData, "project-chats.json"),
+    () => account.status().user?.email,
+  );
+  const projectChatInFlight = new Map<string, Promise<UA.LoopProjectChatResult>>();
   const chatDeps = () => ({
     locationId: "local",
     cwd: options.loop?.chatCwd ?? "",
     agents: () => manager.agents("local"),
     agentDefaults: (a: string) => manager.agentDefaults("local", a),
-    createSession: (p: { cwd: string; agent: string; config: Record<string, string> }) =>
-      manager.createSession("local", p),
+    sessions: () => manager.sessions("local"),
+    createSession: (p: {
+      cwd: string;
+      agent: string;
+      config: Record<string, string>;
+      origin?: UA.SessionOrigin;
+    }) => manager.createSession("local", p),
     prompt: (sid: string, text: string) => manager.prompt("local", sid, text),
+    store: projectChatStore,
   });
   const methods: Handlers = {
     browserLoad: (url) => browser.load(url),
@@ -430,6 +441,16 @@ export const startApp = async (options: AppOptions) => {
     loopGraphAct: (k, id, nid, act, edits) => Loop.actOnGraph(lp(), k, id, nid, act, track, edits),
     loopChat: (k, id, agent, surf) =>
       Loop.startTicketChat(lp(), chatDeps(), k, id, track, agent, surf),
+    loopProjectChat: (k, agent) => {
+      const key = typeof k === "string" ? k : "";
+      const existing = key ? projectChatInFlight.get(key) : undefined;
+      if (existing) return existing;
+      const run = Loop.openProjectChat(lp(), chatDeps(), k, track, agent).finally(() => {
+        if (key && projectChatInFlight.get(key) === run) projectChatInFlight.delete(key);
+      });
+      if (key) projectChatInFlight.set(key, run);
+      return run;
+    },
     loopActMany: (k, act, ids, ok, why) => Loop.actOnMany(lp(), k, act, ids, ok, why),
     loopCreateTicket: (k, input) => Loop.createTicket(lp(), k, input, track),
     loopUpdateTicket: (k, id, input) => Loop.updateTicket(lp(), k, id, input, track),

@@ -36,7 +36,11 @@ import { I18nProvider, useI18n } from "./i18n.tsx";
 import { ErrorCircleIcon, SidebarIcon, TimelineIcon } from "./icons.tsx";
 import { LoopMain } from "./loop.tsx";
 import { type LoopProjectTab, matchLoopProject } from "./loop-nav.ts";
-import { LoopSessionPanel } from "./loop-session-panel.tsx";
+import {
+  LoopProjectChatPanel,
+  LoopSessionPanel,
+  type ProjectChatPanelState,
+} from "./loop-session-panel.tsx";
 import { errorText, NoticeLine, SessionNotices } from "./notice-line.tsx";
 import { currentPlan } from "./plan.tsx";
 import { SearchDialog } from "./search.tsx";
@@ -266,6 +270,44 @@ function AppWindow() {
   const [timelinePanel, setTimelinePanel] = useState<
     { projectKey: string; locationId: string; sessionId: string } | undefined
   >(undefined);
+  const [projectChatPanel, setProjectChatPanel] = useState<
+    { projectKey: string; state: ProjectChatPanelState } | undefined
+  >(undefined);
+  const projectChatReq = useRef(0);
+  const closeProjectChat = () => {
+    projectChatReq.current += 1;
+    setProjectChatPanel(undefined);
+  };
+  const openProjectChat = (projectKey: string) => {
+    const req = ++projectChatReq.current;
+    store.track("panel_opened", { panel: "project_chat", via: "click" });
+    setProjectChatPanel({ projectKey, state: { kind: "loading" } });
+    void store.openLoopProjectChat(projectKey).then((res) => {
+      if (projectChatReq.current !== req) return;
+      if (res.kind === "started") {
+        setProjectChatPanel({
+          projectKey,
+          state: { kind: "ready", locationId: res.locationId, sessionId: res.sessionId },
+        });
+      } else {
+        setProjectChatPanel({
+          projectKey,
+          state: {
+            kind: "failed",
+            reason: res.reason,
+            orphan:
+              res.locationId !== undefined && res.sessionId !== undefined
+                ? { locationId: res.locationId, sessionId: res.sessionId }
+                : undefined,
+          },
+        });
+      }
+    });
+  };
+  const toggleProjectChat = (projectKey: string) => {
+    if (projectChatPanel?.projectKey === projectKey) closeProjectChat();
+    else openProjectChat(projectKey);
+  };
   const loopNoticeCount = useAppState((s) =>
     s.loop.projects.reduce((sum, p) => {
       const answer = s.loop.notices[p.projectKey];
@@ -571,9 +613,18 @@ function AppWindow() {
   const { loopView } = places;
   const onTimeline =
     place.id === "loop" && loopView?.at === "project" && loopView.tab === "timeline";
+  const onBoard =
+    place.id === "loop" &&
+    loopView !== undefined &&
+    ((loopView.at === "project" && loopView.tab === "kanban") ||
+      (loopView.at === "ticket" && (loopView.over === undefined || loopView.over === "kanban")));
   const activeTimelinePanel =
     onTimeline && timelinePanel !== undefined && timelinePanel.projectKey === loopView.projectKey
       ? timelinePanel
+      : undefined;
+  const activeProjectChat =
+    onBoard && projectChatPanel !== undefined && projectChatPanel.projectKey === loopView.projectKey
+      ? projectChatPanel
       : undefined;
   const timelinePanelSession =
     activeTimelinePanel !== undefined
@@ -582,7 +633,13 @@ function AppWindow() {
         )
       : undefined;
   const splitPanelOf =
-    place.id === "sessions" ? panelKey : onTimeline ? `timeline:${loopView.projectKey}` : undefined;
+    place.id === "sessions"
+      ? panelKey
+      : onTimeline
+        ? `timeline:${loopView.projectKey}`
+        : onBoard
+          ? `board:${loopView.projectKey}`
+          : undefined;
 
   return (
     <div data-slot="app" ref={appRef}>
@@ -634,7 +691,36 @@ function AppWindow() {
                     ),
                     onClose: () => setTimelinePanel(undefined),
                   }
-                : undefined
+                : activeProjectChat !== undefined
+                  ? {
+                      label: t("loop.projectChat.title"),
+                      content: (
+                        <LoopProjectChatPanel
+                          state={activeProjectChat.state}
+                          onClose={closeProjectChat}
+                          onRetry={() => openProjectChat(activeProjectChat.projectKey)}
+                          onOpenOrphan={(locationId, sessionId) =>
+                            setProjectChatPanel({
+                              projectKey: activeProjectChat.projectKey,
+                              state: { kind: "ready", locationId, sessionId },
+                            })
+                          }
+                          onOpenFull={(locationId, sessionId) => {
+                            places.leaveLoop();
+                            void store.selectSession(locationId, sessionId);
+                          }}
+                          onOpenTicket={(projectKey, ticketKey) =>
+                            places.showLoopView({
+                              at: "ticket",
+                              projectKey,
+                              identifier: ticketKey,
+                            })
+                          }
+                        />
+                      ),
+                      onClose: closeProjectChat,
+                    }
+                  : undefined
             }
             sidebar={sidebar}
             main={main}
@@ -795,6 +881,9 @@ function AppWindow() {
                 setTimelinePanel({ projectKey, locationId, sessionId })
               }
               onCloseTimelineSession={() => setTimelinePanel(undefined)}
+              projectChatOpen={activeProjectChat !== undefined}
+              onToggleProjectChat={toggleProjectChat}
+              onCloseProjectChat={closeProjectChat}
               locationId={selectedLocation}
               onOpenDocument={(loc, docId, ver) => {
                 store.track("doc_opened", { from: "documents" });

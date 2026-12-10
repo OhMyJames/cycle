@@ -214,6 +214,7 @@ test.skipIf(decision.action === "skip")(
           "loopUpdateTicket",
           "loopSetTicketAgent",
           "loopChat",
+          "loopProjectChat",
           "loopNotices",
           "loopDismissNotices",
           "loopOperatorActions",

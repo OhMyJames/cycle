@@ -169,6 +169,9 @@ export type SessionOrigin = {
     project?: string;
     run?: string;
     role?: SessionOriginRole;
+} | {
+    kind: "project_chat";
+    project: string;
 };
 export type WorktreeSummary = {
     root: string;
@@ -910,6 +913,10 @@ export type AppEvent = {
 } | {
     type: "loop-activity";
     projectKeys: string[];
+} | {
+    type: "loop-ticket-changed";
+    locationId: string;
+    change: LoopTicketChangeEvent;
 };
 export type AnalyticsStatus = {
     available: boolean;
@@ -946,6 +953,7 @@ export type NewSession = {
     worktree?: {
         base?: string;
     };
+    origin?: SessionOrigin;
 };
 export type SendVia = "enter" | "shortcut" | "button";
 export type AppApi = {
@@ -1155,6 +1163,7 @@ export type AppApi = {
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
     loopDismissNotices(projectKey: string, target: LoopDismissNoticesTarget): Promise<LoopDismissNoticesResult>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
+    loopProjectChat(projectKey: string, agent?: string): Promise<LoopProjectChatResult>;
     loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
     loopGraphAct(projectKey: string, identifier: string, nodeId: string, action: LoopGraphNodeAction, edits?: LoopGraphNodeEdits): Promise<LoopActResult>;
     loopActMany(projectKey: string, action: LoopManyAction, identifiers: string[], confirmed?: boolean, reason?: string): Promise<LoopManyResult>;
@@ -1291,6 +1300,32 @@ export type LoopChatResult = {
     reason: LoopChatFailure;
     sessionId?: string;
     locationId?: string;
+};
+export type LoopProjectChatFailure = "no_agent" | "needs_model" | "no_server" | "offline" | "refused" | "failed" | "no_folder" | "auth_required";
+export type LoopProjectChatResult = {
+    kind: "started";
+    locationId: string;
+    sessionId: string;
+    created: boolean;
+} | {
+    kind: "failed";
+    reason: LoopProjectChatFailure;
+    sessionId?: string;
+    locationId?: string;
+};
+export type LoopTicketChangeField = "title" | "body" | "priority" | "type";
+export type LoopTicketChangeEvent = {
+    sessionId: string;
+    kind: "created" | "updated";
+    project: string;
+    key: string;
+    title: string;
+    previousTitle?: string | undefined;
+    changedFields: LoopTicketChangeField[];
+    type?: LoopTicketType | undefined;
+    priority?: LoopTicketPriority | null | undefined;
+    previousPriority?: LoopTicketPriority | null | undefined;
+    updatedAt?: string | null | undefined;
 };
 export type LoopAction = "approve" | "return" | "to_backlog" | "to_todo";
 export type LoopActFailure = "unconfirmed" | "no_server" | "forbidden" | "conflict" | "not_allowed" | "not_found" | "invalid_verify" | "offline" | "refused";

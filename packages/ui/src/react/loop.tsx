@@ -185,6 +185,9 @@ export function LoopMain({
   activeTimelineSessionId,
   onOpenTimelineSession,
   onCloseTimelineSession,
+  projectChatOpen = false,
+  onToggleProjectChat,
+  onCloseProjectChat,
   locationId,
   onOpenDocument,
   active = true,
@@ -201,6 +204,9 @@ export function LoopMain({
   activeTimelineSessionId?: string | undefined;
   onOpenTimelineSession?: (projectKey: string, locationId: string, sessionId: string) => void;
   onCloseTimelineSession?: () => void;
+  projectChatOpen?: boolean | undefined;
+  onToggleProjectChat?: ((projectKey: string) => void) | undefined;
+  onCloseProjectChat?: (() => void) | undefined;
   locationId?: string | undefined;
   onOpenDocument?: (locationId: string, documentId: string, version?: number) => void;
   active?: boolean;
@@ -269,8 +275,22 @@ export function LoopMain({
     if (unknown || failed) store.takeLoopRequest(request.n);
   }, [store, request, requestedBoard, connected, projects]);
 
-  const latest = useRef({ onBack, view, activeTimelineSessionId, onCloseTimelineSession });
-  latest.current = { onBack, view, activeTimelineSessionId, onCloseTimelineSession };
+  const latest = useRef({
+    onBack,
+    view,
+    activeTimelineSessionId,
+    onCloseTimelineSession,
+    projectChatOpen,
+    onCloseProjectChat,
+  });
+  latest.current = {
+    onBack,
+    view,
+    activeTimelineSessionId,
+    onCloseTimelineSession,
+    projectChatOpen,
+    onCloseProjectChat,
+  };
   useEffect(() => {
     if (!active) return;
     const onKey = (event: KeyboardEvent) => {
@@ -297,6 +317,16 @@ export function LoopMain({
       ) {
         event.preventDefault();
         cur.onCloseTimelineSession();
+        return;
+      }
+      if (
+        cur.view.at === "project" &&
+        cur.view.tab === "kanban" &&
+        cur.projectChatOpen &&
+        cur.onCloseProjectChat !== undefined
+      ) {
+        event.preventDefault();
+        cur.onCloseProjectChat();
         return;
       }
       if (up(cur.view) === undefined) return;
@@ -398,6 +428,10 @@ export function LoopMain({
             projectKey={chosen.projectKey}
             answer={loop.boards[chosen.projectKey]}
             openIdentifier={openIdentifier}
+            projectChatOpen={projectChatOpen}
+            onToggleProjectChat={
+              onToggleProjectChat ? () => onToggleProjectChat(chosen.projectKey) : undefined
+            }
             onOpen={(identifier) =>
               onView({ at: "ticket", projectKey: chosen.projectKey, identifier })
             }
