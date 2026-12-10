@@ -240,7 +240,10 @@ export class Daemon {
     this.#gateway = gateway;
     if (opts.executor !== true) {
       if (opts.ticketsStore) {
-        connectors.useTickets({ store: opts.ticketsStore });
+        connectors.useTickets({
+          store: opts.ticketsStore,
+          onChange: (ev) => this.#onTicketChanged(ev),
+        });
       }
       if (opts.documentStore) {
         this.#documentStore = opts.documentStore;
@@ -269,10 +272,15 @@ export class Daemon {
               getActor,
               projectResolver,
               resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
+              resolveSessionProject: (sessionId) => {
+                const origin = this.#index.get(sessionId)?.origin;
+                return origin?.kind === "project_chat" ? origin.project : undefined;
+              },
             });
         const cloudTicketsHost: Parameters<ConnectorService["useTickets"]>[0] = cloudTicketsStore
           ? {
               store: cloudTicketsStore,
+              onChange: (ev) => this.#onTicketChanged(ev),
               canExposeFallback: fallbackProjectKey !== undefined,
               canExpose: async (sessionId, cwd) => {
                 const outcome = await cloudTicketsStore.resolveOutcomeForSession(sessionId, cwd);
@@ -1639,6 +1647,21 @@ export class Daemon {
       });
     }
     this.#clients.broadcast(P.DOCUMENT_CHANGED, ev);
+  }
+
+  async #onTicketChanged(ev: P.TicketChanged): Promise<void> {
+    const s = await this.#session(ev.sessionId).catch(() => undefined);
+    if (s) {
+      const { sessionId: _sid, ...record } = ev;
+      await this.#write(s, {
+        kind: "update",
+        data: {
+          sessionUpdate: P.TICKET_CHANGED,
+          ...record,
+        },
+      });
+    }
+    this.#clients.broadcast(P.TICKET_CHANGED, ev);
   }
 
   async #write(s: sess.Session, rec: NewRecord): Promise<boolean> {

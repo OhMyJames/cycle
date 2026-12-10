@@ -32,7 +32,10 @@ import {
   PROMPT_LIMITS,
   QUEUE_UPDATE,
   QueueUpdateSchema,
+  SessionOriginSchema,
   seqOf,
+  TICKET_CHANGED,
+  TicketChangedSchema,
   ToolResultSchema,
   tsOf,
 } from "../src/index.ts";
@@ -1041,4 +1044,32 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       changedFields: ["title"],
     }).success,
   ).toBe(false);
+
+  expect(TICKET_CHANGED).toBe("_cycle/tickets/changed");
+  expect(NOTIFICATIONS.ticketChanged).toBe(TICKET_CHANGED);
+  expect(
+    TicketChangedSchema.safeParse({
+      sessionId: "s-1",
+      kind: "updated",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Renamed ticket",
+      previousTitle: "New ticket",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(true);
+  expect(
+    TicketChangedSchema.safeParse({
+      sessionId: "",
+      kind: "created",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "New",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(false);
+  expect(
+    SessionOriginSchema.safeParse({ kind: "project_chat", project: "infra.CYC" }).success,
+  ).toBe(true);
+  expect(SessionOriginSchema.safeParse({ kind: "project_chat", project: "" }).success).toBe(false);
 });

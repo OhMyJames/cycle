@@ -185,6 +185,7 @@ export const startWebApp = async (options: WebAppOptions): Promise<WebApp> => {
     loopAct: () => ({ kind: "failed", reason: "no_server" }),
     loopGraphAct: () => ({ kind: "failed", reason: "no_server" }),
     loopChat: () => ({ kind: "failed", reason: "no_server" }),
+    loopProjectChat: () => ({ kind: "failed", reason: "no_server" }),
     loopActMany: () => ({ kind: "failed", reason: "no_server" }),
     loopCreateTicket: () => ({ kind: "failed", reason: "no_server" }),
     loopUpdateTicket: () => ({ kind: "failed", reason: "no_server" }),

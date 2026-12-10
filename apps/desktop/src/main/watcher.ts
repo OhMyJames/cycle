@@ -117,19 +117,22 @@ const appendWatchedEntry = (
   entries.push({ update, ...opt("at", at) });
 };
 
-const sessionOriginOf = (v: unknown): { origin?: U.SessionOrigin } =>
-  !isObj(v) || v.kind !== "loop"
-    ? {}
-    : {
-        origin: {
-          kind: "loop",
-          ...(typeof v.project === "string" && v.project ? { project: v.project } : {}),
-          ...(typeof v.run === "string" && v.run ? { run: v.run } : {}),
-          ...(typeof v.role === "string" && ORIGIN_ROLES.has(v.role)
-            ? { role: v.role as NonNullable<U.SessionOrigin["role"]> }
-            : {}),
-        },
-      };
+const sessionOriginOf = (v: unknown): { origin?: U.SessionOrigin } => {
+  if (!isObj(v)) return {};
+  if (v.kind === "project_chat" && typeof v.project === "string" && v.project)
+    return { origin: { kind: "project_chat", project: v.project } };
+  if (v.kind !== "loop") return {};
+  return {
+    origin: {
+      kind: "loop",
+      ...(typeof v.project === "string" && v.project ? { project: v.project } : {}),
+      ...(typeof v.run === "string" && v.run ? { run: v.run } : {}),
+      ...(typeof v.role === "string" && ORIGIN_ROLES.has(v.role)
+        ? { role: v.role as NonNullable<Extract<U.SessionOrigin, { kind: "loop" }>["role"]> }
+        : {}),
+    },
+  };
+};
 
 const worktreeSummaryOf = (v: unknown): { worktree?: U.WorktreeSummary } =>
   !isObj(v) || typeof v.root !== "string" || typeof v.path !== "string"

@@ -71,6 +71,7 @@ export type ClientEvents = {
   agentAuthCompleted?: (completed: P.AgentAuthCompleted) => void;
   planUsage?: (agent: string, usage: P.PlanUsage) => void;
   docChanged?: (changed: P.DocChanged) => void;
+  ticketChanged?: (changed: P.TicketChanged) => void;
   terminalOutput?: (output: P.TerminalOutput) => void;
   terminalReset?: (reset: P.TerminalReset) => void;
   terminalsChanged?: (sessionId: string, terminals: P.TerminalInfo[]) => void;
@@ -542,6 +543,7 @@ export class CycleClient {
     );
     onS(P.AGENT_AUTH_COMPLETED, P.AgentAuthCompletedSchema, (d) => ev.agentAuthCompleted?.(d));
     onS(P.DOC_CHANGED, P.DocChangedSchema, (d) => ev.docChanged?.(d));
+    onS(P.TICKET_CHANGED, P.TicketChangedSchema, (d) => ev.ticketChanged?.(d));
     onS(P.PLAN_USAGE_CHANGED, P.PlanUsageChangedSchema, (d) => ev.planUsage?.(d.agent, d.usage));
     onS(TN.output, P.TerminalOutputSchema, (d) => ev.terminalOutput?.(d));
     onS(TN.reset, P.TerminalResetSchema, (d) => ev.terminalReset?.(d));

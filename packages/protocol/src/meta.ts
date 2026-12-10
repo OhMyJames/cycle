@@ -50,6 +50,10 @@ export const SessionOriginSchema = z.discriminatedUnion("kind", [
     run: s100,
     role: SessionOriginRoleSchema.optional(),
   }),
+  z.object({
+    kind: z.literal("project_chat"),
+    project: z.string().min(1).max(100),
+  }),
 ]);
 export type SessionOrigin = z.infer<typeof SessionOriginSchema>;
 

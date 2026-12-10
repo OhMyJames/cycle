@@ -29,6 +29,7 @@ import type {
   LoopNoticesAnswer,
   LoopOperatorActionsAnswer,
   LoopOperatorUndoResult,
+  LoopProjectChatResult,
   LoopProjectsAnswer,
   LoopRetryIntentsResult,
   LoopRunAnswer,
@@ -126,6 +127,12 @@ export const fakeBridge = (
     loopGraphAct?: LoopActResult;
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopChat?: LoopChatResult;
+    loopProjectChat?:
+      | LoopProjectChatResult
+      | ((
+          projectKey: string,
+          agent?: string,
+        ) => LoopProjectChatResult | Promise<LoopProjectChatResult>);
     /** What a state button comes to. Default: it worked. */
     /** What a batch comes to. Default: every ticket asked for worked. */
     loopActMany?: LoopManyResult;
@@ -983,6 +990,18 @@ export const fakeBridge = (
         typeof options.loopUpdateTicket === "function"
           ? options.loopUpdateTicket(projectKey, identifier, input)
           : (options.loopUpdateTicket ?? { kind: "ok", identifier }),
+    ),
+    loopProjectChat: record(
+      "loopProjectChat",
+      async (projectKey: string, agent?: string): Promise<LoopProjectChatResult> =>
+        typeof options.loopProjectChat === "function"
+          ? options.loopProjectChat(projectKey, agent)
+          : (options.loopProjectChat ?? {
+              kind: "started",
+              locationId: "local",
+              sessionId: `project-chat-${projectKey}`,
+              created: true,
+            }),
     ),
   };
   return {

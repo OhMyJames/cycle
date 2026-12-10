@@ -84,6 +84,7 @@ export type CloudTicketsStoreOptions = {
   getActor?: () => string | undefined | Promise<string | undefined>;
   projectResolver: Pick<DocumentProjectResolver, "resolve" | "resolveOutcome">;
   resolveSessionCwd: (sessionId: string) => string | undefined;
+  resolveSessionProject?: (sessionId: string) => string | undefined;
   fetch?: ProjectFetch;
   timeoutMs?: number;
 };
@@ -108,6 +109,7 @@ export class CloudTicketsStore implements TicketsStore {
   readonly #getActor: CloudTicketsStoreOptions["getActor"];
   readonly #projectResolver: CloudTicketsStoreOptions["projectResolver"];
   readonly #resolveSessionCwd: CloudTicketsStoreOptions["resolveSessionCwd"];
+  readonly #resolveSessionProject: CloudTicketsStoreOptions["resolveSessionProject"];
   readonly #fetch: ProjectFetch;
   readonly #timeoutMs: number;
 
@@ -117,6 +119,7 @@ export class CloudTicketsStore implements TicketsStore {
     this.#getActor = opts.getActor;
     this.#projectResolver = opts.projectResolver;
     this.#resolveSessionCwd = opts.resolveSessionCwd;
+    this.#resolveSessionProject = opts.resolveSessionProject;
     this.#fetch = opts.fetch ?? ((input, init) => fetch(input, init));
     this.#timeoutMs = Math.max(1, Math.floor(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS));
   }
@@ -125,6 +128,8 @@ export class CloudTicketsStore implements TicketsStore {
     sessionId: string,
     cwd?: string,
   ): Promise<ProjectResolution> => {
+    const explicit = this.#resolveSessionProject?.(sessionId)?.trim();
+    if (explicit) return { status: "resolved", projectKey: explicit, source: "fallback" };
     const resolvedCwd = cwd ?? this.#resolveSessionCwd(sessionId);
     return this.#projectResolver.resolveOutcome({
       sessionId,
@@ -133,6 +138,8 @@ export class CloudTicketsStore implements TicketsStore {
   };
 
   resolveProject = async (sessionId: string): Promise<string | undefined> => {
+    const explicit = this.#resolveSessionProject?.(sessionId)?.trim();
+    if (explicit) return explicit;
     const cwd = this.#resolveSessionCwd(sessionId);
     return this.#projectResolver.resolve({
       sessionId,

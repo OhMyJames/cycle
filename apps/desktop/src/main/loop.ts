@@ -4,6 +4,7 @@ import { isAbsolute } from "node:path";
 import { agentOf, type EventProps } from "@cycle/analytics/events";
 import * as LP from "@cycle/protocol/loop";
 import type * as UI from "@cycle/ui/api";
+import { isRecord, jsonFile } from "./json-file.ts";
 
 export type LoopGateway = {
   status?: () => { open: boolean; state: string };
@@ -467,6 +468,7 @@ type TrackName =
   | "loop_ticket_acted"
   | "loop_ticket_written"
   | "loop_ticket_chat"
+  | "loop_project_chat_opened"
   | "loop_graph_acted"
   | "loop_run_cancelled"
   | "loop_intents_retried"
@@ -988,6 +990,255 @@ export const startTicketChat = async (
     });
   }
   return done("started", { kind: "started", locationId: deps.locationId, sessionId: made });
+};
+
+export type ProjectChatEntry = {
+  locationId: string;
+  sessionId: string;
+  agent?: string;
+};
+
+export type ProjectChatStore = {
+  get: (projectKey: string) => Promise<ProjectChatEntry | undefined>;
+  set: (projectKey: string, entry: ProjectChatEntry) => Promise<void>;
+  delete?: (projectKey: string) => Promise<void>;
+};
+
+const parseProjectChatEntry = (raw: unknown): ProjectChatEntry | undefined => {
+  if (!isRecord(raw) || typeof raw.locationId !== "string" || typeof raw.sessionId !== "string")
+    return undefined;
+  if (!raw.locationId || !raw.sessionId) return undefined;
+  return {
+    locationId: raw.locationId,
+    sessionId: raw.sessionId,
+    ...(typeof raw.agent === "string" && raw.agent ? { agent: raw.agent } : {}),
+  };
+};
+
+export const memoryProjectChatStore = (): ProjectChatStore => {
+  const map = new Map<string, ProjectChatEntry>();
+  return {
+    get: async (projectKey) => map.get(projectKey),
+    set: async (projectKey, entry) => {
+      map.set(projectKey, entry);
+    },
+    delete: async (projectKey) => {
+      map.delete(projectKey);
+    },
+  };
+};
+
+export const fileProjectChatStore = (
+  path: string,
+  userKey?: () => string | undefined,
+): ProjectChatStore => {
+  const file = jsonFile(path, { mode: 0o600 });
+  const scope = () => userKey?.()?.trim() || "default";
+  const readAll = async (): Promise<Record<string, Record<string, ProjectChatEntry>>> => {
+    const raw = await file.read();
+    const users = isRecord(raw?.users) ? raw.users : {};
+    const out: Record<string, Record<string, ProjectChatEntry>> = {};
+    for (const [u, projects] of Object.entries(users)) {
+      if (!isRecord(projects)) continue;
+      const entries: Record<string, ProjectChatEntry> = {};
+      for (const [p, v] of Object.entries(projects)) {
+        const parsed = parseProjectChatEntry(v);
+        if (parsed) entries[p] = parsed;
+      }
+      out[u] = entries;
+    }
+    return out;
+  };
+  return {
+    async get(projectKey) {
+      const all = await readAll();
+      return all[scope()]?.[projectKey];
+    },
+    async set(projectKey, entry) {
+      const all = await readAll();
+      const u = scope();
+      all[u] = { ...(all[u] ?? {}), [projectKey]: entry };
+      await file.write({ users: all });
+    },
+    async delete(projectKey) {
+      const all = await readAll();
+      const u = scope();
+      const current = all[u];
+      if (!current || !(projectKey in current)) return;
+      delete current[projectKey];
+      await file.write({ users: all });
+    },
+  };
+};
+
+export type ProjectChatDeps = Omit<ChatDeps, "createSession"> & {
+  createSession: (p: {
+    cwd: string;
+    agent: string;
+    config: Record<string, string>;
+    origin?: UI.SessionOrigin;
+  }) => Promise<string | { problem: unknown }>;
+  sessions?: () => Promise<
+    {
+      sessionId: string;
+      agent?: string;
+      archived?: boolean;
+      origin?: UI.SessionOrigin;
+    }[]
+  >;
+  store: ProjectChatStore;
+};
+
+export const projectChatOpeningPrompt = (projectKey: string): string =>
+  [
+    `You are the project requirements partner for ${projectKey}, working alongside the Kanban board.`,
+    "Follow cycle-intent style when discussing ideas:",
+    "1. Restate your understanding first so I can correct you before asking questions.",
+    "2. Ask focused questions with a clear recommendation and reason, one topic at a time (at most 3 questions per turn).",
+    "3. Only create a ticket after the requirement is clear and confirmed — never create a bunch of tickets at once.",
+    "Use the built-in cycle-tickets tools (list_tickets, read_ticket, create_ticket, update_ticket) to inspect tickets, create new Backlog tickets, or revise existing Backlog tickets.",
+    "You cannot create Epics, edit tickets outside Backlog, move columns, set auto, or approve tickets; if I ask for any of those, let me know I need to do it myself on the board.",
+    "Wait for my idea and keep replies concise.",
+  ].join("\n");
+
+export const openProjectChat = async (
+  l: LoopOpt,
+  deps: ProjectChatDeps,
+  k: unknown,
+  t: Track,
+  pref?: unknown,
+): Promise<UI.LoopProjectChatResult> => {
+  const chosen = typeof pref === "string" ? pref.trim() : "";
+  let agent = chosen;
+  const done = (
+    result: UI.LoopProjectChatFailure | "created" | "reused",
+    res?: UI.LoopProjectChatResult,
+  ): UI.LoopProjectChatResult => {
+    t("loop_project_chat_opened", {
+      result,
+      agent: agentOf(agent),
+      picked: chosen !== "",
+    });
+    return res ?? fail(result as UI.LoopProjectChatFailure);
+  };
+  if (!validKey(k)) return fail("refused");
+  if (!l) return done("no_server");
+  const st = l.gateway.status?.();
+  if (st?.state === "offline") return done("offline");
+  if (st && (!st.open || st.state !== "signed-in")) return done("no_server");
+
+  const stored = await deps.store.get(k).catch(() => undefined);
+  const list = deps.sessions ? await deps.sessions().catch(() => undefined) : undefined;
+  if (stored) {
+    const match = list?.find((s) => s.sessionId === stored.sessionId);
+    if (list === undefined || match !== undefined) {
+      agent = stored.agent ?? match?.agent ?? agent;
+      return done("reused", {
+        kind: "started",
+        locationId: stored.locationId,
+        sessionId: stored.sessionId,
+        created: false,
+      });
+    }
+    await deps.store.delete?.(k).catch(() => {});
+  }
+  const adopted = list?.find(
+    (s) => !s.archived && s.origin?.kind === "project_chat" && s.origin.project === k,
+  );
+  if (adopted) {
+    agent = adopted.agent ?? agent;
+    await deps.store
+      .set(k, {
+        locationId: deps.locationId,
+        sessionId: adopted.sessionId,
+        ...(adopted.agent ? { agent: adopted.agent } : {}),
+      })
+      .catch(() => {});
+    return done("reused", {
+      kind: "started",
+      locationId: deps.locationId,
+      sessionId: adopted.sessionId,
+      created: false,
+    });
+  }
+
+  let config: Record<string, string> = {};
+  if (deps.agents) {
+    let raw: { id: string; available: boolean }[];
+    try {
+      raw = await deps.agents();
+    } catch {
+      return done("offline");
+    }
+    const avail = raw.filter((a) => a.available);
+    if (!avail.length || (chosen && !avail.some((a) => a.id === chosen))) return done("no_agent");
+    if (chosen) {
+      config = cleanDefs(await deps.agentDefaults(chosen).catch(() => ({})));
+      if (!config.model) return done("needs_model");
+    } else {
+      let auto: { id: string; config: Record<string, string> } | undefined;
+      for (const item of avail) {
+        const d = cleanDefs(await deps.agentDefaults(item.id).catch(() => ({})));
+        if (d.model) {
+          auto = { id: item.id, config: d };
+          break;
+        }
+      }
+      if (!auto) {
+        agent = avail[0]?.id ?? CHAT_AGENT;
+        return done("needs_model");
+      }
+      agent = auto.id;
+      config = auto.config;
+    }
+  } else {
+    agent = chosen || CHAT_AGENT;
+    try {
+      config = cleanDefs(await deps.agentDefaults(agent));
+    } catch {
+      return done("failed");
+    }
+    if (!config.model) return done("needs_model");
+  }
+
+  if (
+    !deps.cwd ||
+    !(await mkdir(deps.cwd, { recursive: true }).then(
+      () => true,
+      () => false,
+    ))
+  )
+    return done("no_folder");
+
+  let made: string | { problem: unknown };
+  try {
+    made = await deps.createSession({
+      cwd: deps.cwd,
+      agent,
+      config,
+      origin: { kind: "project_chat", project: k },
+    });
+  } catch (e) {
+    return done((e as { code?: unknown })?.code === -32000 ? "auth_required" : "failed");
+  }
+  if (typeof made !== "string") return done("refused");
+  await deps.store.set(k, { locationId: deps.locationId, sessionId: made, agent }).catch(() => {});
+  try {
+    await deps.prompt(made, projectChatOpeningPrompt(k));
+  } catch {
+    return done("failed", {
+      kind: "failed",
+      reason: "failed",
+      sessionId: made,
+      locationId: deps.locationId,
+    });
+  }
+  return done("created", {
+    kind: "started",
+    locationId: deps.locationId,
+    sessionId: made,
+    created: true,
+  });
 };
 
 export const retireKeyFile = (path: string, tell: () => void): Promise<boolean> =>

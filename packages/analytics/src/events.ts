@@ -101,6 +101,27 @@ export const EVENTS = {
     action: z.enum(["create", "update"]),
     result: z.enum(["success", "failure"]),
   }),
+  loop_project_chat_opened: o({
+    result: z.enum([
+      "created",
+      "reused",
+      "no_agent",
+      "needs_model",
+      "no_server",
+      "offline",
+      "refused",
+      "failed",
+      "no_folder",
+      "auth_required",
+    ]),
+    agent,
+    picked: z.boolean(),
+  }),
+  loop_agent_ticket_written: o({
+    action: z.enum(["create", "update"]),
+    result: z.enum(["ok", "failed"]),
+    count,
+  }),
   loop_notices_read: o({
     permission: z.number(),
     blocked: z.number(),

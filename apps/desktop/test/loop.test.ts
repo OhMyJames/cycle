@@ -22,8 +22,13 @@ import {
   createTicket,
   dismissBlockedLoopRun,
   dismissNotices,
+  fileProjectChatStore,
   type LoopGateway,
   loopFeed,
+  memoryProjectChatStore,
+  openProjectChat,
+  type ProjectChatDeps,
+  projectChatOpeningPrompt,
   readLoopProjects,
   readLoopRuns,
   readWorkspaceRepo,
@@ -2512,6 +2517,288 @@ describe("creating and updating tickets (loop/tickets/create & loop/tickets/upda
       ["loop_ticket_written", { action: "update", result: "success" }],
       ["loop_ticket_written", { action: "update", result: "failure" }],
       ["loop_ticket_written", { action: "create", result: "failure" }],
+    ]);
+  });
+});
+
+describe("openProjectChat", () => {
+  const signedInLoop = () => ({
+    gateway: {
+      status: () => ({ open: true, state: "signed-in" }),
+      client: () => ({ issuer: "http://127.0.0.1:1/gateway" }),
+      tokenFor: async () => "test-token",
+      renewNow: async () => ({}),
+    } satisfies LoopGateway,
+  });
+
+  const setup = (
+    defaults: Record<string, Record<string, string>> = {
+      codex: { model: "o3" },
+    },
+    overrides: Partial<ProjectChatDeps> = {},
+  ) => {
+    const made: {
+      cwd: string;
+      agent: string;
+      config: Record<string, string>;
+      origin?: unknown;
+    }[] = [];
+    const prompts: { sessionId: string; text: string }[] = [];
+    const events: [string, unknown][] = [];
+    const existing: {
+      sessionId: string;
+      agent?: string;
+      origin?: { kind: "project_chat"; project: string };
+    }[] = [];
+    const store = overrides.store ?? memoryProjectChatStore();
+    const deps: ProjectChatDeps = {
+      locationId: "local",
+      cwd: join(dir, "project-chat-work"),
+      agents: async () => [{ id: "codex", available: true }],
+      agentDefaults: async (agent) => defaults[agent] ?? {},
+      sessions: async () => [...existing],
+      createSession: async (p) => {
+        made.push(p);
+        const sid = `pc-${made.length}`;
+        existing.push({
+          sessionId: sid,
+          agent: p.agent,
+          ...(p.origin?.kind === "project_chat" ? { origin: p.origin } : {}),
+        });
+        return sid;
+      },
+      prompt: async (sessionId, text) => {
+        prompts.push({ sessionId, text });
+      },
+      store,
+      ...overrides,
+    };
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof openProjectChat>[3];
+    return { made, prompts, events, existing, store, deps, track };
+  };
+
+  test("first open creates a session marked as project_chat with cycle-intent prompt; second open reuses it", async () => {
+    const storePath = join(dir, "project-chats-reuse.json");
+    const store1 = fileProjectChatStore(storePath, () => "alice@example.com");
+    const s1 = setup({ codex: { model: "o3", effort: "high" } }, { store: store1 });
+
+    const first = await openProjectChat(signedInLoop(), s1.deps, "infra.CYC", s1.track);
+    expect(first).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: true,
+    });
+    expect(s1.made).toEqual([
+      {
+        cwd: join(dir, "project-chat-work"),
+        agent: "codex",
+        config: { model: "o3", effort: "high" },
+        origin: { kind: "project_chat", project: "infra.CYC" },
+      },
+    ]);
+    expect(s1.prompts).toHaveLength(1);
+    const opening = s1.prompts[0]?.text ?? "";
+    expect(opening).toBe(projectChatOpeningPrompt("infra.CYC"));
+    expect(opening).toContain("infra.CYC");
+    expect(opening.toLowerCase()).toContain("restate");
+    expect(opening.toLowerCase()).toContain("recommend");
+    expect(opening.toLowerCase()).toContain("backlog");
+    expect(opening.toLowerCase()).toContain("auto");
+    expect(opening.toLowerCase()).toContain("approve");
+
+    // Reopen with a fresh store reading the same persisted file -> reuses session without creating or prompting again.
+    const store2 = fileProjectChatStore(storePath, () => "alice@example.com");
+    const second = await openProjectChat(
+      signedInLoop(),
+      { ...s1.deps, store: store2 },
+      "infra.CYC",
+      s1.track,
+    );
+    expect(second).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: false,
+    });
+    expect(s1.made).toHaveLength(1);
+    expect(s1.prompts).toHaveLength(1);
+
+    // Analytics payload contains only enum/boolean fields, no project key or sessionId or free text.
+    expect(s1.events).toEqual([
+      ["loop_project_chat_opened", { result: "created", agent: "codex", picked: false }],
+      ["loop_project_chat_opened", { result: "reused", agent: "codex", picked: false }],
+    ]);
+  });
+
+  test("project chat mapping is isolated per project and per user", async () => {
+    const storePath = join(dir, "project-chats-iso.json");
+    let user = "alice@example.com";
+    const store = fileProjectChatStore(storePath, () => user);
+    const s = setup({ codex: { model: "o3" } }, { store });
+
+    const a1 = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    const a2 = await openProjectChat(signedInLoop(), s.deps, "OPS", s.track);
+    user = "bob@example.com";
+    const b1 = await openProjectChat(
+      signedInLoop(),
+      { ...s.deps, sessions: async () => [] },
+      "CYC",
+      s.track,
+    );
+
+    expect(a1).toEqual({ kind: "started", locationId: "local", sessionId: "pc-1", created: true });
+    expect(a2).toEqual({ kind: "started", locationId: "local", sessionId: "pc-2", created: true });
+    expect(b1).toEqual({ kind: "started", locationId: "local", sessionId: "pc-3", created: true });
+  });
+
+  test("recreates project chat if persisted session was deleted, and adopts existing project_chat session if store is empty", async () => {
+    const s = setup();
+    const first = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(first).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-1",
+      created: true,
+    });
+
+    // Simulate deleted session in daemon.
+    s.existing.length = 0;
+    const recreated = await openProjectChat(signedInLoop(), s.deps, "CYC", s.track);
+    expect(recreated).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-2",
+      created: true,
+    });
+
+    // Fresh empty store adopts the existing project_chat session from daemon list.
+    const adopted = await openProjectChat(
+      signedInLoop(),
+      { ...s.deps, store: memoryProjectChatStore() },
+      "CYC",
+      s.track,
+    );
+    expect(adopted).toEqual({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-2",
+      created: false,
+    });
+  });
+
+  test("returns typed failure reasons for no_agent, needs_model, no_server, offline, no_folder, auth_required, refused, and failed", async () => {
+    // invalid project key
+    const invalid = setup();
+    expect(await openProjectChat(signedInLoop(), invalid.deps, "bad key!", invalid.track)).toEqual({
+      kind: "failed",
+      reason: "refused",
+    });
+
+    // no_server
+    const noSrv = setup();
+    expect(await openProjectChat(undefined, noSrv.deps, "CYC", noSrv.track)).toEqual({
+      kind: "failed",
+      reason: "no_server",
+    });
+
+    // offline (gateway offline)
+    const offlineGw: LoopGateway = {
+      status: () => ({ open: false, state: "offline" }),
+      client: () => ({ issuer: "http://127.0.0.1:1/gateway" }),
+      tokenFor: async () => "t",
+      renewNow: async () => ({}),
+    };
+    const off1 = setup();
+    expect(await openProjectChat({ gateway: offlineGw }, off1.deps, "CYC", off1.track)).toEqual({
+      kind: "failed",
+      reason: "offline",
+    });
+
+    // offline (local daemon agents() throws)
+    const off2 = setup(
+      {},
+      {
+        agents: async () => {
+          throw new Error("daemon offline");
+        },
+      },
+    );
+    expect(await openProjectChat(signedInLoop(), off2.deps, "CYC", off2.track)).toEqual({
+      kind: "failed",
+      reason: "offline",
+    });
+
+    // no_agent (none available or preferred unavailable)
+    const noAg = setup({}, { agents: async () => [{ id: "codex", available: false }] });
+    expect(await openProjectChat(signedInLoop(), noAg.deps, "CYC", noAg.track)).toEqual({
+      kind: "failed",
+      reason: "no_agent",
+    });
+    const badPick = setup();
+    expect(
+      await openProjectChat(signedInLoop(), badPick.deps, "CYC", badPick.track, "claude"),
+    ).toEqual({
+      kind: "failed",
+      reason: "no_agent",
+    });
+
+    // needs_model (agent available but no model configured)
+    const noModel = setup({ codex: {} });
+    expect(await openProjectChat(signedInLoop(), noModel.deps, "CYC", noModel.track)).toEqual({
+      kind: "failed",
+      reason: "needs_model",
+    });
+
+    // no_folder
+    const noDir = setup({ codex: { model: "o3" } }, { cwd: "" });
+    expect(await openProjectChat(signedInLoop(), noDir.deps, "CYC", noDir.track)).toEqual({
+      kind: "failed",
+      reason: "no_folder",
+    });
+
+    // auth_required
+    const authReq = setup(
+      { codex: { model: "o3" } },
+      {
+        createSession: async () => {
+          throw Object.assign(new Error("login needed"), { code: -32000 });
+        },
+      },
+    );
+    expect(await openProjectChat(signedInLoop(), authReq.deps, "CYC", authReq.track)).toEqual({
+      kind: "failed",
+      reason: "auth_required",
+    });
+
+    // prompt failure keeps sessionId on failure result
+    const promptFail = setup(
+      { codex: { model: "o3" } },
+      {
+        prompt: async () => {
+          throw new Error("prompt down");
+        },
+      },
+    );
+    expect(await openProjectChat(signedInLoop(), promptFail.deps, "CYC", promptFail.track)).toEqual(
+      {
+        kind: "failed",
+        reason: "failed",
+        sessionId: "pc-1",
+        locationId: "local",
+      },
+    );
+
+    expect(noAg.events).toEqual([
+      ["loop_project_chat_opened", { result: "no_agent", agent: "other", picked: false }],
+    ]);
+    expect(noModel.events).toEqual([
+      ["loop_project_chat_opened", { result: "needs_model", agent: "codex", picked: false }],
+    ]);
+    expect(off1.events).toEqual([
+      ["loop_project_chat_opened", { result: "offline", agent: "other", picked: false }],
     ]);
   });
 });
