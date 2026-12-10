@@ -23,6 +23,7 @@ import {
   createTicket,
   dismissBlockedLoopRun,
   dismissNotices,
+  extractBodySteps,
   fileProjectChatStore,
   fileTicketChatStore,
   type LoopGateway,
@@ -38,11 +39,13 @@ import {
   repoDisplayName,
   retireKeyFile,
   retryLoopIntents,
+  saveTicketSteps,
   setTicketAgent,
   startTicketChat,
   ticketChatOpeningPrompt,
   undoOperatorAction,
   updateTicket,
+  writeBodySteps,
 } from "../src/main/loop.ts";
 import { type Answer, type Asked, fakeLoop } from "./loop-server.ts";
 
@@ -3412,5 +3415,303 @@ describe("openProjectChat", () => {
       sessionId: "s-web",
       agent: "codex",
     });
+  });
+});
+
+describe("CYC-656 ticket body steps round-trip and saveTicketSteps", () => {
+  const step1 = {
+    id: "step-1",
+    title: "建校验接口",
+    goal: "在 Loop 里增加 loop/graph/validate",
+    dependsOn: [],
+    verify: ["bun test ./cloud/loop/test/graph-validate.test.ts"],
+  };
+  const step2 = {
+    id: "step-2",
+    title: "桌面端读写",
+    goal: "在桌面端实现正文读写和埋点",
+    dependsOn: ["step-1"],
+    filesHint: ["apps/desktop/src/main/loop.ts"],
+    verify: ["bun test ./apps/desktop/test/loop.test.ts"],
+  };
+  const sampleSteps = [step1, step2];
+
+  test("extractBodySteps and writeBodySteps round-trip steps while preserving every other byte", () => {
+    const before =
+      "## 背景与证据\n\n第一行  \n第二行\n\n```markdown\n## 执行图\n\n这不是真的章节\n```\n\n## 验收标准\n\n1. 通过。验证：`bun test ./a.test.ts`\n";
+    expect(extractBodySteps(before)).toEqual({ found: false, steps: [] });
+
+    const appended = writeBodySteps(before, sampleSteps);
+    expect(appended.startsWith(before)).toBe(true);
+    expect(extractBodySteps(appended)).toEqual({
+      found: true,
+      ok: true,
+      steps: sampleSteps,
+    });
+
+    const updatedSteps = [
+      step1,
+      { ...step2, title: "桌面端读写与保存", role: "research" as const },
+    ];
+    const replaced = writeBodySteps(appended, updatedSteps);
+    expect(replaced.startsWith(before)).toBe(true);
+    expect(extractBodySteps(replaced)).toEqual({
+      found: true,
+      ok: true,
+      steps: updatedSteps,
+    });
+
+    const cleared = writeBodySteps(replaced, []);
+    expect(cleared).toBe(before);
+    expect(extractBodySteps(cleared)).toEqual({ found: false, steps: [] });
+    expect(writeBodySteps(before, [])).toBe(before);
+  });
+
+  test("writeBodySteps replaces or removes a middle 「## 执行图」 section without touching surrounding bytes (including CRLF)", () => {
+    const head = "## 范围\r\n\r\n保留前面内容。\r\n\r\n";
+    const tail = "## 验收标准\r\n\r\n1. 保留后面内容。\r\n";
+    const original = `${head}## 执行图\r\n\r\n\`\`\`json\r\n[{"id":"old","title":"Old","goal":"Old goal","verify":["bun test ./a.test.ts"]}]\r\n\`\`\`\r\n\r\n${tail}`;
+    expect(extractBodySteps(original)).toEqual({
+      found: true,
+      ok: true,
+      steps: [
+        {
+          id: "old",
+          title: "Old",
+          goal: "Old goal",
+          dependsOn: [],
+          verify: ["bun test ./a.test.ts"],
+        },
+      ],
+    });
+
+    const replaced = writeBodySteps(original, sampleSteps);
+    expect(replaced.startsWith(head)).toBe(true);
+    expect(replaced.endsWith(tail)).toBe(true);
+    expect(extractBodySteps(replaced)).toEqual({ found: true, ok: true, steps: sampleSteps });
+
+    const removed = writeBodySteps(replaced, []);
+    expect(removed).toBe(`${head}${tail}`);
+  });
+
+  test("extractBodySteps reports malformed json in an existing 「## 执行图」 section", () => {
+    const broken = "## 范围\nx\n\n## 执行图\n\n```json\n{not json\n```\n";
+    expect(extractBodySteps(broken)).toMatchObject({ found: true, ok: false, steps: [] });
+  });
+
+  test("saveTicketSteps validates via loop/graph/validate then writes via loop/tickets/update and round-trips", async () => {
+    const baseBody = "## 范围\n\n原始正文，不能动。\n";
+    const server = await fakeLoop((asked) => {
+      if (asked.method === "loop/graph/validate") {
+        return {
+          result: {
+            ok: true,
+            nodes: sampleSteps.map((s) => ({
+              filesHint: [],
+              ...s,
+            })),
+          },
+        };
+      }
+      if (asked.method === "loop/tickets/update") {
+        return {
+          result: { status: "ok", key: "CYC-656", updatedAt: "2026-12-10T02:00:00.000Z" },
+        };
+      }
+      return { error: { code: -32601 } };
+    });
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    try {
+      const res = await saveTicketSteps(
+        { gateway: server.gateway, actor: () => " 小明 " },
+        "CYC",
+        "CYC-656",
+        {
+          steps: sampleSteps,
+          body: baseBody,
+          expectedUpdatedAt: "2026-12-10T01:00:00.000Z",
+          column: "Todo",
+          stateType: "unstarted",
+        },
+        track,
+      );
+      expect(res.kind).toBe("ok");
+      if (res.kind !== "ok") return;
+      expect(res.identifier).toBe("CYC-656");
+      expect(res.updatedAt).toBe("2026-12-10T02:00:00.000Z");
+      expect(res.body.startsWith(baseBody)).toBe(true);
+      expect(extractBodySteps(res.body)).toEqual({
+        found: true,
+        ok: true,
+        steps: sampleSteps,
+      });
+    } finally {
+      await server.close();
+    }
+
+    expect(server.asked.map((a) => a.method)).toEqual([
+      "loop/graph/validate",
+      "loop/tickets/update",
+    ]);
+    expect(server.asked[0]?.params).toEqual({
+      project: "CYC",
+      nodes: sampleSteps,
+    });
+    expect(server.asked[1]?.params).toMatchObject({
+      project: "CYC",
+      key: "CYC-656",
+      expectedUpdatedAt: "2026-12-10T01:00:00.000Z",
+      actor: "小明",
+      actorKind: "desktop",
+    });
+    expect(events).toEqual([["loop_steps_saved", { result: "ok", cleared: false }]]);
+  });
+
+  test("saveTicketSteps returns validation reasons without calling loop/tickets/update when invalid", async () => {
+    const server = await fakeLoop((asked) => {
+      if (asked.method === "loop/graph/validate") {
+        return {
+          result: {
+            ok: false,
+            reasons: ["The Task Graph contains a dependency cycle involving: a, b."],
+          },
+        };
+      }
+      return { result: { status: "ok", key: "CYC-656" } };
+    });
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    try {
+      const res = await saveTicketSteps(
+        { gateway: server.gateway },
+        "CYC",
+        "CYC-656",
+        {
+          steps: sampleSteps,
+          body: "## 范围\nx\n",
+          expectedUpdatedAt: null,
+          column: "Backlog",
+          stateType: "backlog",
+        },
+        track,
+      );
+      expect(res).toEqual({
+        kind: "failed",
+        reason: "invalid_graph",
+        reasons: ["The Task Graph contains a dependency cycle involving: a, b."],
+      });
+    } finally {
+      await server.close();
+    }
+    expect(server.asked.map((a) => a.method)).toEqual(["loop/graph/validate"]);
+    expect(events).toEqual([["loop_steps_saved", { result: "invalid_graph", cleared: false }]]);
+  });
+
+  test("saveTicketSteps removes 「## 执行图」 when steps is empty without calling validate", async () => {
+    const baseBody = "## 范围\n保留\n";
+    const withGraph = writeBodySteps(baseBody, sampleSteps);
+    const server = await fakeLoop((asked) =>
+      asked.method === "loop/tickets/update"
+        ? { result: { status: "ok", key: "CYC-656", updatedAt: "2026-12-10T03:00:00.000Z" } }
+        : { error: { code: -32601 } },
+    );
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    try {
+      const res = await saveTicketSteps(
+        { gateway: server.gateway },
+        "CYC",
+        "CYC-656",
+        {
+          steps: [],
+          body: withGraph,
+          expectedUpdatedAt: "2026-12-10T02:00:00.000Z",
+          column: "Backlog",
+        },
+        track,
+      );
+      expect(res).toEqual({
+        kind: "ok",
+        identifier: "CYC-656",
+        body: baseBody,
+        updatedAt: "2026-12-10T03:00:00.000Z",
+      });
+    } finally {
+      await server.close();
+    }
+    expect(server.asked.map((a) => a.method)).toEqual(["loop/tickets/update"]);
+    expect((server.asked[0]?.params as { body?: string } | undefined)?.body).toBe(baseBody);
+    expect(events).toEqual([["loop_steps_saved", { result: "ok", cleared: true }]]);
+  });
+
+  test("saveTicketSteps refuses running or finished tickets without contacting Loop", async () => {
+    const server = await fakeLoop(() => ({ result: { status: "ok", key: "CYC-656" } }));
+    const events: [string, unknown][] = [];
+    const track = ((ev: string, props: unknown) => {
+      events.push([ev, props]);
+    }) as Parameters<typeof actOnTicket>[5];
+    try {
+      expect(
+        await saveTicketSteps(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-656",
+          {
+            steps: sampleSteps,
+            body: "## 范围\nx\n",
+            expectedUpdatedAt: null,
+            column: "In Progress",
+            stateType: "started",
+          },
+          track,
+        ),
+      ).toEqual({ kind: "failed", reason: "not_allowed" });
+
+      expect(
+        await saveTicketSteps(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-656",
+          {
+            steps: sampleSteps,
+            body: "## 范围\nx\n",
+            expectedUpdatedAt: null,
+            column: "Done",
+            stateType: "completed",
+          },
+          track,
+        ),
+      ).toEqual({ kind: "failed", reason: "not_allowed" });
+
+      expect(
+        await saveTicketSteps(
+          { gateway: server.gateway },
+          "CYC",
+          "CYC-656",
+          {
+            steps: sampleSteps,
+            body: "## 范围\nx\n",
+            expectedUpdatedAt: null,
+            column: "In Review",
+          },
+          track,
+        ),
+      ).toEqual({ kind: "failed", reason: "not_allowed" });
+    } finally {
+      await server.close();
+    }
+    expect(server.asked).toEqual([]);
+    expect(events).toEqual([
+      ["loop_steps_saved", { result: "not_allowed", cleared: false }],
+      ["loop_steps_saved", { result: "not_allowed", cleared: false }],
+      ["loop_steps_saved", { result: "not_allowed", cleared: false }],
+    ]);
   });
 });

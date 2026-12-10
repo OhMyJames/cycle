@@ -23,6 +23,8 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSaveTicketStepsInput,
+  LoopSaveTicketStepsResult,
   LoopSetTicketAgentResult,
   LoopStats,
   LoopSurface,
@@ -464,6 +466,13 @@ export class LoopSlice {
     input: LoopUpdateTicketInput,
   ): Promise<LoopUpdateTicketResult> =>
     this.#writeTicket(key, () => this.#kit.bridge.loopUpdateTicket(key, id, input));
+
+  saveTicketSteps = (
+    key: string,
+    id: string,
+    input: LoopSaveTicketStepsInput,
+  ): Promise<LoopSaveTicketStepsResult> =>
+    this.#writeTicket(key, () => this.#kit.bridge.loopSaveTicketSteps(key, id, input));
 
   setTicketAgent = (
     key: string,

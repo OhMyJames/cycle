@@ -47,6 +47,7 @@ export const StopIcon = icon(
   <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none" />,
 );
 export const ChevronDownIcon = icon("M5.875 3.75L10.125 8L5.875 12.25", null, "rotate(90 8 8)");
+export const ChevronUpIcon = icon("M5.875 3.75L10.125 8L5.875 12.25", null, "rotate(-90 8 8)");
 export const LaptopIcon = icon("M1.75 12.25H14.25", rect(3.25, 3.25, 9.5, 6.5, 1.2));
 export const ServerIcon = icon(undefined, [
   rect(2.25, 2.25, 11.5, 4.5, 1.2, 0),

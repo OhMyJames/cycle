@@ -42,6 +42,7 @@ import {
   tsOf,
 } from "../src/index.ts";
 import {
+  LOOP_GRAPH_VALIDATE,
   LOOP_TICKET_AGENT_SET,
   LOOP_TICKETS_CREATE,
   LOOP_TICKETS_UPDATE,
@@ -51,6 +52,9 @@ import {
   LoopGraphActParamsSchema,
   LoopGraphActResultSchema,
   LoopGraphNodeSchema,
+  LoopGraphNodeSpecSchema,
+  LoopGraphValidateParamsSchema,
+  LoopGraphValidateResultSchema,
   LoopRunDetailSchema,
   LoopTicketAgentSetParamsSchema,
   LoopTicketAgentSetResultSchema,
@@ -1205,4 +1209,45 @@ test("loop/ticket/agent/set schema validates params, results, card agent, and ti
       ],
     }).success,
   ).toBe(true);
+});
+
+test("loop/graph/validate schemas validate params and results", () => {
+  expect(LOOP_GRAPH_VALIDATE).toBe("loop/graph/validate");
+
+  expect(LoopGraphValidateParamsSchema.safeParse({ project: "CYC", json: "[]" }).success).toBe(
+    true,
+  );
+  expect(LoopGraphValidateParamsSchema.safeParse({ project: "CYC", nodes: [] }).success).toBe(true);
+  expect(
+    LoopGraphValidateParamsSchema.safeParse({
+      project: "CYC",
+      nodes: [{ id: "n1", title: "Step 1", goal: "Do it", verify: ["bun run check"] }],
+    }).success,
+  ).toBe(true);
+  expect(LoopGraphValidateParamsSchema.safeParse({ project: "CYC" }).success).toBe(false);
+  expect(
+    LoopGraphValidateParamsSchema.safeParse({ project: "CYC", json: "[]", nodes: [] }).success,
+  ).toBe(false);
+  expect(LoopGraphValidateParamsSchema.safeParse({ project: "", json: "[]" }).success).toBe(false);
+
+  const spec = LoopGraphNodeSpecSchema.parse({
+    id: "  n1  ",
+    title: "Step 1",
+    goal: "Do it",
+    verify: ["bun run check"],
+  });
+  expect(spec).toEqual({
+    id: "n1",
+    title: "Step 1",
+    goal: "Do it",
+    dependsOn: [],
+    filesHint: [],
+    verify: ["bun run check"],
+  });
+  expect(LoopGraphValidateResultSchema.safeParse({ ok: true, nodes: [spec] }).success).toBe(true);
+  expect(LoopGraphValidateResultSchema.safeParse({ ok: true, nodes: [] }).success).toBe(false);
+  expect(
+    LoopGraphValidateResultSchema.safeParse({ ok: false, reasons: ["cycle detected"] }).success,
+  ).toBe(true);
+  expect(LoopGraphValidateResultSchema.safeParse({ ok: false, reasons: [] }).success).toBe(false);
 });
