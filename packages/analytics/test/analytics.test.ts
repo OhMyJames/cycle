@@ -270,9 +270,11 @@ describe("the dictionary", () => {
         ticket: "CYC-590",
       }).success,
     ).toBe(false);
+    expect(isUiEvent("loop_ticket_chat")).toBe(true);
     expect(
       EVENTS.loop_ticket_chat.safeParse({
         result: "started",
+        mode: "created",
         agent: "claude",
         picked: true,
         surface: "card",
@@ -281,14 +283,45 @@ describe("the dictionary", () => {
     expect(
       EVENTS.loop_ticket_chat.safeParse({
         result: "started",
+        mode: "resumed",
+        agent: "codex",
+        picked: false,
+        surface: "drawer",
+      }).success,
+    ).toBe(true);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        mode: "other",
+        agent: "claude",
+        picked: false,
+        surface: "drawer",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        agent: "claude",
+        picked: true,
+        surface: "card",
+      }).success,
+    ).toBe(false);
+    expect(
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        mode: "created",
         agent: "my-secret-agent",
         picked: false,
         surface: "drawer",
       }).success,
     ).toBe(false);
     expect(
-      EVENTS.loop_ticket_chat.safeParse({ result: "started", agent: "claude", picked: true })
-        .success,
+      EVENTS.loop_ticket_chat.safeParse({
+        result: "started",
+        mode: "created",
+        agent: "claude",
+        picked: true,
+      }).success,
     ).toBe(false);
     expect(
       EVENTS.loop_ticket_acted.safeParse({ action: "return", surface: "board", result: "ok" })
@@ -297,6 +330,7 @@ describe("the dictionary", () => {
     expect(
       EVENTS.loop_ticket_chat.safeParse({
         result: "started",
+        mode: "resumed",
         agent: "claude",
         picked: true,
         surface: "card",
@@ -930,6 +964,7 @@ describe("CYC-649 project chat and agent ticket analytics", () => {
       "needs_model",
       "no_server",
       "offline",
+      "agents_unavailable",
       "refused",
       "failed",
       "no_folder",
@@ -944,7 +979,7 @@ describe("CYC-649 project chat and agent ticket analytics", () => {
     analytics.track("loop_agent_ticket_written", { action: "create", result: "ok", count: 1 });
     analytics.track("loop_agent_ticket_written", { action: "update", result: "failed", count: 1 });
     analytics.track("panel_opened", { panel: "project_chat", via: "click" });
-    expect(sent).toHaveLength(13);
+    expect(sent).toHaveLength(14);
     expect(
       analytics.trackUnchecked("loop_project_chat_opened", {
         result: "created",
@@ -961,7 +996,7 @@ describe("CYC-649 project chat and agent ticket analytics", () => {
         key: "CYC-1",
       }),
     ).toBe(false);
-    expect(sent).toHaveLength(13);
+    expect(sent).toHaveLength(14);
   });
 });
 

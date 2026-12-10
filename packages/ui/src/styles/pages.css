@@ -4111,6 +4111,15 @@ div[data-slot="loop-notice-open"]:hover {
   color: var(--cycle-ink);
 }
 
+[data-slot="loop-chat-panel-tabs"] {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding: 0.375rem 0.75rem;
+  border-bottom: 1px solid var(--cycle-border-subtle);
+  background: var(--cycle-surface-workspace);
+}
+
 [data-slot="loop-session-panel-state"] {
   flex: 1;
   min-height: 0;

@@ -186,7 +186,10 @@ export function LoopMain({
   onOpenTimelineSession,
   onCloseTimelineSession,
   projectChatOpen = false,
+  boardChatOpen,
+  activeTicketChatId,
   onToggleProjectChat,
+  onOpenTicketChat,
   onCloseProjectChat,
   locationId,
   onOpenDocument,
@@ -205,7 +208,12 @@ export function LoopMain({
   onOpenTimelineSession?: (projectKey: string, locationId: string, sessionId: string) => void;
   onCloseTimelineSession?: () => void;
   projectChatOpen?: boolean | undefined;
+  boardChatOpen?: boolean | undefined;
+  activeTicketChatId?: string | undefined;
   onToggleProjectChat?: ((projectKey: string) => void) | undefined;
+  onOpenTicketChat?:
+    | ((projectKey: string, identifier: string, locationId: string, sessionId: string) => void)
+    | undefined;
   onCloseProjectChat?: (() => void) | undefined;
   locationId?: string | undefined;
   onOpenDocument?: (locationId: string, documentId: string, version?: number) => void;
@@ -280,7 +288,7 @@ export function LoopMain({
     view,
     activeTimelineSessionId,
     onCloseTimelineSession,
-    projectChatOpen,
+    boardChatOpen: boardChatOpen ?? projectChatOpen,
     onCloseProjectChat,
   });
   latest.current = {
@@ -288,7 +296,7 @@ export function LoopMain({
     view,
     activeTimelineSessionId,
     onCloseTimelineSession,
-    projectChatOpen,
+    boardChatOpen: boardChatOpen ?? projectChatOpen,
     onCloseProjectChat,
   };
   useEffect(() => {
@@ -296,11 +304,12 @@ export function LoopMain({
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || isComposing(event)) return;
       const target = event.target as Node | null;
+      const inPanel =
+        target instanceof Element && target.closest('[data-slot="loop-session-panel"]') !== null;
       const inLoop =
-        target instanceof Element &&
-        target.closest(
-          '[data-slot="main"], [data-slot="sidebar"], [data-slot="loop-session-panel"]',
-        ) !== null;
+        inPanel ||
+        (target instanceof Element &&
+          target.closest('[data-slot="main"], [data-slot="sidebar"]') !== null);
       if (target !== null && target !== document.body && !inLoop) return;
       if (
         document.querySelector(
@@ -320,10 +329,9 @@ export function LoopMain({
         return;
       }
       if (
-        cur.view.at === "project" &&
-        cur.view.tab === "kanban" &&
-        cur.projectChatOpen &&
-        cur.onCloseProjectChat !== undefined
+        cur.boardChatOpen &&
+        cur.onCloseProjectChat !== undefined &&
+        (inPanel || (cur.view.at === "project" && cur.view.tab === "kanban"))
       ) {
         event.preventDefault();
         cur.onCloseProjectChat();
@@ -431,8 +439,15 @@ export function LoopMain({
             answer={loop.boards[chosen.projectKey]}
             openIdentifier={openIdentifier}
             projectChatOpen={projectChatOpen}
+            activeTicketChatId={activeTicketChatId}
             onToggleProjectChat={
               onToggleProjectChat ? () => onToggleProjectChat(chosen.projectKey) : undefined
+            }
+            onOpenTicketChat={
+              onOpenTicketChat
+                ? (identifier, loc, sid) =>
+                    onOpenTicketChat(chosen.projectKey, identifier, loc, sid)
+                : undefined
             }
             onOpen={(identifier) =>
               onView({ at: "ticket", projectKey: chosen.projectKey, identifier })

@@ -37,9 +37,10 @@ import { ErrorCircleIcon, SidebarIcon, TimelineIcon } from "./icons.tsx";
 import { LoopMain } from "./loop.tsx";
 import { type LoopProjectTab, matchLoopProject } from "./loop-nav.ts";
 import {
-  LoopProjectChatPanel,
+  LoopBoardChatPanel,
   LoopSessionPanel,
   type ProjectChatPanelState,
+  type TicketChatPanelItem,
 } from "./loop-session-panel.tsx";
 import { errorText, NoticeLine, SessionNotices } from "./notice-line.tsx";
 import { currentPlan } from "./plan.tsx";
@@ -270,43 +271,104 @@ function AppWindow() {
   const [timelinePanel, setTimelinePanel] = useState<
     { projectKey: string; locationId: string; sessionId: string } | undefined
   >(undefined);
-  const [projectChatPanel, setProjectChatPanel] = useState<
-    { projectKey: string; state: ProjectChatPanelState } | undefined
+  const [boardChatPanel, setBoardChatPanel] = useState<
+    | {
+        projectKey: string;
+        open: boolean;
+        active: "project" | "ticket";
+        project?: ProjectChatPanelState | undefined;
+        ticket?: TicketChatPanelItem | undefined;
+      }
+    | undefined
   >(undefined);
   const projectChatReq = useRef(0);
-  const closeProjectChat = () => {
+  const closeBoardChat = () => {
     projectChatReq.current += 1;
-    setProjectChatPanel(undefined);
+    setBoardChatPanel((prev) =>
+      prev === undefined
+        ? undefined
+        : {
+            ...prev,
+            open: false,
+            project: prev.project?.kind === "ready" ? prev.project : undefined,
+          },
+    );
   };
   const openProjectChat = (projectKey: string) => {
     const req = ++projectChatReq.current;
     store.track("panel_opened", { panel: "project_chat", via: "click" });
-    setProjectChatPanel({ projectKey, state: { kind: "loading" } });
+    setBoardChatPanel((prev) => ({
+      projectKey,
+      open: true,
+      active: "project",
+      project: { kind: "loading" },
+      ticket: prev?.projectKey === projectKey ? prev.ticket : undefined,
+    }));
     void store.openLoopProjectChat(projectKey).then((res) => {
       if (projectChatReq.current !== req) return;
-      if (res.kind === "started") {
-        setProjectChatPanel({
-          projectKey,
-          state: { kind: "ready", locationId: res.locationId, sessionId: res.sessionId },
-        });
-      } else {
-        setProjectChatPanel({
-          projectKey,
-          state: {
-            kind: "failed",
-            reason: res.reason,
-            orphan:
-              res.locationId !== undefined && res.sessionId !== undefined
-                ? { locationId: res.locationId, sessionId: res.sessionId }
-                : undefined,
-          },
-        });
-      }
+      const nextProject: ProjectChatPanelState =
+        res.kind === "started"
+          ? { kind: "ready", locationId: res.locationId, sessionId: res.sessionId }
+          : {
+              kind: "failed",
+              reason: res.reason,
+              orphan:
+                res.locationId !== undefined && res.sessionId !== undefined
+                  ? { locationId: res.locationId, sessionId: res.sessionId }
+                  : undefined,
+            };
+      setBoardChatPanel((prev) =>
+        prev?.projectKey === projectKey ? { ...prev, project: nextProject } : prev,
+      );
     });
   };
   const toggleProjectChat = (projectKey: string) => {
-    if (projectChatPanel?.projectKey === projectKey) closeProjectChat();
-    else openProjectChat(projectKey);
+    if (
+      boardChatPanel?.projectKey === projectKey &&
+      boardChatPanel.open &&
+      boardChatPanel.active === "project"
+    ) {
+      closeBoardChat();
+      return;
+    }
+    if (
+      boardChatPanel?.projectKey === projectKey &&
+      boardChatPanel.open &&
+      boardChatPanel.project?.kind === "ready"
+    ) {
+      setBoardChatPanel((prev) => (prev ? { ...prev, active: "project" } : prev));
+      return;
+    }
+    openProjectChat(projectKey);
+  };
+  const openTicketChat = (
+    projectKey: string,
+    identifier: string,
+    locationId: string,
+    sessionId: string,
+  ) => {
+    setBoardChatPanel((prev) => ({
+      projectKey,
+      open: true,
+      active: "ticket",
+      project: prev?.projectKey === projectKey ? prev.project : undefined,
+      ticket: { identifier, locationId, sessionId },
+    }));
+  };
+  const switchBoardChat = (projectKey: string, next: "project" | "ticket") => {
+    if (next === "ticket") {
+      setBoardChatPanel((prev) =>
+        prev?.projectKey === projectKey && prev.ticket !== undefined
+          ? { ...prev, open: true, active: "ticket" }
+          : prev,
+      );
+      return;
+    }
+    if (boardChatPanel?.projectKey === projectKey && boardChatPanel.project?.kind === "ready") {
+      setBoardChatPanel((prev) => (prev ? { ...prev, open: true, active: "project" } : prev));
+      return;
+    }
+    openProjectChat(projectKey);
   };
   const loopNoticeCount = useAppState((s) =>
     s.loop.projects.reduce((sum, p) => {
@@ -622,9 +684,9 @@ function AppWindow() {
     onTimeline && timelinePanel !== undefined && timelinePanel.projectKey === loopView.projectKey
       ? timelinePanel
       : undefined;
-  const activeProjectChat =
-    onBoard && projectChatPanel !== undefined && projectChatPanel.projectKey === loopView.projectKey
-      ? projectChatPanel
+  const activeBoardChat =
+    onBoard && boardChatPanel?.open && boardChatPanel.projectKey === loopView.projectKey
+      ? boardChatPanel
       : undefined;
   const timelinePanelSession =
     activeTimelinePanel !== undefined
@@ -691,19 +753,31 @@ function AppWindow() {
                     ),
                     onClose: () => setTimelinePanel(undefined),
                   }
-                : activeProjectChat !== undefined
+                : activeBoardChat !== undefined
                   ? {
-                      label: t("loop.projectChat.title"),
+                      label:
+                        activeBoardChat.active === "ticket" && activeBoardChat.ticket !== undefined
+                          ? t("loop.ticketChat.title", { id: activeBoardChat.ticket.identifier })
+                          : t("loop.projectChat.title"),
                       content: (
-                        <LoopProjectChatPanel
-                          state={activeProjectChat.state}
-                          onClose={closeProjectChat}
-                          onRetry={() => openProjectChat(activeProjectChat.projectKey)}
-                          onOpenOrphan={(locationId, sessionId) =>
-                            setProjectChatPanel({
-                              projectKey: activeProjectChat.projectKey,
-                              state: { kind: "ready", locationId, sessionId },
-                            })
+                        <LoopBoardChatPanel
+                          active={activeBoardChat.active}
+                          project={activeBoardChat.project}
+                          ticket={activeBoardChat.ticket}
+                          onSwitch={(next) => switchBoardChat(activeBoardChat.projectKey, next)}
+                          onClose={closeBoardChat}
+                          onRetryProject={() => openProjectChat(activeBoardChat.projectKey)}
+                          onOpenProjectOrphan={(locationId, sessionId) =>
+                            setBoardChatPanel((prev) =>
+                              prev?.projectKey === activeBoardChat.projectKey
+                                ? {
+                                    ...prev,
+                                    open: true,
+                                    active: "project",
+                                    project: { kind: "ready", locationId, sessionId },
+                                  }
+                                : prev,
+                            )
                           }
                           onOpenFull={(locationId, sessionId) => {
                             places.leaveLoop();
@@ -718,7 +792,7 @@ function AppWindow() {
                           }
                         />
                       ),
-                      onClose: closeProjectChat,
+                      onClose: closeBoardChat,
                     }
                   : undefined
             }
@@ -881,9 +955,18 @@ function AppWindow() {
                 setTimelinePanel({ projectKey, locationId, sessionId })
               }
               onCloseTimelineSession={() => setTimelinePanel(undefined)}
-              projectChatOpen={activeProjectChat !== undefined}
+              projectChatOpen={
+                activeBoardChat !== undefined && activeBoardChat.active === "project"
+              }
+              boardChatOpen={activeBoardChat !== undefined}
+              activeTicketChatId={
+                activeBoardChat !== undefined && activeBoardChat.active === "ticket"
+                  ? activeBoardChat.ticket?.identifier
+                  : undefined
+              }
               onToggleProjectChat={toggleProjectChat}
-              onCloseProjectChat={closeProjectChat}
+              onOpenTicketChat={openTicketChat}
+              onCloseProjectChat={closeBoardChat}
               locationId={selectedLocation}
               onOpenDocument={(loc, docId, ver) => {
                 store.track("doc_opened", { from: "documents" });

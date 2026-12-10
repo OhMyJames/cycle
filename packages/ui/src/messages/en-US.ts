@@ -959,6 +959,7 @@ export const enUS = {
   "loop.eligibility.more": "{reasons} (+{count} more)",
   "loop.chat.cardStart": "Chat",
   "loop.chat.start": "Talk with an agent",
+  "loop.chat.openExisting": "Open ticket chat",
   "loop.chat.agent": "Agent",
   "loop.chat.agentAuto": "Auto (default)",
   "loop.chat.openMade": "Open the conversation",
@@ -971,7 +972,10 @@ export const enUS = {
   "loop.chat.fail.not_allowed":
     "This ticket is no longer in Backlog or Todo, so no conversation was started.",
   "loop.chat.fail.no_server": "No conversation was started: the Loop server is not running.",
-  "loop.chat.fail.offline": "No conversation was started: the agent or itsaplan did not answer.",
+  "loop.chat.fail.offline":
+    "Your account or network connection is offline. Check your sign-in and network, then try again.",
+  "loop.chat.fail.agents_unavailable":
+    "The local agent service did not answer. Try again, or restart the app.",
   "loop.chat.fail.refused": "No conversation was started: it was refused.",
   "loop.chat.fail.failed":
     "No conversation was started: the agent could not start or did not take the message.",
@@ -982,6 +986,9 @@ export const enUS = {
   "loop.projectChat.opening": "Opening project chat…",
   "loop.projectChat.failedTitle": "Could not open project chat",
   "loop.projectChat.retry": "Retry",
+  "loop.ticketChat.title": "Ticket chat · {id}",
+  "loop.ticketChat.close": "Close ticket chat",
+  "loop.chatPanel.switch": "Chat",
   "loop.detail.close": "Close ticket",
   "loop.detail.loading": "Loading ticket…",
   "loop.detail.failed": "Could not load the ticket",

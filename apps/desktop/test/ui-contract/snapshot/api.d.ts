@@ -172,6 +172,10 @@ export type SessionOrigin = {
 } | {
     kind: "project_chat";
     project: string;
+} | {
+    kind: "ticket_chat";
+    project: string;
+    ticket: string;
 };
 export type WorktreeSummary = {
     root: string;
@@ -953,7 +957,9 @@ export type NewSession = {
     worktree?: {
         base?: string;
     };
-    origin?: SessionOrigin;
+    origin?: Exclude<SessionOrigin, {
+        kind: "ticket_chat";
+    }>;
 };
 export type SendVia = "enter" | "shortcut" | "button";
 export type AppApi = {
@@ -1298,7 +1304,7 @@ export type LoopGraph = {
 export type LoopChat = "new" | "watch" | "none";
 export type LoopChatFailure = "needs_model" | "not_allowed" | "no_server" | "offline" | "refused" | "failed" | "no_folder" | "auth_required";
 export type LoopChatResult = {
-    kind: "started";
+    kind: "started" | "resumed";
     locationId: string;
     sessionId: string;
 } | {
@@ -1307,7 +1313,7 @@ export type LoopChatResult = {
     sessionId?: string;
     locationId?: string;
 };
-export type LoopProjectChatFailure = "no_agent" | "needs_model" | "no_server" | "offline" | "refused" | "failed" | "no_folder" | "auth_required";
+export type LoopProjectChatFailure = "no_agent" | "needs_model" | "no_server" | "offline" | "agents_unavailable" | "refused" | "failed" | "no_folder" | "auth_required";
 export type LoopProjectChatResult = {
     kind: "started";
     locationId: string;
@@ -1560,6 +1566,10 @@ export type LoopTicketDetail = Omit<LoopTicket, "graph"> & {
     legacyDocuments?: LoopLegacyDocument[];
     agent?: string | null;
     availableAgents?: LoopAgentOption[];
+    chatSession?: {
+        locationId: string;
+        sessionId: string;
+    };
 };
 export type LoopTicketAnswer = {
     kind: "ok";

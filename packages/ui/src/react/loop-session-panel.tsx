@@ -1,5 +1,5 @@
 import { Button } from "@ui-sdk/react/button";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type { LoopProjectChatFailure } from "../api.ts";
 import { contextOf } from "../model/conversation.ts";
 import { viewKey } from "../store/index.ts";
@@ -12,7 +12,7 @@ import { ConversationView } from "./conversation.tsx";
 import { useI18n } from "./i18n.tsx";
 import { CloseIcon, ExpandIcon } from "./icons.tsx";
 import { SessionNotices } from "./notice-line.tsx";
-import { ESCAPE_SHORTCUT } from "./page-primitives.tsx";
+import { ESCAPE_SHORTCUT, Segments } from "./page-primitives.tsx";
 import { currentPlan } from "./plan.tsx";
 import { SessionScopeProvider } from "./session-scope.tsx";
 import { sessionTitle } from "./sidebar.tsx";
@@ -26,6 +26,7 @@ export function LoopSessionPanel({
   sessionId,
   title: titleOverride,
   closeLabel,
+  subheader,
   allowMissingSession = false,
   onClose,
   onOpenFull,
@@ -35,6 +36,7 @@ export function LoopSessionPanel({
   sessionId: string;
   title?: string | undefined;
   closeLabel?: string | undefined;
+  subheader?: ReactNode;
   allowMissingSession?: boolean | undefined;
   onClose: () => void;
   onOpenFull: () => void;
@@ -137,6 +139,7 @@ export function LoopSessionPanel({
           </Tip>
         </div>
       </header>
+      {subheader}
       <SessionNotices locationId={locationId} shows={view ? "session" : "nothing"} errors={false} />
       {view !== undefined ? (
         <>
@@ -223,22 +226,67 @@ export type ProjectChatPanelState =
       orphan?: { locationId: string; sessionId: string } | undefined;
     };
 
-export function LoopProjectChatPanel({
-  state,
+export type TicketChatPanelItem = {
+  identifier: string;
+  locationId: string;
+  sessionId: string;
+};
+
+export function LoopBoardChatPanel({
+  active,
+  project,
+  ticket,
+  onSwitch,
   onClose,
-  onRetry,
-  onOpenOrphan,
+  onRetryProject,
+  onOpenProjectOrphan,
   onOpenFull,
   onOpenTicket,
 }: {
-  state: ProjectChatPanelState;
+  active: "project" | "ticket";
+  project?: ProjectChatPanelState | undefined;
+  ticket?: TicketChatPanelItem | undefined;
+  onSwitch: (next: "project" | "ticket") => void;
   onClose: () => void;
-  onRetry: () => void;
-  onOpenOrphan: (locationId: string, sessionId: string) => void;
+  onRetryProject: () => void;
+  onOpenProjectOrphan: (locationId: string, sessionId: string) => void;
   onOpenFull: (locationId: string, sessionId: string) => void;
   onOpenTicket: (projectKey: string, ticketKey: string) => void;
 }) {
   const { t } = useI18n();
+  const switcher =
+    ticket !== undefined ? (
+      <div data-slot="loop-chat-panel-tabs">
+        <Segments
+          kind="loop-chat-switch"
+          ariaLabel={t("loop.chatPanel.switch")}
+          value={active}
+          onChange={onSwitch}
+          items={[
+            { value: "project", content: t("loop.projectChat.title") },
+            { value: "ticket", content: ticket.identifier },
+          ]}
+        />
+      </div>
+    ) : null;
+
+  if (active === "ticket" && ticket !== undefined) {
+    return (
+      <LoopSessionPanel
+        locationId={ticket.locationId}
+        sessionId={ticket.sessionId}
+        title={t("loop.ticketChat.title", { id: ticket.identifier })}
+        closeLabel={t("loop.ticketChat.close")}
+        subheader={switcher}
+        allowMissingSession
+        onClose={onClose}
+        onOpenFull={() => onOpenFull(ticket.locationId, ticket.sessionId)}
+        onOpenTicket={onOpenTicket}
+      />
+    );
+  }
+
+  const state: ProjectChatPanelState = project ?? { kind: "loading" };
   if (state.kind === "ready") {
     return (
       <LoopSessionPanel
@@ -246,6 +294,7 @@ export function LoopProjectChatPanel({
         sessionId={state.sessionId}
         title={t("loop.projectChat.title")}
         closeLabel={t("loop.projectChat.close")}
+        subheader={switcher}
         allowMissingSession
         onClose={onClose}
         onOpenFull={() => onOpenFull(state.locationId, state.sessionId)}
@@ -270,6 +319,7 @@ export function LoopProjectChatPanel({
           </Tip>
         </div>
       </header>
+      {switcher}
       <div data-slot="loop-session-panel-state">
         {state.kind === "loading" ? (
           <StateBlock tone="loading" title={t("loop.projectChat.opening")} />
@@ -282,9 +332,9 @@ export function LoopProjectChatPanel({
               orphan !== undefined
                 ? {
                     label: t("loop.chat.openMade"),
-                    onAction: () => onOpenOrphan(orphan.locationId, orphan.sessionId),
+                    onAction: () => onOpenProjectOrphan(orphan.locationId, orphan.sessionId),
                   }
-                : { label: t("loop.projectChat.retry"), onAction: onRetry }
+                : { label: t("loop.projectChat.retry"), onAction: onRetryProject }
             }
           />
         )}

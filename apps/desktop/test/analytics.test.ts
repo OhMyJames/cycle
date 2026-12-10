@@ -195,6 +195,11 @@ test("project chat and agent ticket write analytics accept enum/count/boolean on
     agent: "codex",
     picked: false,
   });
+  control.analytics.track("loop_project_chat_opened", {
+    result: "agents_unavailable",
+    agent: "other",
+    picked: false,
+  });
   control.analytics.track("loop_agent_ticket_written", {
     action: "create",
     result: "ok",
@@ -212,7 +217,7 @@ test("project chat and agent ticket write analytics accept enum/count/boolean on
     count: 1,
     title: "Secret ticket title",
   });
-  expect(r.sent).toHaveLength(2);
+  expect(r.sent).toHaveLength(3);
   expect(r.sent[0]?.event).toBe("loop_project_chat_opened");
   expect(r.sent[0]?.properties).toMatchObject({
     ...context,
@@ -220,8 +225,15 @@ test("project chat and agent ticket write analytics accept enum/count/boolean on
     agent: "codex",
     picked: false,
   });
-  expect(r.sent[1]?.event).toBe("loop_agent_ticket_written");
+  expect(r.sent[1]?.event).toBe("loop_project_chat_opened");
   expect(r.sent[1]?.properties).toMatchObject({
+    ...context,
+    result: "agents_unavailable",
+    agent: "other",
+    picked: false,
+  });
+  expect(r.sent[2]?.event).toBe("loop_agent_ticket_written");
+  expect(r.sent[2]?.properties).toMatchObject({
     ...context,
     action: "create",
     result: "ok",

@@ -1119,6 +1119,20 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
     SessionOriginSchema.safeParse({ kind: "project_chat", project: "infra.CYC" }).success,
   ).toBe(true);
   expect(SessionOriginSchema.safeParse({ kind: "project_chat", project: "" }).success).toBe(false);
+  expect(
+    SessionOriginSchema.safeParse({
+      kind: "ticket_chat",
+      project: "infra.CYC",
+      ticket: "CYC-650",
+    }).success,
+  ).toBe(true);
+  expect(
+    SessionOriginSchema.safeParse({ kind: "ticket_chat", project: "infra.CYC", ticket: "" })
+      .success,
+  ).toBe(false);
+  expect(
+    SessionOriginSchema.safeParse({ kind: "ticket_chat", project: "", ticket: "CYC-650" }).success,
+  ).toBe(false);
 });
 
 test("loop/ticket/agent/set schema validates params, results, card agent, and ticket detail availableAgents", () => {

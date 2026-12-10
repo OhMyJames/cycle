@@ -142,6 +142,78 @@ test("project chat panel explains why it cannot open for no_agent and needs_mode
   expect(await within(panel).findByRole("textbox")).toBeTruthy();
 });
 
+test("project chat panel distinguishes account offline from local agent service unavailable in en-US and allows retrying", async () => {
+  let attempt = 0;
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: baseBoard() },
+    loopProjectChat: () => {
+      attempt += 1;
+      if (attempt === 1) return { kind: "failed", reason: "offline" };
+      if (attempt === 2) return { kind: "failed", reason: "agents_unavailable" };
+      return { kind: "started", locationId: "local", sessionId: "pc-cyc", created: true };
+    },
+    snapshot: () => ({ conversation: emptyConversation(), permissions: [], version: 0 }),
+  });
+
+  await screen.findByRole("region", { name: "Todo" });
+  await user.click(await screen.findByRole("button", { name: "Project chat" }));
+
+  const panel = await screen.findByRole("complementary", { name: "Project chat" });
+  const offlineText = await within(panel).findByText(
+    /account or network connection is offline.*sign-in and network/i,
+  );
+  expect(offlineText).toBeTruthy();
+
+  await user.click(within(panel).getByRole("button", { name: "Retry" }));
+  const agentsUnavailableText = await within(panel).findByText(
+    /local agent service did not answer.*restart the app/i,
+  );
+  expect(agentsUnavailableText).toBeTruthy();
+  expect(agentsUnavailableText.textContent).not.toBe(offlineText.textContent);
+
+  await user.click(within(panel).getByRole("button", { name: "Retry" }));
+  expect(await within(panel).findByRole("textbox")).toBeTruthy();
+});
+
+test("project chat panel distinguishes account offline from local agent service unavailable in zh-CN and allows retrying", async () => {
+  let attempt = 0;
+  const { user } = await mountLoop(
+    {
+      workspaceRepos: { "/work": cycle.repo.displayName },
+      preferences: { language: "zh-CN" },
+      loopProjects: { kind: "ok", projects: [cycle] },
+      loopBoards: { CYC: baseBoard() },
+      loopProjectChat: () => {
+        attempt += 1;
+        if (attempt === 1) return { kind: "failed", reason: "offline" };
+        if (attempt === 2) return { kind: "failed", reason: "agents_unavailable" };
+        return { kind: "started", locationId: "local", sessionId: "pc-cyc", created: true };
+      },
+      snapshot: () => ({ conversation: emptyConversation(), permissions: [], version: 0 }),
+    },
+    "overview",
+  );
+
+  await user.click(await screen.findByRole("button", { name: "看板" }));
+  await screen.findByRole("region", { name: "Todo" });
+  await user.click(await screen.findByRole("button", { name: "项目对话" }));
+
+  const panel = await screen.findByRole("complementary", { name: "项目对话" });
+  const offlineText = await within(panel).findByText(
+    /账号连接已离线或网络不可用.*检查登录状态和网络连接/,
+  );
+  expect(offlineText).toBeTruthy();
+
+  await user.click(within(panel).getByRole("button", { name: "重试" }));
+  const agentsUnavailableText = await within(panel).findByText(/本机 Agent 服务没有应答.*重启应用/);
+  expect(agentsUnavailableText).toBeTruthy();
+  expect(agentsUnavailableText.textContent).not.toBe(offlineText.textContent);
+
+  await user.click(within(panel).getByRole("button", { name: "重试" }));
+  expect(await within(panel).findByRole("textbox")).toBeTruthy();
+});
+
 test("agent ticket create and edit show change cards with before/after title and automatically refresh the board", async () => {
   let backlogTickets: LoopTicket[] = [];
   const ticketDetails: Record<string, { kind: "ok"; ticket: LoopTicketDetail }> = {
