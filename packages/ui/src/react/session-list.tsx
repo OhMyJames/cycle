@@ -6,12 +6,18 @@ import {
   type ReactNode,
   type RefObject,
   type SyntheticEvent,
+  useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import type { SessionOrigin, SessionSummary } from "../api.ts";
-import type { SessionTree, TicketGroupKind, TreeGroupCounts } from "../session-tree.ts";
+import type {
+  SessionTree,
+  TicketGroupKind,
+  TicketTreeNode,
+  TreeGroupCounts,
+} from "../session-tree.ts";
 import { markOf, type SessionGroup, type SessionList, sessionKey } from "../sessions.ts";
 import { useI18n } from "./i18n.tsx";
 import { ChevronRightIcon, DraftIcon, MoreIcon, PinIcon, PlusIcon, UnpinIcon } from "./icons.tsx";
@@ -398,19 +404,74 @@ export function SessionTreeView({
 
   const byKey = useMemo(() => {
     const map = new Map<string, { session: SessionSummary; target: TreeClickTarget }>();
+    const addTicket = (ticket: TicketTreeNode) => {
+      for (const s of ticket.sessions)
+        map.set(sessionKey(s), { session: s, target: "ticket_chat" });
+      for (const s of ticket.executionRecords.sessions)
+        map.set(sessionKey(s), { session: s, target: "run_records" });
+    };
     for (const s of tree.projectChats.sessions)
       map.set(sessionKey(s), { session: s, target: "project_chat" });
     for (const group of tree.ticketGroups) {
-      for (const ticket of group.tickets) {
-        for (const s of ticket.sessions)
-          map.set(sessionKey(s), { session: s, target: "ticket_chat" });
-        for (const s of ticket.executionRecords.sessions)
-          map.set(sessionKey(s), { session: s, target: "run_records" });
-      }
+      for (const ticket of group.tickets) addTicket(ticket);
     }
+    for (const ticket of tree.unresolvedTickets) addTicket(ticket);
     for (const s of tree.other.list.order) map.set(sessionKey(s), { session: s, target: "other" });
     return map;
   }, [tree]);
+
+  const selectedAncestors = useMemo(() => {
+    if (selected === undefined) return [];
+    for (const group of tree.ticketGroups) {
+      for (const ticket of group.tickets) {
+        if (ticket.sessions.some((s) => sessionKey(s) === selected))
+          return [`group:${group.kind}`, `ticket:${ticket.identifier}`];
+        if (ticket.executionRecords.sessions.some((s) => sessionKey(s) === selected))
+          return [
+            `group:${group.kind}`,
+            `ticket:${ticket.identifier}`,
+            `exec:${ticket.identifier}`,
+          ];
+      }
+    }
+    for (const ticket of tree.unresolvedTickets) {
+      if (ticket.sessions.some((s) => sessionKey(s) === selected))
+        return [`ticket:${ticket.identifier}`];
+      if (ticket.executionRecords.sessions.some((s) => sessionKey(s) === selected))
+        return [`ticket:${ticket.identifier}`, `exec:${ticket.identifier}`];
+    }
+    if (tree.other.list.order.some((s) => sessionKey(s) === selected)) return ["other"];
+    return [];
+  }, [selected, tree]);
+
+  const revealedKey =
+    selected !== undefined && selectedAncestors.length > 0
+      ? `${selected}\0${selectedAncestors.join("\0")}`
+      : undefined;
+  const lastRevealed = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (revealedKey === undefined || lastRevealed.current === revealedKey) return;
+    lastRevealed.current = revealedKey;
+    setCollapsed((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const key of selectedAncestors) {
+        if (next[key] !== false) {
+          next[key] = false;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [revealedKey, selectedAncestors]);
+
+  const handleValueChange = (next: string | null) => {
+    const chosen = next !== null ? byKey.get(next) : undefined;
+    if (chosen !== undefined) {
+      store.track("session_tree_clicked", { target: chosen.target });
+      onSelect(chosen.session);
+    }
+  };
 
   const renderRow = (session: SessionSummary) => (
     <Row
@@ -422,6 +483,13 @@ export function SessionTreeView({
       onAction={onAction}
     />
   );
+
+  const renderRowsListbox = (label: string, sessions: readonly SessionSummary[]) =>
+    sessions.length > 0 ? (
+      <Listbox aria-label={label} value={selected ?? null} onValueChange={handleValueChange}>
+        {sessions.map(renderRow)}
+      </Listbox>
+    ) : null;
 
   const renderNewButton = (label: string, origin: SessionOrigin | undefined) =>
     onNewSession !== undefined ? (
@@ -437,22 +505,70 @@ export function SessionTreeView({
       </Tip>
     ) : null;
 
+  const renderTicket = (ticket: TicketTreeNode) => {
+    const ticketKey = `ticket:${ticket.identifier}`;
+    const ticketCollapsed = isCollapsed(ticketKey, false);
+    const execKey = `exec:${ticket.identifier}`;
+    const execCollapsed = isCollapsed(execKey, ticket.executionRecords.defaultCollapsed);
+    const ticketFullTitle =
+      ticket.title !== "" ? `${ticket.identifier} ${ticket.title}` : ticket.identifier;
+    return (
+      <div
+        key={ticket.identifier}
+        data-slot="tree-ticket"
+        data-unresolved={ticket.unresolved || undefined}
+      >
+        <div data-slot="tree-row" data-level="ticket">
+          <TreeToggle
+            level="ticket"
+            expanded={!ticketCollapsed}
+            counts={ticket.counts}
+            title={ticketFullTitle}
+            onToggle={() => toggle(ticketKey, false)}
+          >
+            <span data-slot="tree-ticket-id">{ticket.identifier}</span>
+            {ticket.title !== "" ? <span data-slot="tree-ticket-title">{ticket.title}</span> : null}
+          </TreeToggle>
+          {renderNewButton(t("sessions.tree.newTicketChat", { id: ticket.identifier }), {
+            kind: "ticket_chat",
+            project: tree.projectKey,
+            ticket: ticket.identifier,
+          })}
+        </div>
+        {ticketCollapsed ? null : (
+          <div data-slot="tree-children" data-level="ticket">
+            {renderRowsListbox(ticketFullTitle, ticket.sessions)}
+            {ticket.executionRecords.sessions.length > 0 ? (
+              <div data-slot="tree-exec">
+                <TreeToggle
+                  level="exec"
+                  expanded={!execCollapsed}
+                  counts={ticket.executionRecords.counts}
+                  onToggle={() => toggle(execKey, ticket.executionRecords.defaultCollapsed)}
+                >
+                  <span data-slot="tree-label">{t("sessions.tree.executionRecords")}</span>
+                </TreeToggle>
+                {execCollapsed ? null : (
+                  <div data-slot="tree-children" data-level="exec">
+                    {renderRowsListbox(
+                      t("sessions.tree.executionRecords"),
+                      ticket.executionRecords.sessions,
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const otherCollapsed = isCollapsed("other", false);
 
   return (
     <>
-      <Listbox
-        aria-label={t("sessions.listLabel")}
-        data-kind="session-tree"
-        value={selected ?? null}
-        onValueChange={(next) => {
-          const chosen = next !== null ? byKey.get(next) : undefined;
-          if (chosen !== undefined) {
-            store.track("session_tree_clicked", { target: chosen.target });
-            onSelect(chosen.session);
-          }
-        }}
-      >
+      <section data-kind="session-tree" aria-label={t("sessions.listLabel")}>
         <div data-slot="tree-section" data-kind="project-chat">
           <div data-slot="tree-row" data-level="section">
             <div data-slot="tree-section-label">{t("sessions.tree.projectChat")}</div>
@@ -461,7 +577,7 @@ export function SessionTreeView({
               project: tree.projectKey,
             })}
           </div>
-          {tree.projectChats.sessions.map(renderRow)}
+          {renderRowsListbox(t("sessions.tree.projectChat"), tree.projectChats.sessions)}
         </div>
 
         {tree.ticketGroups.map((group) => {
@@ -484,76 +600,20 @@ export function SessionTreeView({
               </TreeToggle>
               {groupCollapsed ? null : (
                 <div data-slot="tree-children" data-level="group">
-                  {group.tickets.map((ticket) => {
-                    const ticketKey = `ticket:${ticket.identifier}`;
-                    const ticketCollapsed = isCollapsed(ticketKey, false);
-                    const execKey = `exec:${ticket.identifier}`;
-                    const execCollapsed = isCollapsed(
-                      execKey,
-                      ticket.executionRecords.defaultCollapsed,
-                    );
-                    const ticketFullTitle =
-                      ticket.title !== ""
-                        ? `${ticket.identifier} ${ticket.title}`
-                        : ticket.identifier;
-                    return (
-                      <div key={ticket.identifier} data-slot="tree-ticket">
-                        <div data-slot="tree-row" data-level="ticket">
-                          <TreeToggle
-                            level="ticket"
-                            expanded={!ticketCollapsed}
-                            counts={ticket.counts}
-                            title={ticketFullTitle}
-                            onToggle={() => toggle(ticketKey, false)}
-                          >
-                            <span data-slot="tree-ticket-id">{ticket.identifier}</span>
-                            {ticket.title !== "" ? (
-                              <span data-slot="tree-ticket-title">{ticket.title}</span>
-                            ) : null}
-                          </TreeToggle>
-                          {renderNewButton(
-                            t("sessions.tree.newTicketChat", { id: ticket.identifier }),
-                            {
-                              kind: "ticket_chat",
-                              project: tree.projectKey,
-                              ticket: ticket.identifier,
-                            },
-                          )}
-                        </div>
-                        {ticketCollapsed ? null : (
-                          <div data-slot="tree-children" data-level="ticket">
-                            {ticket.sessions.map(renderRow)}
-                            {ticket.executionRecords.sessions.length > 0 ? (
-                              <div data-slot="tree-exec">
-                                <TreeToggle
-                                  level="exec"
-                                  expanded={!execCollapsed}
-                                  counts={ticket.executionRecords.counts}
-                                  onToggle={() =>
-                                    toggle(execKey, ticket.executionRecords.defaultCollapsed)
-                                  }
-                                >
-                                  <span data-slot="tree-label">
-                                    {t("sessions.tree.executionRecords")}
-                                  </span>
-                                </TreeToggle>
-                                {execCollapsed ? null : (
-                                  <div data-slot="tree-children" data-level="exec">
-                                    {ticket.executionRecords.sessions.map(renderRow)}
-                                  </div>
-                                )}
-                              </div>
-                            ) : null}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {group.tickets.map(renderTicket)}
                 </div>
               )}
             </div>
           );
         })}
+
+        {!tree.boardPending && tree.unresolvedTickets.length > 0 ? (
+          <div data-slot="tree-section" data-kind="unresolved-tickets">
+            <div data-slot="tree-children" data-level="group">
+              {tree.unresolvedTickets.map(renderTicket)}
+            </div>
+          </div>
+        ) : null}
 
         <div data-slot="tree-section" data-kind="other">
           <div data-slot="tree-row" data-level="group">
@@ -567,20 +627,26 @@ export function SessionTreeView({
             </TreeToggle>
             {renderNewButton(t("sessions.tree.newOtherSession"), undefined)}
           </div>
-          {otherCollapsed ? null : (
+          {otherCollapsed || tree.other.list.groups.length === 0 ? null : (
             <div data-slot="tree-other-groups">
-              {tree.other.list.groups.map((group) => (
-                <ListboxGroup key={group.key} data-kind={group.kind}>
-                  <ListboxGroupLabel>
-                    <Heading group={group} />
-                  </ListboxGroupLabel>
-                  {group.sessions.map(renderRow)}
-                </ListboxGroup>
-              ))}
+              <Listbox
+                aria-label={t("sessions.tree.other")}
+                value={selected ?? null}
+                onValueChange={handleValueChange}
+              >
+                {tree.other.list.groups.map((group) => (
+                  <ListboxGroup key={group.key} data-kind={group.kind}>
+                    <ListboxGroupLabel>
+                      <Heading group={group} />
+                    </ListboxGroupLabel>
+                    {group.sessions.map(renderRow)}
+                  </ListboxGroup>
+                ))}
+              </Listbox>
             </div>
           )}
         </div>
-      </Listbox>
+      </section>
       {!otherCollapsed && tree.other.list.hidden > 0 ? (
         <button type="button" data-slot="show-all" onClick={onShowAll}>
           {t("sessions.showAll", { count: tree.other.list.hidden })}

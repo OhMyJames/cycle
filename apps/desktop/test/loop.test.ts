@@ -45,6 +45,7 @@ import {
   ticketChatOpeningPrompt,
   undoOperatorAction,
   updateTicket,
+  withOriginChatPrompts,
   writeBodySteps,
 } from "../src/main/loop.ts";
 import { type Answer, type Asked, fakeLoop } from "./loop-server.ts";
@@ -3713,5 +3714,168 @@ describe("CYC-656 ticket body steps round-trip and saveTicketSteps", () => {
       ["loop_steps_saved", { result: "not_allowed", cleared: false }],
       ["loop_steps_saved", { result: "not_allowed", cleared: false }],
     ]);
+  });
+});
+
+describe("withOriginChatPrompts (CYC-651 tree-created project/ticket chats)", () => {
+  test("prepends opening prompt and records store entry for project_chat and ticket_chat blanks, without clobbering existing default entries", async () => {
+    const projectChatStore = memoryProjectChatStore();
+    const ticketChatStore = memoryTicketChatStore();
+    const prompts: { loc: string; sid: string; content: unknown }[] = [];
+    let seq = 0;
+
+    class FakeManager {
+      #tag = "bound";
+      async createSession(_loc: string, _p: unknown): Promise<string> {
+        seq += 1;
+        return `sess-${seq}`;
+      }
+      async prompt(loc: string, sid: string, content: unknown): Promise<void> {
+        prompts.push({ loc, sid, content });
+      }
+      readTag(): string {
+        return this.#tag;
+      }
+    }
+
+    const wrapped = withOriginChatPrompts(new FakeManager(), {
+      projectChatStore,
+      ticketChatStore,
+    });
+    expect(wrapped.readTag()).toBe("bound");
+
+    // 1. project_chat created from tree '+'
+    const pcId = await wrapped.createSession("local", {
+      cwd: "/work/cycle",
+      agent: "claude",
+      origin: { kind: "project_chat", project: "CYC" },
+    });
+    expect(pcId).toBe("sess-1");
+    expect(await projectChatStore.get("CYC")).toEqual({
+      locationId: "local",
+      sessionId: "sess-1",
+      agent: "claude",
+      prompted: false,
+    });
+
+    await wrapped.prompt("local", "sess-1", [{ type: "text", text: "Hello project" }]);
+    expect(prompts[0]).toEqual({
+      loc: "local",
+      sid: "sess-1",
+      content: [
+        { type: "text", text: projectChatOpeningPrompt("CYC") },
+        { type: "text", text: "Hello project" },
+      ],
+    });
+    expect(await projectChatStore.get("CYC")).toEqual({
+      locationId: "local",
+      sessionId: "sess-1",
+      agent: "claude",
+      prompted: true,
+    });
+
+    // Follow-up turn on the same session must not resend the opening prompt.
+    await wrapped.prompt("local", "sess-1", [{ type: "text", text: "Second turn" }]);
+    expect(prompts[1]).toEqual({
+      loc: "local",
+      sid: "sess-1",
+      content: [{ type: "text", text: "Second turn" }],
+    });
+
+    // 2. ticket_chat created from tree '+' when no default exists yet
+    const tc1 = await wrapped.createSession("local", {
+      cwd: "/work/cycle",
+      agent: "codex",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-101" },
+    });
+    expect(tc1).toBe("sess-2");
+    await wrapped.prompt("local", "sess-2", [{ type: "text", text: "Refine AC" }]);
+    expect(prompts[2]).toEqual({
+      loc: "local",
+      sid: "sess-2",
+      content: [
+        { type: "text", text: ticketChatOpeningPrompt("CYC", "CYC-101") },
+        { type: "text", text: "Refine AC" },
+      ],
+    });
+    expect(await ticketChatStore.get("CYC/CYC-101")).toEqual({
+      locationId: "local",
+      sessionId: "sess-2",
+      agent: "codex",
+      prompted: true,
+    });
+
+    // 3. Second ticket_chat under the same ticket still gets opening prompt, but preserves the default store entry.
+    const tc2 = await wrapped.createSession("local", {
+      cwd: "/work/cycle",
+      agent: "claude",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-101" },
+    });
+    expect(tc2).toBe("sess-3");
+    await wrapped.prompt("local", "sess-3", [{ type: "text", text: "Another angle" }]);
+    expect(prompts[3]).toEqual({
+      loc: "local",
+      sid: "sess-3",
+      content: [
+        { type: "text", text: ticketChatOpeningPrompt("CYC", "CYC-101") },
+        { type: "text", text: "Another angle" },
+      ],
+    });
+    expect(await ticketChatStore.get("CYC/CYC-101")).toEqual({
+      locationId: "local",
+      sessionId: "sess-2",
+      agent: "codex",
+      prompted: true,
+    });
+
+    // 4. Plain session (no origin) passes through unchanged.
+    const plain = await wrapped.createSession("local", { cwd: "/work/cycle", agent: "claude" });
+    expect(plain).toBe("sess-4");
+    await wrapped.prompt("local", "sess-4", [{ type: "text", text: "Plain hello" }]);
+    expect(prompts[4]).toEqual({
+      loc: "local",
+      sid: "sess-4",
+      content: [{ type: "text", text: "Plain hello" }],
+    });
+  });
+
+  test("restores pending opening prompt when first prompt fails so retry still sends it", async () => {
+    const projectChatStore = memoryProjectChatStore();
+    const ticketChatStore = memoryTicketChatStore();
+    let failOnce = true;
+    const sent: unknown[] = [];
+
+    const wrapped = withOriginChatPrompts(
+      {
+        createSession: async (_loc: string, _p: unknown) => "sess-retry",
+        prompt: async (_loc: string, _sid: string, content: unknown) => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("boom");
+          }
+          sent.push(content);
+        },
+      },
+      { projectChatStore, ticketChatStore },
+    );
+
+    await wrapped.createSession("local", {
+      cwd: "/work/cycle",
+      agent: "claude",
+      origin: { kind: "project_chat", project: "CYC" },
+    });
+    await expect(
+      wrapped.prompt("local", "sess-retry", [{ type: "text", text: "First try" }]),
+    ).rejects.toThrow("boom");
+    expect((await projectChatStore.get("CYC"))?.prompted).toBe(false);
+
+    await wrapped.prompt("local", "sess-retry", [{ type: "text", text: "Retry" }]);
+    expect(sent).toEqual([
+      [
+        { type: "text", text: projectChatOpeningPrompt("CYC") },
+        { type: "text", text: "Retry" },
+      ],
+    ]);
+    expect((await projectChatStore.get("CYC"))?.prompted).toBe(true);
   });
 });

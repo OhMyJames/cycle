@@ -23,6 +23,7 @@ import { contextOf } from "../model/conversation.ts";
 import { pins } from "../pins.ts";
 import { buildSessionTree } from "../session-tree.ts";
 import { sessionKey } from "../sessions.ts";
+import { sameOrigin } from "../store/blank.ts";
 import { viewKey } from "../store/index.ts";
 import { AccountMenu, SignInPage } from "./account.tsx";
 import { useSessionPanel, useSidebarFold } from "./app-layout.ts";
@@ -460,6 +461,9 @@ function AppWindow() {
         typeof currentLoopBoard === "object" && currentLoopBoard.kind === "ok"
           ? currentLoopBoard.columns
           : undefined,
+      boardPending:
+        loopConnected !== false &&
+        (currentLoopBoard === undefined || currentLoopBoard === "loading"),
       runs: activeKeys?.map((key) => ({ key, state: "active" as const })),
       timeline:
         typeof currentLoopTimeline === "object" && currentLoopTimeline.kind === "ok"
@@ -474,6 +478,7 @@ function AppWindow() {
     nav.listOptions,
     currentLoopBoard,
     currentLoopTimeline,
+    loopConnected,
     loopRuns,
     knownLoopSessionIds,
   ]);
@@ -535,8 +540,8 @@ function AppWindow() {
   }, [locations, targetLocation]);
   const newSession = (via: "click" | "shortcut" = "click", origin?: SessionOrigin) => {
     places.closePage();
-    if (blank !== undefined && origin === undefined && blank.origin === undefined)
-      return store.openBlank({ locationId: blank.locationId });
+    if (blank !== undefined && sameOrigin(blank.origin, origin))
+      return store.openBlank({ locationId: blank.locationId, origin: blank.origin });
     const { startOn } = nav;
     const locationId =
       startOn?.locationId ??

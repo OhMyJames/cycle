@@ -54,13 +54,13 @@ const sampleColumns: LoopBoardColumn[] = [
   col(5, "Canceled", "canceled", [ticket("CYC-7", "Dropped idea", "Canceled")]),
 ];
 
-test("ticketGroupOf maps Loop state types to Backlog, Todo, In progress, and Done", () => {
+test("ticketGroupOf maps Loop state types to Backlog, Todo, In progress, and Done, and returns undefined for unknown", () => {
   expect(ticketGroupOf("backlog")).toBe("backlog");
   expect(ticketGroupOf("unstarted")).toBe("todo");
   expect(ticketGroupOf("started")).toBe("in-progress");
   expect(ticketGroupOf("completed")).toBe("done");
   expect(ticketGroupOf("canceled")).toBe("done");
-  expect(ticketGroupOf(undefined)).toBe("backlog");
+  expect(ticketGroupOf(undefined)).toBeUndefined();
 });
 
 test("omits tickets with no sessions and omits empty state groups", () => {
@@ -284,7 +284,11 @@ test("resolves Loop sessions via run -> ticket and timeline/runs without cross-t
   ]);
   expect([...ticketMap.keys()].sort()).toEqual(["CYC-1", "CYC-3", "CYC-4"]);
   expect(tree.projectChats.sessions).toEqual([]);
-  expect(tree.other.list.order).toEqual([]);
+  // User chat sessions from another project must not be dropped: they land in Other.
+  expect(tree.other.list.order.map((s) => s.sessionId).sort()).toEqual([
+    "other-project-chat",
+    "other-project-ticket",
+  ]);
 });
 
 test("Other bucket holds non-origin non-Loop sessions and reuses existing sessionList grouping and pagination", () => {
@@ -387,7 +391,7 @@ test("reports needsYou and running counts on every group node, ignoring archived
   expect(tree.other.counts).toEqual({ needsYou: 1, running: 0 });
 });
 
-test("keeps ticket_chat visible even when board columns are not loaded yet", () => {
+test("marks tickets without board metadata as unresolved instead of defaulting to Backlog", () => {
   const tree = buildSessionTree({
     projectKey: PROJECT,
     sessions: [
@@ -398,9 +402,29 @@ test("keeps ticket_chat visible even when board columns are not loaded yet", () 
     listOptions,
   });
 
-  expect(tree.ticketGroups).toHaveLength(1);
-  expect(tree.ticketGroups[0]?.tickets[0]?.identifier).toBe("CYC-404");
-  expect(tree.ticketGroups[0]?.tickets[0]?.sessions.map((s) => s.sessionId)).toEqual([
-    "t-unloaded",
-  ]);
+  expect(tree.boardPending).toBe(true);
+  expect(tree.ticketGroups).toEqual([]);
+  expect(tree.unresolvedTickets).toHaveLength(1);
+  expect(tree.unresolvedTickets[0]?.identifier).toBe("CYC-404");
+  expect(tree.unresolvedTickets[0]?.group).toBeUndefined();
+  expect(tree.unresolvedTickets[0]?.unresolved).toBe(true);
+  expect(tree.unresolvedTickets[0]?.sessions.map((s) => s.sessionId)).toEqual(["t-unloaded"]);
+
+  // Once the board answers, the ticket resolves into its real group without ever defaulting to Backlog.
+  const loaded = buildSessionTree({
+    projectKey: PROJECT,
+    columns: [col(3, "In Progress", "started", [ticket("CYC-404", "Real title", "In Progress")])],
+    sessions: [
+      session("t-unloaded", {
+        origin: { kind: "ticket_chat", project: PROJECT, ticket: "CYC-404" },
+      }),
+    ],
+    listOptions,
+  });
+
+  expect(loaded.boardPending).toBe(false);
+  expect(loaded.unresolvedTickets).toEqual([]);
+  expect(loaded.ticketGroups.map((g) => g.kind)).toEqual(["in-progress"]);
+  expect(loaded.ticketGroups[0]?.tickets[0]?.title).toBe("Real title");
+  expect(loaded.ticketGroups[0]?.tickets[0]?.unresolved).toBe(false);
 });

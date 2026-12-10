@@ -94,7 +94,7 @@
   mask-image: linear-gradient(to bottom, black calc(100% - var(--cycle-gap)), transparent);
 }
 
-[data-slot="sidebar-scroll"] > [role="listbox"] {
+[data-slot="sidebar-scroll"] [role="listbox"] {
   flex: none;
   width: auto;
   padding: 0;

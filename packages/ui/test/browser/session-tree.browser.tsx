@@ -421,3 +421,167 @@ test("clicking sessions in each directory section tracks session_tree_clicked wi
     { target: "other" },
   ]);
 });
+
+test("holds tickets without board metadata until the board answers instead of flashing in Backlog", async () => {
+  const sessions: SessionSummary[] = [
+    row("t-prog", {
+      title: "Active chat",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-301" },
+      lastSeq: 8,
+    }),
+  ];
+  let resolveBoard!: (answer: LoopBoardAnswer) => void;
+  const pendingBoard = new Promise<LoopBoardAnswer>((resolve) => {
+    resolveBoard = resolve;
+  });
+
+  await mountApp(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work/cycle": cycle.repo.displayName },
+      loopTimelines: { CYC: { ...timeline, entries: [], knownSessionIds: [] } },
+    },
+    {
+      configure: (script) => {
+        script.bridge.sessions = async () => sessions;
+        script.bridge.loopBoard = () => pendingBoard;
+      },
+    },
+  );
+
+  const sidebar = sidebarOf();
+  await within(sidebar).findByText("Project chat");
+  expect(within(sidebar).queryByRole("button", { name: /^Backlog/ })).toBeNull();
+  expect(within(sidebar).queryByText("CYC-301")).toBeNull();
+
+  resolveBoard(board);
+  await within(sidebar).findByRole("button", { name: /^In progress/ });
+  expect(within(sidebar).getByText("CYC-301")).toBeTruthy();
+  expect(within(sidebar).getByText("Active feature")).toBeTruthy();
+  expect(within(sidebar).queryByRole("button", { name: /^Backlog/ })).toBeNull();
+});
+
+test("auto-expands collapsed Done and Execution records when the selected session is inside them", async () => {
+  const sessions: SessionSummary[] = [
+    row("t-prog", {
+      title: "Active chat",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-301" },
+      lastSeq: 8,
+    }),
+    row("loop-301", {
+      title: "[CYC-301] Dev",
+      state: "running",
+      origin: { kind: "loop", project: "CYC", run: "CYC-301", role: "dev" },
+      lastSeq: 7,
+    }),
+    row("t-done", {
+      title: "Done chat",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-401" },
+      lastSeq: 5,
+    }),
+  ];
+
+  const { user, store } = await mountApp(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work/cycle": cycle.repo.displayName },
+      loopBoards: { CYC: board },
+      loopTimelines: { CYC: timeline },
+    },
+    {
+      configure: (script) => {
+        script.bridge.sessions = async () => sessions;
+      },
+    },
+  );
+
+  const sidebar = sidebarOf();
+  const doneBtn = await within(sidebar).findByRole("button", { name: /^Done/ });
+  expect(doneBtn.getAttribute("aria-expanded")).toBe("false");
+
+  // Selecting a session inside collapsed Done reveals it and marks it selected.
+  await store.selectSession("local", "t-done");
+  await waitFor(() => expect(doneBtn.getAttribute("aria-expanded")).toBe("true"));
+  expect(
+    within(sidebar)
+      .getByRole("option", { name: /Done chat/ })
+      .getAttribute("aria-selected"),
+  ).toBe("true");
+
+  // User can still manually collapse Done afterward.
+  await user.click(doneBtn);
+  expect(doneBtn.getAttribute("aria-expanded")).toBe("false");
+
+  // Selecting a session inside collapsed Execution records reveals it too.
+  const execBtn = within(sidebar).getByRole("button", { name: /^Execution records/ });
+  expect(execBtn.getAttribute("aria-expanded")).toBe("false");
+  await store.selectSession("local", "loop-301");
+  await waitFor(() => expect(execBtn.getAttribute("aria-expanded")).toBe("true"));
+  expect(
+    within(sidebar)
+      .getByRole("option", { name: /\[CYC-301\] Dev/ })
+      .getAttribute("aria-selected"),
+  ).toBe("true");
+});
+
+test("reuses the open blank when clicking '+' again with the same origin, and keeps toggles and '+' buttons outside Listbox", async () => {
+  const sessions: SessionSummary[] = [
+    row("pc-1", {
+      title: "Project planning",
+      origin: { kind: "project_chat", project: "CYC" },
+      lastSeq: 10,
+    }),
+    row("t-backlog", {
+      title: "Backlog chat",
+      origin: { kind: "ticket_chat", project: "CYC", ticket: "CYC-101" },
+      lastSeq: 9,
+    }),
+    row("other-1", { title: "Quick scratch", lastSeq: 4 }),
+  ];
+
+  const { user, store } = await mountApp(
+    {
+      loopProjects: { kind: "ok", projects: [cycle] },
+      workspaceRepos: { "/work/cycle": cycle.repo.displayName },
+      loopBoards: { CYC: board },
+      loopTimelines: { CYC: timeline },
+    },
+    {
+      configure: (script) => {
+        script.bridge.sessions = async () => sessions;
+      },
+    },
+  );
+
+  const sidebar = sidebarOf();
+  await within(sidebar).findByText("CYC-101");
+
+  // Toggle and '+' buttons must never live inside a role="listbox".
+  const treeControls = sidebar.querySelectorAll(
+    '[data-slot="tree-toggle"], [data-kind="tree-action"]',
+  );
+  expect(treeControls.length).toBeGreaterThan(0);
+  for (const control of treeControls) {
+    expect(control.closest('[role="listbox"]')).toBeNull();
+  }
+
+  // Open blank for CYC-101, edit its folder, then click '+' for CYC-101 again -> preserves edits.
+  await user.click(within(sidebar).getByRole("button", { name: "New session for CYC-101" }));
+  await waitFor(() =>
+    expect(store.getState().blank?.origin).toEqual({
+      kind: "ticket_chat",
+      project: "CYC",
+      ticket: "CYC-101",
+    }),
+  );
+  store.changeBlank({ cwd: "/work/custom-folder" });
+  expect(store.getState().blank?.cwd).toBe("/work/custom-folder");
+
+  await user.click(within(sidebar).getByRole("button", { name: "New session for CYC-101" }));
+  expect(store.getState().blank?.cwd).toBe("/work/custom-folder");
+  expect(store.getState().blank?.origin).toEqual({
+    kind: "ticket_chat",
+    project: "CYC",
+    ticket: "CYC-101",
+  });
+});

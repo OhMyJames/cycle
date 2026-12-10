@@ -37,7 +37,8 @@ export type TicketTreeNode = {
   identifier: string;
   title: string;
   stateType: string | undefined;
-  group: TicketGroupKind;
+  group: TicketGroupKind | undefined;
+  unresolved: boolean;
   ticket: LoopTicket | undefined;
   sessions: SessionSummary[];
   executionRecords: ExecutionRecordsGroup;
@@ -58,8 +59,10 @@ export type OtherSessionsSection = {
 
 export type SessionTree = {
   projectKey: string;
+  boardPending: boolean;
   projectChats: ProjectChatsSection;
   ticketGroups: TicketGroup[];
+  unresolvedTickets: TicketTreeNode[];
   other: OtherSessionsSection;
 };
 
@@ -75,13 +78,14 @@ export type BuildSessionTreeInput = {
   projectKey: string;
   sessions: readonly SessionSummary[];
   columns?: readonly LoopBoardColumn[] | undefined;
+  boardPending?: boolean | undefined;
   runs?: readonly SessionTreeRun[] | undefined;
   timeline?: readonly LoopTimelineEntry[] | undefined;
   knownLoopSessionIds?: ReadonlySet<string> | undefined;
   listOptions: SessionListOptions;
 };
 
-export const ticketGroupOf = (stateType: string | undefined): TicketGroupKind => {
+export const ticketGroupOf = (stateType: string | undefined): TicketGroupKind | undefined => {
   switch (stateType) {
     case "backlog":
       return "backlog";
@@ -93,7 +97,7 @@ export const ticketGroupOf = (stateType: string | undefined): TicketGroupKind =>
     case "canceled":
       return "done";
     default:
-      return "backlog";
+      return undefined;
   }
 };
 
@@ -140,16 +144,18 @@ type TicketMeta = {
 export const buildSessionTree = ({
   projectKey,
   sessions,
-  columns = [],
+  columns,
+  boardPending,
   runs = [],
   timeline = [],
   knownLoopSessionIds,
   listOptions,
 }: BuildSessionTreeInput): SessionTree => {
   const away = listOptions.away;
+  const pending = boardPending ?? columns === undefined;
 
   const ticketMeta = new Map<string, TicketMeta>();
-  for (const column of columns) {
+  for (const column of columns ?? []) {
     for (const ticket of column.tickets) {
       if (!ticketMeta.has(ticket.identifier)) {
         ticketMeta.set(ticket.identifier, {
@@ -240,14 +246,16 @@ export const buildSessionTree = ({
   for (const session of sessions) {
     const origin = session.origin;
     if (origin?.kind === "project_chat") {
-      if (origin.project === projectKey) projectChatSessions.push(session);
-      continue;
-    }
-    if (origin?.kind === "ticket_chat") {
-      if (origin.project === projectKey) bucketFor(origin.ticket).chats.push(session);
-      continue;
-    }
-    if (isLoopSession(session, knownLoopSessionIds)) {
+      if (origin.project === projectKey) {
+        projectChatSessions.push(session);
+        continue;
+      }
+    } else if (origin?.kind === "ticket_chat") {
+      if (origin.project === projectKey) {
+        bucketFor(origin.ticket).chats.push(session);
+        continue;
+      }
+    } else if (isLoopSession(session, knownLoopSessionIds)) {
       const targetTicket = resolveLoopTicket(session);
       if (targetTicket !== undefined) bucketFor(targetTicket).executionRecords.push(session);
       continue;
@@ -257,6 +265,7 @@ export const buildSessionTree = ({
 
   const sortedProjectChats = projectChatSessions.toSorted(newest);
   const groupedTickets = new Map<TicketGroupKind, TicketTreeNode[]>();
+  const unresolvedTickets: TicketTreeNode[] = [];
 
   for (const [identifier, bucket] of ticketBuckets) {
     if (bucket.chats.length === 0 && bucket.executionRecords.length === 0) continue;
@@ -276,6 +285,7 @@ export const buildSessionTree = ({
       title: meta?.title ?? "",
       stateType,
       group,
+      unresolved: group === undefined,
       ticket: meta?.ticket,
       sessions: chats,
       executionRecords,
@@ -284,16 +294,17 @@ export const buildSessionTree = ({
         running: chatCounts.running + executionRecords.counts.running,
       },
     };
-    const list = groupedTickets.get(group);
-    if (list === undefined) groupedTickets.set(group, [node]);
-    else list.push(node);
+    if (group === undefined) {
+      unresolvedTickets.push(node);
+    } else {
+      const list = groupedTickets.get(group);
+      if (list === undefined) groupedTickets.set(group, [node]);
+      else list.push(node);
+    }
   }
 
-  const ticketGroups: TicketGroup[] = [];
-  for (const kind of TICKET_GROUP_ORDER) {
-    const nodes = groupedTickets.get(kind);
-    if (nodes === undefined || nodes.length === 0) continue;
-    const sortedNodes = nodes.toSorted((a, b) => {
+  const sortTickets = (nodes: readonly TicketTreeNode[]) =>
+    nodes.toSorted((a, b) => {
       const left = newestOfTicket(a);
       const right = newestOfTicket(b);
       if (left !== undefined && right !== undefined) {
@@ -302,6 +313,12 @@ export const buildSessionTree = ({
       }
       return before(a.identifier, b.identifier);
     });
+
+  const ticketGroups: TicketGroup[] = [];
+  for (const kind of TICKET_GROUP_ORDER) {
+    const nodes = groupedTickets.get(kind);
+    if (nodes === undefined || nodes.length === 0) continue;
+    const sortedNodes = sortTickets(nodes);
     ticketGroups.push({
       kind,
       defaultCollapsed: kind === "done",
@@ -312,11 +329,13 @@ export const buildSessionTree = ({
 
   return {
     projectKey,
+    boardPending: pending,
     projectChats: {
       sessions: sortedProjectChats,
       counts: countSessions(sortedProjectChats, away),
     },
     ticketGroups,
+    unresolvedTickets: sortTickets(unresolvedTickets),
     other: {
       list: sessionList(otherSessions, listOptions),
       counts: countSessions(otherSessions, away),

@@ -11,7 +11,7 @@ import { blankWorktreeOf } from "./worktrees.ts";
 const waitedOf = (ms: number): EventProps<"blank_sent">["waited"] =>
   ms < 10_000 ? "under_10s" : ms < 60_000 ? "under_1m" : ms < 300_000 ? "under_5m" : "longer";
 
-const sameOrigin = (a: SessionOrigin | undefined, b: SessionOrigin | undefined): boolean => {
+export const sameOrigin = (a: SessionOrigin | undefined, b: SessionOrigin | undefined): boolean => {
   if (a === b) return true;
   if (a === undefined || b === undefined || a.kind !== b.kind) return false;
   if (a.kind === "project_chat" && b.kind === "project_chat") return a.project === b.project;
