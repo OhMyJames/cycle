@@ -1311,13 +1311,26 @@ function TicketSteps({
   );
 }
 
+type EditConflict =
+  | { status: "loading" }
+  | {
+      status: "ready";
+      remote: {
+        title: string;
+        body: string;
+        priority: LoopTicketPriority | null;
+        updatedAt: string | null;
+      };
+    }
+  | { status: "failed" };
+
 type EditDraft = {
   title: string;
   body: string;
   priority: LoopTicketPriority | null;
   priorityTouched: boolean;
   expectedUpdatedAt: string | null;
-  adoptFreshBase: boolean;
+  conflict: EditConflict | null;
   saving: boolean;
   problem: string | undefined;
 };
@@ -1394,10 +1407,21 @@ export function TicketDrawer({
         answer.kind === "ok" ? answer.ticket : typeof had === "object" ? had : "failed",
       );
       setEditing((s) => {
-        if (!s?.adoptFreshBase) return s;
+        if (s?.conflict?.status !== "loading") return s;
         return answer.kind === "ok"
-          ? { ...s, expectedUpdatedAt: answer.ticket.updatedAt ?? null, adoptFreshBase: false }
-          : { ...s, adoptFreshBase: false };
+          ? {
+              ...s,
+              conflict: {
+                status: "ready",
+                remote: {
+                  title: answer.ticket.title,
+                  body: answer.ticket.body,
+                  priority: isKnownPriority(answer.ticket.priority) ? answer.ticket.priority : null,
+                  updatedAt: answer.ticket.updatedAt ?? null,
+                },
+              },
+            }
+          : { ...s, conflict: { status: "failed" } };
       });
     });
     void store.loadLoopRun(projectKey, identifier).then((answer) => {
@@ -1491,10 +1515,19 @@ export function TicketDrawer({
       ? t("loop.agent.projectDefault")
       : ((availableAgents ?? []).find((a) => a.id === currentAgent)?.name ?? currentAgent);
   const agentErrorText = (reason: LoopTicketAgentFailure, message?: string): string => {
-    if (message !== undefined && message.trim() !== "") return message;
     if (reason === "not_allowed" || reason === "agent_unavailable" || reason === "unsupported")
       return t(`loop.agent.fail.${reason}`);
-    return t(`loop.fail.${reason}`);
+    if (
+      reason === "no_server" ||
+      reason === "offline" ||
+      reason === "forbidden" ||
+      reason === "conflict" ||
+      reason === "not_found" ||
+      reason === "refused"
+    )
+      return t(`loop.fail.${reason}`);
+    if (message !== undefined && message.trim() !== "") return message;
+    return t("loop.fail.refused");
   };
   const changeAgent = async (next: string) => {
     if (loaded === undefined || !canEditAgent || agentSaving) return;
@@ -1526,7 +1559,7 @@ export function TicketDrawer({
       priority: isKnownPriority(loaded.priority) ? loaded.priority : null,
       priorityTouched: false,
       expectedUpdatedAt: loaded.updatedAt ?? null,
-      adoptFreshBase: false,
+      conflict: null,
       saving: false,
       problem: undefined,
     });
@@ -1539,14 +1572,26 @@ export function TicketDrawer({
       editing.body !== loaded.body ||
       (editing.priorityTouched && editing.priority !== loaded.priority));
 
-  const saveEdit = async () => {
-    if (loaded === undefined || editing === null || editing.saving || editing.adoptFreshBase)
-      return;
+  const saveEdit = async (mode: "save" | "overwrite" = "save") => {
+    if (loaded === undefined || editing === null || editing.saving) return;
+    if (mode === "save" && editing.conflict !== null) return;
+    if (mode === "overwrite" && editing.conflict?.status !== "ready") return;
     const trimmed = editing.title.trim();
     if (trimmed === "") return;
-    const titleChanged = trimmed !== loaded.title;
-    const bodyChanged = editing.body !== loaded.body;
-    const priorityChanged = editing.priorityTouched && editing.priority !== loaded.priority;
+    const base =
+      mode === "overwrite" && editing.conflict?.status === "ready"
+        ? editing.conflict.remote
+        : loaded;
+    const expectedUpdatedAt =
+      mode === "overwrite" && editing.conflict?.status === "ready"
+        ? editing.conflict.remote.updatedAt
+        : editing.expectedUpdatedAt;
+    const titleChanged = trimmed !== base.title;
+    const bodyChanged = editing.body !== base.body;
+    const priorityChanged = editing.priorityTouched && editing.priority !== base.priority;
+    if (mode === "overwrite") {
+      store.track("loop_ticket_conflict_resolved", { choice: "overwrite" });
+    }
     if (!titleChanged && !bodyChanged && !priorityChanged) {
       setEditing(null);
       return;
@@ -1556,25 +1601,37 @@ export function TicketDrawer({
       ...(titleChanged ? { title: trimmed } : {}),
       ...(bodyChanged ? { body: editing.body } : {}),
       ...(priorityChanged ? { priority: editing.priority } : {}),
-      expectedUpdatedAt: editing.expectedUpdatedAt,
+      expectedUpdatedAt,
     };
     const res = await store.updateLoopTicket(projectKey, loaded.identifier, input);
     if (res.kind === "failed") {
-      const shouldReload =
-        res.reason === "conflict" || res.reason === "not_found" || res.reason === "not_allowed";
+      if (res.reason === "conflict") {
+        setEditing((s) =>
+          s
+            ? {
+                ...s,
+                saving: false,
+                problem: undefined,
+                conflict: { status: "loading" },
+              }
+            : s,
+        );
+        setRetryCount((n) => n + 1);
+        return;
+      }
+      const shouldReload = res.reason === "not_found" || res.reason === "not_allowed";
       setEditing((s) =>
         s
           ? {
               ...s,
               saving: false,
               problem: t(`loop.fail.${res.reason}`),
-              adoptFreshBase: res.reason === "conflict",
             }
           : s,
       );
       if (shouldReload) {
         setRetryCount((n) => n + 1);
-        if (res.reason !== "conflict") void store.loadLoopBoard(projectKey);
+        void store.loadLoopBoard(projectKey);
       }
       return;
     }
@@ -1590,6 +1647,16 @@ export function TicketDrawer({
         : prev,
     );
     setEditing(null);
+    setRetryCount((n) => n + 1);
+  };
+
+  const discardConflict = () => {
+    store.track("loop_ticket_conflict_resolved", { choice: "discard" });
+    setEditing(null);
+  };
+
+  const reloadConflict = () => {
+    setEditing((s) => (s ? { ...s, conflict: { status: "loading" }, problem: undefined } : s));
     setRetryCount((n) => n + 1);
   };
   const effectivePhase =
@@ -1652,9 +1719,59 @@ export function TicketDrawer({
           data-slot="loop-detail-edit"
           onSubmit={(e) => {
             e.preventDefault();
-            void saveEdit();
+            if (editing.conflict !== null) return;
+            void saveEdit("save");
           }}
         >
+          {editing.conflict !== null ? (
+            <section data-slot="loop-edit-conflict" role="alert">
+              <header data-slot="loop-edit-conflict-head">
+                <WarningIcon size={16} />
+                <h4>{t("loop.edit.conflict.title")}</h4>
+              </header>
+              {editing.conflict.status === "loading" ? (
+                <p data-slot="loop-edit-conflict-note" role="status">
+                  {t("loop.edit.conflict.loading")}
+                </p>
+              ) : editing.conflict.status === "failed" ? (
+                <>
+                  <p data-slot="loop-edit-conflict-note">{t("loop.edit.conflict.loadFailed")}</p>
+                  <div data-slot="loop-edit-conflict-reload">
+                    <Button
+                      type="button"
+                      data-variant="outline"
+                      disabled={editing.saving}
+                      onClick={reloadConflict}
+                    >
+                      {t("loop.reload")}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p data-slot="loop-edit-conflict-note">{t("loop.edit.conflict.body")}</p>
+                  <dl data-slot="loop-edit-conflict-remote">
+                    <div data-slot="loop-edit-conflict-field">
+                      <dt>{t("loop.edit.conflict.remoteTitle")}</dt>
+                      <dd data-slot="loop-edit-conflict-title">{editing.conflict.remote.title}</dd>
+                    </div>
+                    <div data-slot="loop-edit-conflict-field">
+                      <dt>{t("loop.edit.conflict.remoteBody")}</dt>
+                      <dd data-slot="loop-edit-conflict-body">
+                        {editing.conflict.remote.body.trim() === "" ? (
+                          <p data-slot="loop-detail-empty">{t("loop.detail.none")}</p>
+                        ) : (
+                          <div data-slot="loop-detail-markdown">
+                            <Markdown text={editing.conflict.remote.body} />
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                </>
+              )}
+            </section>
+          ) : null}
           <TextField
             name="title"
             label={t("loop.field.title")}
@@ -1708,26 +1825,48 @@ export function TicketDrawer({
             </p>
           ) : null}
           <div data-slot="loop-detail-edit-actions">
-            <Button
-              type="button"
-              data-variant="outline"
-              disabled={editing.saving}
-              onClick={() => setEditing(null)}
-            >
-              {t("dialog.cancel")}
-            </Button>
-            <Button
-              type="submit"
-              data-variant="solid"
-              disabled={
-                editing.title.trim() === "" ||
-                !editHasChanges ||
-                editing.saving ||
-                editing.adoptFreshBase
-              }
-            >
-              {t("loop.edit.save")}
-            </Button>
+            {editing.conflict !== null ? (
+              <>
+                <Button
+                  type="button"
+                  data-variant="outline"
+                  disabled={editing.saving}
+                  onClick={discardConflict}
+                >
+                  {t("loop.edit.conflict.discard")}
+                </Button>
+                <Button
+                  type="button"
+                  data-variant="destructive"
+                  disabled={
+                    editing.title.trim() === "" ||
+                    editing.saving ||
+                    editing.conflict.status !== "ready"
+                  }
+                  onClick={() => void saveEdit("overwrite")}
+                >
+                  {t("loop.edit.conflict.overwrite")}
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  data-variant="outline"
+                  disabled={editing.saving}
+                  onClick={() => setEditing(null)}
+                >
+                  {t("dialog.cancel")}
+                </Button>
+                <Button
+                  type="submit"
+                  data-variant="solid"
+                  disabled={editing.title.trim() === "" || !editHasChanges || editing.saving}
+                >
+                  {t("loop.edit.save")}
+                </Button>
+              </>
+            )}
           </div>
         </form>
       ) : (

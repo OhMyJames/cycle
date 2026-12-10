@@ -106,6 +106,9 @@ export const EVENTS = {
     action: z.enum(["create", "update"]),
     result: z.enum(["success", "failure"]),
   }),
+  loop_ticket_conflict_resolved: o({
+    choice: z.enum(["overwrite", "discard"]),
+  }),
   loop_ticket_document_acted: o({
     action: z.enum(["attach", "detach", "create", "view"]),
   }),
@@ -376,6 +379,9 @@ export const EVENTS = {
   agent_auth_required: o({ agent, location: location }),
   agent_setup_command_copied: o({ agent, kind: z.enum(["install", "login"]) }),
   session_opened: o({ agent, location: location }),
+  session_tree_clicked: o({
+    target: z.enum(["project_chat", "ticket_chat", "run_records", "other"]),
+  }),
   session_renamed: o({ where: renameWhere }),
   queue_return_restored: o({}),
   background_dismissed: o({ count: z.number().int().positive() }),
@@ -561,6 +567,7 @@ export const UI_EVENTS = [
   "loop_board_view_changed",
   "loop_ticket_chat",
   "loop_tickets_acted",
+  "loop_ticket_conflict_resolved",
   "loop_ticket_document_acted",
   "loop_session_joined",
   "loop_run_viewed",
@@ -614,6 +621,7 @@ export const UI_EVENTS = [
   "image_downloaded",
   "display_mode_changed",
   "session_pinned",
+  "session_tree_clicked",
   "turn_resend_opened",
   "turn_resent",
   "turn_retried",

@@ -113,7 +113,8 @@ export const runCli = async (
     try {
       const echoOpt =
         process.stderr.isTTY === true ? { echo: (line: string) => process.stderr.write(line) } : {};
-      onSignalsAndCrashes(await serve(paths, echoOpt));
+      const running = await serve(paths, echoOpt);
+      onSignalsAndCrashes(running);
     } catch (e) {
       if (e instanceof AlreadyRunningError || e instanceof NotASocketError) {
         console.error(e.message);

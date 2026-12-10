@@ -376,6 +376,12 @@ describe("session creation threads per-ticket agent", () => {
         reviewEffort: "medium",
       });
       store.setTicketAgent(77, "claude", "alice");
+      let ticketAgentReads = 0;
+      const origTicketAgent = store.ticketAgent.bind(store);
+      store.ticketAgent = (num: number) => {
+        ticketAgentReads++;
+        return origTicketAgent(num);
+      };
 
       const sessions = new RecordingSessions({ dev: [], qa: [], review: [done(REVIEW_MERGE)] });
       const ws = stubWorkspace({
@@ -405,6 +411,7 @@ describe("session creation threads per-ticket agent", () => {
         },
       });
       expect(res.kind).toBe("concluded");
+      expect(ticketAgentReads).toBe(0);
       expect(sessions.recorded).toHaveLength(1);
       expect(sessions.recorded[0]).toMatchObject({
         role: "review",

@@ -8,6 +8,7 @@ import type {
   LoopProjectInfo,
   LoopProjectsAnswer,
   LoopTicket,
+  LoopTicketAgentFailure,
   LoopTicketDetail,
 } from "../../src/api.ts";
 import { fakeBridge, summary } from "../fake-bridge.ts";
@@ -2813,7 +2814,7 @@ test("Timeline right panel switches between sessions and preserves the backgroun
 
   // Switch to Timeline and open Dev session in the right panel.
   await user.click(await screen.findByRole("button", { name: "Timeline" }));
-  await screen.findByText("Side-by-side timeline sessions");
+  await within(screen.getByRole("main")).findByText("Side-by-side timeline sessions");
   await user.click(screen.getByRole("button", { name: "Open Dev session" }));
   const panel = await waitFor(() => {
     const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
@@ -2911,7 +2912,7 @@ test("Timeline right panel shows an error state with Reload instead of looping w
 
   await renderApp(fake.bridge);
   await user.click(await screen.findByRole("button", { name: "Timeline" }));
-  await screen.findByText("Retry panel load");
+  await within(screen.getByRole("main")).findByText("Retry panel load");
   await user.click(screen.getByRole("button", { name: "Open Dev session" }));
 
   const panel = await waitFor(() => {
@@ -3953,7 +3954,7 @@ test("CYC-648 edit mode appears only in Backlog drawer, sends expectedUpdatedAt,
   ]);
 });
 
-test("CYC-648 edit conflict refetches ticket, preserves draft, and lets retry save against fresh updatedAt", async () => {
+test("CYC-661 edit conflict shows remote title and body, preserves draft, blocks plain save, and requires explicit overwrite or discard", async () => {
   const backlogItem = ticket(920, "Backlog");
   let remoteDetail: LoopTicketDetail = detailOf(backlogItem, {
     body: "Before edit",
@@ -4007,15 +4008,26 @@ test("CYC-648 edit conflict refetches ticket, preserves draft, and lets retry sa
     updatedAt: "2026-12-09T01:00:00.000Z",
   };
 
-  const saveBtn = within(drawer).getByRole("button", { name: "Save changes" });
-  await user.click(saveBtn);
-  const alert = await within(drawer).findByRole("alert");
-  expect(alert.textContent).toMatch(/changed meanwhile/);
+  await user.click(within(drawer).getByRole("button", { name: "Save changes" }));
+
+  const conflictAlert = await within(drawer).findByRole("alert");
+  expect(conflictAlert.textContent).toMatch(/changed elsewhere/i);
+  await within(drawer).findByText("Remote concurrent title");
+  await within(drawer).findByText("Remote concurrent body");
   expect(titleInput.value).toBe("My unsaved title");
   expect(bodyInput.value).toBe("My unsaved acceptance criteria");
 
-  await waitFor(() => expect(saveBtn.hasAttribute("disabled")).toBe(false));
-  await user.click(saveBtn);
+  expect(within(drawer).queryByRole("button", { name: "Save changes" })).toBeNull();
+  await user.click(titleInput);
+  await user.keyboard("{Enter}");
+  expect(updates).toHaveLength(1);
+
+  const discardBtn = within(drawer).getByRole("button", { name: "Discard my changes" });
+  const overwriteBtn = within(drawer).getByRole("button", { name: "Overwrite with mine" });
+  expect(discardBtn.hasAttribute("disabled")).toBe(false);
+  expect(overwriteBtn.hasAttribute("disabled")).toBe(false);
+
+  await user.click(overwriteBtn);
   await within(drawer).findByText("My unsaved title");
   await within(drawer).findByText("My unsaved acceptance criteria");
   expect(updates).toEqual([
@@ -4038,6 +4050,73 @@ test("CYC-648 edit conflict refetches ticket, preserves draft, and lets retry sa
       },
     ],
   ]);
+});
+
+test("CYC-661 edit conflict discard drops draft and shows remote version without writing", async () => {
+  const backlogItem = ticket(922, "Backlog");
+  let remoteDetail: LoopTicketDetail = detailOf(backlogItem, {
+    body: "Initial body",
+    priority: "medium",
+    updatedAt: "2026-12-09T00:00:00.000Z",
+  }).ticket;
+  let failRemoteFetch = true;
+  const updates: unknown[] = [];
+  const fake = fakeBridge({
+    connected: true,
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [backlogItem] }) },
+    loopUpdateTicket: (projectKey, identifier, input) => {
+      updates.push([projectKey, identifier, input]);
+      if (input.expectedUpdatedAt !== remoteDetail.updatedAt) {
+        return { kind: "failed", reason: "conflict" };
+      }
+      return { kind: "ok", identifier, updatedAt: "2026-12-09T02:00:00.000Z" };
+    },
+  });
+  let loadCount = 0;
+  fake.bridge.loopTicket = async () => {
+    loadCount += 1;
+    if (loadCount === 2 && failRemoteFetch) {
+      return { kind: "unreachable" };
+    }
+    return { kind: "ok", ticket: remoteDetail };
+  };
+  await renderApp(fake.bridge);
+  const user = userEvent.setup();
+
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
+  await switchKanbanView(user, "Backlog");
+  await user.click(await screen.findByRole("button", { name: "Ticket 922" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-922" });
+  await user.click(await within(drawer).findByRole("button", { name: "Edit ticket CYC-922" }));
+
+  const titleInput = within(drawer).getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+  await user.clear(titleInput);
+  await user.type(titleInput, "Draft to discard");
+
+  remoteDetail = {
+    ...remoteDetail,
+    title: "Remote winning title",
+    body: "Remote winning body",
+    updatedAt: "2026-12-09T01:00:00.000Z",
+  };
+
+  await user.click(within(drawer).getByRole("button", { name: "Save changes" }));
+  await within(drawer).findByText(/Could not load the latest version/i);
+  const overwriteWhileFailed = within(drawer).getByRole("button", { name: "Overwrite with mine" });
+  expect(overwriteWhileFailed.hasAttribute("disabled")).toBe(true);
+
+  failRemoteFetch = false;
+  await user.click(within(drawer).getByRole("button", { name: "Read again" }));
+  await within(drawer).findByText("Remote winning title");
+  await within(drawer).findByText("Remote winning body");
+  expect(titleInput.value).toBe("Draft to discard");
+
+  await user.click(within(drawer).getByRole("button", { name: "Discard my changes" }));
+  await within(drawer).findByRole("heading", { name: "Remote winning title" });
+  await within(drawer).findByText("Remote winning body");
+  expect(updates).toHaveLength(1);
 });
 
 test("CYC-648 bridge throwing unsupported method maps to unsupported message on create and update", async () => {
@@ -4174,12 +4253,35 @@ test("CYC-655 ticket drawer shows Agent read-only outside Backlog and Todo", asy
   expect(within(doneDrawer).getByText("Follow project settings")).toBeTruthy();
 });
 
-test("CYC-655 ticket drawer shows failure reason and keeps previous Agent selection on error", async () => {
+test("CYC-655 ticket drawer shows localized failure for known reasons, falls back to server text for unknown reasons, and keeps previous Agent selection", async () => {
   const todoItem = ticket(934, "Todo");
   const availableAgents = [
     { id: "claude", name: "Claude Code" },
     { id: "codex", name: "Codex" },
+    { id: "agy", name: "Antigravity" },
   ];
+  const replies: Array<{
+    kind: "failed";
+    reason: LoopTicketAgentFailure;
+    message?: string;
+  }> = [
+    {
+      kind: "failed",
+      reason: "agent_unavailable",
+      message: "当前 Loop 无法运行 Agent「Codex」",
+    },
+    {
+      kind: "failed",
+      reason: "not_allowed",
+      message: "只有在 Backlog 或 Todo 中的工单可以更改 Agent",
+    },
+    {
+      kind: "failed",
+      reason: "future_reason" as LoopTicketAgentFailure,
+      message: "Custom server reason",
+    },
+  ];
+  let attempt = 0;
 
   const { user } = await mountBoard({
     loopProjects: { kind: "ok", projects: [cycle] },
@@ -4187,11 +4289,11 @@ test("CYC-655 ticket drawer shows failure reason and keeps previous Agent select
     loopTickets: {
       "CYC-934": detailOf(todoItem, { agent: "claude", availableAgents }),
     },
-    loopSetTicketAgent: () => ({
-      kind: "failed",
-      reason: "agent_unavailable",
-      message: "Codex is not available on this Loop",
-    }),
+    loopSetTicketAgent: () =>
+      replies[attempt++] ?? {
+        kind: "failed",
+        reason: "agent_unavailable",
+      },
   });
 
   await user.click(await screen.findByRole("button", { name: "Ticket 934" }));
@@ -4201,9 +4303,30 @@ test("CYC-655 ticket drawer shows failure reason and keeps previous Agent select
 
   await user.click(select);
   await user.click(screen.getByRole("option", { name: "Codex" }));
+  const alert1 = await within(drawer).findByRole("alert");
+  expect(alert1.textContent).toContain(
+    "This Loop cannot run the selected agent. The previous selection was kept.",
+  );
+  expect(alert1.textContent).not.toContain("当前 Loop");
+  expect(select.textContent).toContain("Claude Code");
 
-  const alert = await within(drawer).findByRole("alert");
-  expect(alert.textContent).toContain("Codex is not available on this Loop");
+  await user.click(select);
+  await user.click(screen.getByRole("option", { name: "Antigravity" }));
+  await waitFor(() => {
+    const alert = within(drawer).getByRole("alert");
+    expect(alert.textContent).toContain(
+      "Agent can only be changed in Backlog or Todo. Move the ticket back to Backlog first.",
+    );
+    expect(alert.textContent).not.toContain("只有在 Backlog");
+  });
+  expect(select.textContent).toContain("Claude Code");
+
+  await user.click(select);
+  await user.click(screen.getByRole("option", { name: "Codex" }));
+  await waitFor(() => {
+    const alert = within(drawer).getByRole("alert");
+    expect(alert.textContent).toContain("Custom server reason");
+  });
   expect(select.textContent).toContain("Claude Code");
 });
 

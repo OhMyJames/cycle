@@ -91,16 +91,19 @@ export function useSessionNavigation({
       : undefined;
   const elsewhere = useMemo(() => elsewhereOf(workspaces, current), [workspaces, current]);
   const day = useDay();
+  const listOptions = useMemo(
+    () => ({
+      showAll,
+      selected: openKey,
+      away: awayLocations,
+      pinned,
+      now: new Date(day),
+    }),
+    [showAll, openKey, awayLocations, pinned, day],
+  );
   const list = useMemo(
-    () =>
-      sessionList(current?.sessions ?? [], {
-        showAll,
-        selected: openKey,
-        away: awayLocations,
-        pinned,
-        now: new Date(day),
-      }),
-    [current, showAll, openKey, awayLocations, pinned, day],
+    () => sessionList(current?.sessions ?? [], listOptions),
+    [current, listOptions],
   );
 
   return {
@@ -109,6 +112,7 @@ export function useSessionNavigation({
     current,
     elsewhere,
     list,
+    listOptions,
     openKey,
     blankRecent,
     startOn,

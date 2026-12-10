@@ -1,28 +1,40 @@
 // The daemon updating itself (docs/daemon.md "自动更新", CYC-538): what it takes from the channel and what it refuses,
 // how it builds the next version from the installed files and the channel, when it switches, and how a switch is undone.
 // The channel is served on a loopback port; the folders are temporary.
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
+import { type ConnectionState, CycleClient, connectUnix } from "@cycle/client";
 import { blobName, daemonManifestName, daemonSignatureName } from "../src/channel.ts";
+import { pathsFor } from "../src/config.ts";
+import { dbPath } from "../src/data-dir.ts";
+import { CycleDb } from "../src/db.ts";
 import { Daemon } from "../src/index.ts";
 import { RELEASE_KEYS, type ReleaseKeys, verifySignature } from "../src/release-keys.ts";
 import {
+  applySwitch,
+  cleanStaleSocket,
   forgetOld,
   oldDir,
   putStaged,
+  readBad,
   readStaged,
   recordBad,
   SelfUpdate,
   type SelfUpdateDeps,
   stagedDir,
+  startAndWait,
   swapBack,
   swapIn,
   whyNotUpdatable,
 } from "../src/self-update.ts";
+import { serve } from "../src/serve.ts";
+import { startLockPath, tryAcquireStartLock } from "../src/start-lock.ts";
+import { AlreadyRunningError, isListening } from "../src/transport/server.ts";
 import { connectClient, until } from "./client.ts";
 import { fakeAgent } from "./fake-agent.ts";
 import { tempDir } from "./support.ts";
@@ -576,3 +588,354 @@ test("a transient signature skew retries once with no-cache, and a persistent mi
     await pinnedServer.stop(true);
   }
 });
+
+test("two concurrent daemon processes for the same dataDir leave one listening and the other refused with exit 3", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const main = join(import.meta.dir, "..", "src", "main.ts");
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir };
+  const spawnDaemon = () =>
+    Bun.spawn(["bun", main, "serve", "--data-dir", paths.dataDir, "--socket", paths.socket], {
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  const p1 = spawnDaemon();
+  const p2 = spawnDaemon();
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!(await isListening(paths.socket))) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for one daemon to listen");
+      await Bun.sleep(25);
+    }
+    // Exactly one exits with 3 (refused by start lock or already listening), the other stays alive and listening.
+    const firstExit = await Promise.race([
+      p1.exited.then((code) => ({ which: 1, code })),
+      p2.exited.then((code) => ({ which: 2, code })),
+      Bun.sleep(5_000).then(() => ({ which: 0, code: -1 })),
+    ]);
+    expect(firstExit.which).toBeGreaterThan(0);
+    expect(firstExit.code).toBe(3);
+    const survivor = firstExit.which === 1 ? p2 : p1;
+    expect(survivor.exitCode).toBeNull();
+    expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).not.toContain("start_failed");
+    expect(log).not.toContain("database is locked");
+    expect(log).toContain("start_refused");
+    expect(log.match(/daemon_starting/g)?.length).toBe(1);
+  } finally {
+    p1.kill("SIGTERM");
+    p2.kill("SIGTERM");
+    await Promise.all([p1.exited, p2.exited]);
+  }
+}, 20_000);
+
+test("startAndWait joins an already-locked startup without spawning a second process", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const acquired = await tryAcquireStartLock(paths.dataDir, { socketPath: paths.socket });
+  expect(acquired.acquired).toBe(true);
+  let spawns = 0;
+  let up = false;
+  try {
+    setTimeout(() => {
+      up = true;
+    }, 30);
+    const res = await startAndWait(paths, "/fake/cycle", 5_000, {
+      spawn: () => {
+        spawns++;
+        return { exited: () => false, pid: 999_999 };
+      },
+      listening: async () => up,
+      pollMs: 10,
+    });
+    expect(res.listening).toBe(true);
+    expect(spawns).toBe(0);
+  } finally {
+    if (acquired.acquired) acquired.lock.release();
+  }
+});
+
+test("a stale daemon.lock from a dead pid does not block starting a new daemon", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  await mkdir(paths.dataDir, { recursive: true });
+  await writeFile(startLockPath(paths.dataDir), "99999999\n");
+  const running = await serve(paths);
+  try {
+    expect(existsSync(startLockPath(paths.dataDir))).toBe(false);
+    expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("start_lock_reclaimed");
+    expect(log).toContain("holderPid=99999999");
+  } finally {
+    await running.close();
+  }
+  expect(existsSync(startLockPath(paths.dataDir))).toBe(false);
+});
+
+test("a stale daemon.lock holding a live unrelated pid past the startup budget is reclaimed so the daemon starts", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  await mkdir(paths.dataDir, { recursive: true });
+  const lockFile = startLockPath(paths.dataDir);
+  const liveUnrelatedPid = process.ppid > 0 ? process.ppid : 1;
+  await writeFile(lockFile, `${liveUnrelatedPid}\n`);
+  const oldTime = new Date(Date.now() - 60_000);
+  await utimes(lockFile, oldTime, oldTime);
+
+  const running = await serve(paths);
+  try {
+    expect(await isListening(paths.socket)).toBe(true);
+    expect(existsSync(lockFile)).toBe(false);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("start_lock_reclaimed");
+    expect(log).toContain(`holderPid=${liveUnrelatedPid}`);
+    expect(log).toContain("reason=startup_timeout");
+  } finally {
+    await running.close();
+  }
+});
+
+test("a fresh daemon.lock holding a live pid refuses start with holderPid and lockAgeMs logged", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  await mkdir(paths.dataDir, { recursive: true });
+  const livePid = process.ppid > 0 ? process.ppid : 1;
+  await writeFile(startLockPath(paths.dataDir), `${livePid}\n`);
+
+  await expect(serve(paths)).rejects.toBeInstanceOf(AlreadyRunningError);
+  const log = await readFile(paths.log, "utf8");
+  expect(log).toContain("start_refused");
+  expect(log).toContain(`holderPid=${livePid}`);
+  expect(log).toMatch(/lockAgeMs=\d+/);
+});
+
+test("a second cycle serve while a daemon is already running prints already listening and exits 3", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const main = join(import.meta.dir, "..", "src", "main.ts");
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir };
+  const running = await serve(paths);
+  try {
+    const second = Bun.spawn(
+      ["bun", main, "serve", "--data-dir", paths.dataDir, "--socket", paths.socket],
+      { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    );
+    const [code, errText] = await Promise.all([second.exited, new Response(second.stderr).text()]);
+    expect(code).toBe(3);
+    expect(errText).toContain("already listening");
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("start_refused");
+  } finally {
+    await running.close();
+  }
+}, 15_000);
+
+test("daemon startup retries when cycle.db is temporarily locked and succeeds once released", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  CycleDb.open(paths.dataDir).close();
+  const holder = new Database(dbPath(paths.dataDir));
+  holder.exec(
+    "BEGIN EXCLUSIVE; INSERT INTO kv_state (namespace, key, value_json, revision) VALUES ('_test', 'lock', '1', 1);",
+  );
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    holder.exec("ROLLBACK");
+    holder.close();
+  };
+  const timer = setTimeout(release, 60);
+  let running: Awaited<ReturnType<typeof serve>> | undefined;
+  try {
+    running = await serve(paths, { dbOpen: { timeoutMs: 1_000, backoffMs: 15 } });
+    expect(await isListening(paths.socket)).toBe(true);
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("db_open_recovered");
+    expect(log).not.toContain("start_failed");
+  } finally {
+    clearTimeout(timer);
+    release();
+    await running?.close();
+  }
+});
+
+test("daemon startup fails with reason and elapsed time logged when cycle.db stays locked past the limit", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  CycleDb.open(paths.dataDir).close();
+  const holder = new Database(dbPath(paths.dataDir));
+  holder.exec(
+    "BEGIN EXCLUSIVE; INSERT INTO kv_state (namespace, key, value_json, revision) VALUES ('_test', 'lock', '1', 1);",
+  );
+  try {
+    await expect(serve(paths, { dbOpen: { timeoutMs: 120, backoffMs: 15 } })).rejects.toThrow(
+      /database is locked/i,
+    );
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("db_open_locked_timeout");
+    expect(log).toContain('reason="database is locked"');
+    expect(log).toMatch(/elapsedMs=\d+/);
+    expect(log).toContain("timeoutMs=120");
+    expect(log).toContain("start_failed");
+  } finally {
+    holder.exec("ROLLBACK");
+    holder.close();
+  }
+});
+
+test("cleanStaleSocket removes a dead unix socket without touching a live one", async () => {
+  const sock = join(dir, "stale.sock");
+  Bun.spawnSync([
+    process.execPath,
+    "-e",
+    'Bun.listen({ unix: process.argv[1], socket: { data() {}, open() {}, close() {}, error() {} } }); process.kill(process.pid, "SIGKILL");',
+    sock,
+  ]);
+  expect(existsSync(sock)).toBe(true);
+  expect(await isListening(sock)).toBe(false);
+  expect(await cleanStaleSocket(sock)).toBe(true);
+  expect(existsSync(sock)).toBe(false);
+
+  const live = Bun.listen({
+    unix: sock,
+    socket: { data() {}, open() {}, close() {}, error() {} },
+  });
+  try {
+    expect(await cleanStaleSocket(sock)).toBe(false);
+    expect(await isListening(sock)).toBe(true);
+  } finally {
+    live.stop(true);
+    await rm(sock, { force: true });
+  }
+});
+
+test("a version marked bad in daemon-update.json is never retried until a newer version or manual clear", async () => {
+  const installDir = await installed(OLD);
+  const stateFile = join(dir, "data", "daemon-update.json");
+
+  // Pending in memory before being marked bad must also be skipped by tryApply.
+  const c200 = channel(manifestFor(NEW, { version: "0.3.200" }), NEW);
+  const first = updater(installDir, c200.baseUrl, { stateFile });
+  expect(await first.update.check()).toEqual({ updates: "on", pending: { version: "0.3.200" } });
+  await recordBad(stateFile, "0.3.200");
+  expect(await first.update.tryApply()).toBe(false);
+  expect(first.applied).toEqual([]);
+  expect(first.update.state).toEqual({ updates: "on", skipped: "failed_before" });
+  expect(existsSync(stagedDir(installDir))).toBe(false);
+
+  // Repeated checks against the same bad version never download or stage it again.
+  const c200Again = channel(manifestFor(NEW, { version: "0.3.200" }), NEW);
+  const second = updater(installDir, c200Again.baseUrl, { stateFile });
+  expect(await second.update.check()).toEqual({ updates: "on", skipped: "failed_before" });
+  expect(await second.update.check()).toEqual({ updates: "on", skipped: "failed_before" });
+  expect(await second.update.tryApply()).toBe(false);
+  expect(c200Again.asked.some((n) => n.startsWith("daemon-blob-"))).toBe(false);
+  expect(second.applied).toEqual([]);
+
+  // A newer version is accepted even though 0.3.200 is marked bad.
+  const v201 = { ...NEW, cycle: "daemon v201" };
+  const c201 = channel(manifestFor(v201, { version: "0.3.201" }), v201);
+  const third = updater(installDir, c201.baseUrl, { stateFile });
+  expect(await third.update.check()).toEqual({ updates: "on", pending: { version: "0.3.201" } });
+  expect(await third.update.tryApply()).toBe(true);
+  expect(third.applied).toEqual(["0.3.201"]);
+
+  // Manual intervention (clearing daemon-update.json) allows 0.3.200 to be taken again.
+  await rm(stateFile, { force: true });
+  await rm(stagedDir(installDir), { recursive: true, force: true });
+  await rm(`${stagedDir(installDir)}.json`, { force: true });
+  const c200Manual = channel(manifestFor(NEW, { version: "0.3.200" }), NEW);
+  const fourth = updater(installDir, c200Manual.baseUrl, { stateFile });
+  expect(await fourth.update.check()).toEqual({ updates: "on", pending: { version: "0.3.200" } });
+  expect(await fourth.update.tryApply()).toBe(true);
+  expect(fourth.applied).toEqual(["0.3.200"]);
+});
+
+test("failed switch rolls back, logs reason, cleans stale socket, marks bad, and already-connected client reconnects", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const stateFile = join(paths.dataDir, "daemon-update.json");
+  const installDir = join(dir, "daemon", "bin");
+  const main = join(import.meta.dir, "..", "src", "main.ts");
+  await mkdir(installDir, { recursive: true });
+  await writeFile(
+    join(installDir, "cycle"),
+    `#!/bin/sh\nexec "${process.execPath}" "${main}" "$@"\n`,
+  );
+  await chmod(join(installDir, "cycle"), 0o755);
+
+  // Stage a broken version that leaves a stale daemon.sock behind (SIGKILL) and never serves.
+  const broken = join(dir, "broken");
+  await mkdir(broken, { recursive: true });
+  await writeFile(
+    join(broken, "cycle"),
+    `#!/bin/sh\nexec "${process.execPath}" -e 'const i = process.argv.indexOf("--socket"); const s = process.argv[i + 1]; if (s) { Bun.listen({ unix: s, socket: { data() {}, open() {}, close() {}, error() {} } }); process.kill(process.pid, "SIGKILL"); } process.exit(1);' -- "$@"\n`,
+  );
+  await chmod(join(broken, "cycle"), 0o755);
+  await putStaged(installDir, broken, "0.3.1227");
+
+  const running = await serve(paths);
+  const states: ConnectionState[] = [];
+  const client = new CycleClient({
+    connect: () => connectUnix(paths.socket),
+    backoff: { first: 25, max: 100 },
+    events: { connection: (s) => states.push(s) },
+  });
+  let rolledBackPid: number | undefined;
+  try {
+    await client.start();
+    expect(client.state).toBe("connected");
+    expect(await client.listSessions()).toEqual([]);
+
+    let doneCalled = false;
+    const outcome = await applySwitch({
+      paths,
+      installDir,
+      stateFile,
+      fromVersion: "0.3.1223",
+      staged: { version: "0.3.1227" },
+      close: async (beforeRelease) => {
+        await running.close();
+        await beforeRelease?.();
+      },
+      log: running.log,
+      startTimeoutMs: 5_000,
+      rollbackTimeoutMs: 10_000,
+      onDone: () => {
+        doneCalled = true;
+      },
+    });
+    expect(doneCalled).toBe(true);
+    expect(outcome.outcome).toBe("rolled_back");
+    expect(outcome.reason).toBeTruthy();
+
+    // Rolled-back daemon is listening and recorded the bad version.
+    expect(await isListening(paths.socket)).toBe(true);
+    expect(await readBad(stateFile)).toContain("0.3.1227");
+    const pidText = await readFile(join(paths.dataDir, "daemon.pid"), "utf8").catch(() => "");
+    rolledBackPid = Number(pidText.trim()) || undefined;
+    expect(rolledBackPid).toBeGreaterThan(0);
+
+    // Log explains the rollback reason.
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("self_update_rolled_back");
+    expect(log).toContain("from=0.3.1223");
+    expect(log).toContain("to=0.3.1227");
+    expect(log).toMatch(/reason=/);
+
+    // Already-connected client reconnects automatically without restarting.
+    await until(() => states.includes("reconnecting"), "client to notice disconnect", 5_000);
+    await until(
+      () => client.state === "connected",
+      "client to reconnect to rolled-back daemon",
+      10_000,
+    );
+    const transitions = states.filter((s, i) => s !== states[i - 1]);
+    expect(transitions).toEqual(["connecting", "connected", "reconnecting", "connected"]);
+    expect(await client.listSessions()).toEqual([]);
+  } finally {
+    await client.close();
+    await running.close().catch(() => {});
+    if (rolledBackPid && rolledBackPid !== process.pid) {
+      try {
+        process.kill(rolledBackPid, "SIGTERM");
+      } catch {}
+    }
+  }
+}, 20_000);

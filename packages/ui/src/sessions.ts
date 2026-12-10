@@ -76,6 +76,7 @@ export type Workspace = {
   cwd: string;
   name: string;
   sessions: SessionSummary[];
+  loopSessions: SessionSummary[];
   counts: Counts;
 };
 
@@ -103,7 +104,13 @@ export const workspacesOf = (
 ): Workspace[] => {
   const byKey = new Map<
     string,
-    { locationId: string; cwd: string; sessions: SessionSummary[]; latest: SessionSummary }
+    {
+      locationId: string;
+      cwd: string;
+      sessions: SessionSummary[];
+      loopSessions: SessionSummary[];
+      latest: SessionSummary;
+    }
   >();
   for (const session of sessions.toSorted(newest)) {
     if (session.archived && !showArchived) continue;
@@ -115,9 +122,12 @@ export const workspacesOf = (
         locationId: session.locationId,
         cwd: folderOf(session),
         sessions: loop ? [] : [session],
+        loopSessions: loop ? [session] : [],
         latest: session,
       });
-    } else if (!loop) {
+    } else if (loop) {
+      existing.loopSessions.push(session);
+    } else {
       existing.sessions.push(session);
     }
   }
@@ -126,6 +136,7 @@ export const workspacesOf = (
     locationId: item.locationId,
     cwd: item.cwd,
     sessions: item.sessions,
+    loopSessions: item.loopSessions,
     latest: item.latest,
   }));
   const names = namesOf(known, locations);
@@ -146,6 +157,7 @@ export const workspacesOf = (
         locationId: w.locationId,
         cwd: w.cwd,
         sessions: w.sessions,
+        loopSessions: w.loopSessions,
         name: names.get(w.key) ?? "",
         counts,
         latest: w.latest,

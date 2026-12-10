@@ -884,6 +884,29 @@ describe("CYC-648 loop_ticket_written analytics", () => {
     ).toBe(false);
     expect(sent).toHaveLength(4);
   });
+
+  test("CYC-661 loop_ticket_conflict_resolved accepts overwrite|discard only and rejects free text", () => {
+    expect(isUiEvent("loop_ticket_conflict_resolved")).toBe(true);
+    const { analytics, sent } = make();
+    for (const choice of ["overwrite", "discard"] as const) {
+      analytics.track("loop_ticket_conflict_resolved", { choice });
+    }
+    expect(sent).toHaveLength(2);
+    expect(sent.map((e) => e.properties.choice)).toEqual(["overwrite", "discard"]);
+
+    expect(
+      analytics.trackUnchecked("loop_ticket_conflict_resolved", {
+        choice: "overwrite",
+        title: "Secret title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_conflict_resolved", {
+        choice: "merge",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(2);
+  });
 });
 
 describe("CYC-656 loop_steps_edited and loop_steps_saved analytics", () => {
@@ -1066,6 +1089,42 @@ describe("CYC-654 confirm-and-schedule analytics", () => {
         }),
       ).toBe(false);
     }
+    expect(sent).toHaveLength(4);
+  });
+});
+
+describe("CYC-651 session_tree_clicked analytics", () => {
+  test("accepts fixed target enum as a UI event and drops free text or extra fields", () => {
+    expect(isUiEvent("session_tree_clicked")).toBe(true);
+    const { analytics, sent } = make();
+    for (const target of ["project_chat", "ticket_chat", "run_records", "other"] as const) {
+      analytics.track("session_tree_clicked", { target });
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent.map((m) => m.properties.target)).toEqual([
+      "project_chat",
+      "ticket_chat",
+      "run_records",
+      "other",
+    ]);
+
+    expect(
+      analytics.trackUnchecked("session_tree_clicked", {
+        target: "project_chat",
+        title: "Secret session title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_tree_clicked", {
+        target: "ticket_chat",
+        ticket: "CYC-651",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("session_tree_clicked", {
+        target: "backlog",
+      }),
+    ).toBe(false);
     expect(sent).toHaveLength(4);
   });
 });
