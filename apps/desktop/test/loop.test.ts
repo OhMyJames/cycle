@@ -3196,7 +3196,7 @@ describe("openProjectChat", () => {
     });
   });
 
-  test("returns typed failure reasons for no_agent, needs_model, no_server, offline, no_folder, auth_required, refused, and failed", async () => {
+  test("returns typed failure reasons for no_agent, needs_model, no_server, offline, agents_unavailable, no_folder, auth_required, refused, and failed", async () => {
     // invalid project key
     const invalid = setup();
     expect(await openProjectChat(signedInLoop(), invalid.deps, "bad key!", invalid.track)).toEqual({
@@ -3224,8 +3224,8 @@ describe("openProjectChat", () => {
       reason: "offline",
     });
 
-    // offline (local daemon agents() throws)
-    const off2 = setup(
+    // agents_unavailable (local daemon agents() throws)
+    const agentsDown = setup(
       {},
       {
         agents: async () => {
@@ -3233,10 +3233,12 @@ describe("openProjectChat", () => {
         },
       },
     );
-    expect(await openProjectChat(signedInLoop(), off2.deps, "CYC", off2.track)).toEqual({
-      kind: "failed",
-      reason: "offline",
-    });
+    expect(await openProjectChat(signedInLoop(), agentsDown.deps, "CYC", agentsDown.track)).toEqual(
+      {
+        kind: "failed",
+        reason: "agents_unavailable",
+      },
+    );
 
     // no_agent (none available or preferred unavailable)
     const noAg = setup({}, { agents: async () => [{ id: "codex", available: false }] });
@@ -3306,6 +3308,9 @@ describe("openProjectChat", () => {
     ]);
     expect(off1.events).toEqual([
       ["loop_project_chat_opened", { result: "offline", agent: "other", picked: false }],
+    ]);
+    expect(agentsDown.events).toEqual([
+      ["loop_project_chat_opened", { result: "agents_unavailable", agent: "other", picked: false }],
     ]);
   });
 

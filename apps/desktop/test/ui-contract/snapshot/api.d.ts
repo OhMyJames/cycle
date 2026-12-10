@@ -1308,7 +1308,7 @@ export type LoopChatResult = {
     sessionId?: string;
     locationId?: string;
 };
-export type LoopProjectChatFailure = "no_agent" | "needs_model" | "no_server" | "offline" | "refused" | "failed" | "no_folder" | "auth_required";
+export type LoopProjectChatFailure = "no_agent" | "needs_model" | "no_server" | "offline" | "agents_unavailable" | "refused" | "failed" | "no_folder" | "auth_required";
 export type LoopProjectChatResult = {
     kind: "started";
     locationId: string;
