@@ -97,7 +97,7 @@ class ApproveFakeTracker implements ApiTracker {
   async get(number: number): Promise<Issue> {
     const row = this.issues.get(number);
     if (!row) throw new Error("not found 404");
-    return toIssue(row, "CYC");
+    return toIssue(row, "infra.CYC");
   }
 
   async listComments() {
@@ -240,6 +240,7 @@ let seq = 0;
 let tracker: ApproveFakeTracker;
 let docsPort: FakeTicketDocumentsPort;
 let store: SqliteStore;
+let logs: string[];
 let handler: LoopApiHandler;
 
 beforeEach(() => {
@@ -250,11 +251,12 @@ beforeEach(() => {
   tracker = new ApproveFakeTracker();
   docsPort = new FakeTicketDocumentsPort();
   store = SqliteStore.open(stateDir, now);
+  logs = [];
   handler = new LoopApiHandler({
     version: "test",
     startedAt: now(),
     now,
-    log: () => {},
+    log: (line) => logs.push(line),
     ticketDocuments: docsPort,
     projects: [
       {
@@ -297,21 +299,27 @@ const act = (verb: string, keys: string[], over: Record<string, unknown> = {}) =
 describe("CYC-654 n2: approve readiness check, atomic document pinning, release and card data", () => {
   test("pins all linked documents at current version, moves to Todo and sets auto in one step", async () => {
     tracker.seed(10, { labelIds: [12] });
-    docsPort.linkDoc("infra.CYC", "CYC-10", "doc-spec", "tickets/CYC-10/spec.md", 2);
-    docsPort.linkDoc("infra.CYC", "CYC-10", "doc-design", "tickets/CYC-10/design.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-10", "doc-spec", "tickets/infra.CYC-10/spec.md", 2);
+    docsPort.linkDoc(
+      "infra.CYC",
+      "infra.CYC-10",
+      "doc-design",
+      "tickets/infra.CYC-10/design.md",
+      1,
+    );
 
     const res = LoopTicketsActResultSchema.parse(await approve(["CYC-10"]));
     expect(res.results).toEqual([{ key: "CYC-10", status: "ok" }]);
     expect(tracker.issues.get(10)).toMatchObject({ columnId: 2, labelIds: [11] });
 
-    const pins = await docsPort.listTicketDocumentPins("infra.CYC", "CYC-10");
+    const pins = await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-10");
     expect(pins.map((p) => [p.documentId, p.pinnedVersion, p.updatedAfterPin])).toEqual([
       ["doc-spec", 2, false],
       ["doc-design", 1, false],
     ]);
     expect(docsPort.listCalls).toEqual([]);
     expect(docsPort.pinCalls).toEqual([
-      { projectKey: "infra.CYC", ticketKey: "CYC-10", pins: undefined },
+      { projectKey: "infra.CYC", ticketKey: "infra.CYC-10", pins: undefined },
     ]);
   });
 
@@ -342,13 +350,13 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
 
   test("rejects tickets missing priority or acceptance criteria, naming what is missing, without writing or pinning", async () => {
     tracker.seed(11, { priority: null });
-    docsPort.linkDoc("infra.CYC", "CYC-11", "doc-11", "tickets/CYC-11/spec.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-11", "doc-11", "tickets/infra.CYC-11/spec.md", 1);
 
     tracker.seed(12, { description: "## 背景\n只有背景没有标准\n" });
-    docsPort.linkDoc("infra.CYC", "CYC-12", "doc-12", "tickets/CYC-12/spec.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-12", "doc-12", "tickets/infra.CYC-12/spec.md", 1);
 
     tracker.seed(13, { priority: null, description: "空壳工单" });
-    docsPort.linkDoc("infra.CYC", "CYC-13", "doc-13", "tickets/CYC-13/spec.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-13", "doc-13", "tickets/infra.CYC-13/spec.md", 1);
 
     const res = LoopTicketsActResultSchema.parse(await approve(["CYC-11", "CYC-12", "CYC-13"]));
     expect(res.results[0]).toMatchObject({
@@ -378,7 +386,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
     expect(tracker.writes).toEqual([]);
     for (const n of [11, 12, 13]) {
       expect(tracker.issues.get(n)?.columnId).toBe(1);
-      expect(await docsPort.listTicketDocumentPins("infra.CYC", `CYC-${n}`)).toEqual([]);
+      expect(await docsPort.listTicketDocumentPins("infra.CYC", `infra.CYC-${n}`)).toEqual([]);
     }
   });
 
@@ -387,13 +395,13 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
     const res = LoopTicketsActResultSchema.parse(await approve(["CYC-14"]));
     expect(res.results).toEqual([{ key: "CYC-14", status: "ok" }]);
     expect(tracker.issues.get(14)).toMatchObject({ columnId: 2, labelIds: [11] });
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-14")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-14")).toEqual([]);
   });
 
   test("atomicity: if pinning fails, nothing moves and no half-pinned state remains", async () => {
     tracker.seed(20);
-    docsPort.linkDoc("infra.CYC", "CYC-20", "doc-a", "tickets/CYC-20/a.md", 1);
-    docsPort.linkDoc("infra.CYC", "CYC-20", "doc-b", "tickets/CYC-20/b.md", 2);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-20", "doc-a", "tickets/infra.CYC-20/a.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-20", "doc-b", "tickets/infra.CYC-20/b.md", 2);
 
     docsPort.failPinWith = new Error("gateway documents unavailable");
     const directFailed = LoopTicketsActResultSchema.parse(await approve(["CYC-20"]));
@@ -421,12 +429,12 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
     ]);
     expect(tracker.writes).toEqual([]);
     expect(tracker.issues.get(20)?.columnId).toBe(1);
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-20")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-20")).toEqual([]);
   });
 
   test("atomicity: if move or label write fails after pinning, pins and labels roll back with original reason", async () => {
     tracker.seed(21, { labelIds: [12] });
-    docsPort.linkDoc("infra.CYC", "CYC-21", "doc-a", "tickets/CYC-21/a.md", 3);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-21", "doc-a", "tickets/infra.CYC-21/a.md", 3);
     tracker.failMoveWith = new Error("tracker move failed 503");
 
     const moveFailed = LoopTicketsActResultSchema.parse(await approve(["CYC-21"]));
@@ -439,7 +447,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
       },
     ]);
     expect(tracker.issues.get(21)).toMatchObject({ columnId: 1, labelIds: [12] });
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-21")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-21")).toEqual([]);
 
     tracker.failMoveWith = null;
     tracker.failLabelsWith = new Error("tracker labels forbidden 403");
@@ -453,19 +461,19 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
       },
     ]);
     expect(tracker.issues.get(21)).toMatchObject({ columnId: 1, labelIds: [12] });
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-21")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-21")).toEqual([]);
   });
 
   test("to_backlog releases pins and re-approving pins the then-latest versions", async () => {
     tracker.seed(30);
-    docsPort.linkDoc("infra.CYC", "CYC-30", "doc-a", "tickets/CYC-30/a.md", 1);
-    docsPort.linkDoc("infra.CYC", "CYC-30", "doc-b", "tickets/CYC-30/b.md", 2);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-30", "doc-a", "tickets/infra.CYC-30/a.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-30", "doc-b", "tickets/infra.CYC-30/b.md", 2);
 
     expect(LoopTicketsActResultSchema.parse(await approve(["CYC-30"])).results).toEqual([
       { key: "CYC-30", status: "ok" },
     ]);
     expect(
-      (await docsPort.listTicketDocumentPins("infra.CYC", "CYC-30")).map((p) => [
+      (await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-30")).map((p) => [
         p.documentId,
         p.pinnedVersion,
       ]),
@@ -474,7 +482,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
       ["doc-b", 2],
     ]);
 
-    docsPort.bumpDocVersion("infra.CYC", "CYC-30", "doc-a", 3);
+    docsPort.bumpDocVersion("infra.CYC", "infra.CYC-30", "doc-a", 3);
 
     const boardUpdated = LoopBoardSchema.parse(
       await handler.call(LOOP_BOARD_GET, { project: "infra.CYC" }),
@@ -498,14 +506,14 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
     const movedBack = LoopTicketsActResultSchema.parse(await act("to_backlog", ["CYC-30"]));
     expect(movedBack.results).toEqual([{ key: "CYC-30", status: "ok" }]);
     expect(tracker.issues.get(30)).toMatchObject({ columnId: 1, labelIds: [] });
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-30")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-30")).toEqual([]);
 
-    docsPort.bumpDocVersion("infra.CYC", "CYC-30", "doc-b", 4);
+    docsPort.bumpDocVersion("infra.CYC", "infra.CYC-30", "doc-b", 4);
     expect(LoopTicketsActResultSchema.parse(await approve(["CYC-30"])).results).toEqual([
       { key: "CYC-30", status: "ok" },
     ]);
     expect(
-      (await docsPort.listTicketDocumentPins("infra.CYC", "CYC-30")).map((p) => [
+      (await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-30")).map((p) => [
         p.documentId,
         p.pinnedVersion,
         p.updatedAfterPin,
@@ -518,17 +526,19 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
 
   test("return verb on a backlog ticket also releases any leftover pins", async () => {
     tracker.seed(31, { labelIds: [12] });
-    docsPort.linkDoc("infra.CYC", "CYC-31", "doc-a", "tickets/CYC-31/a.md", 1);
-    await docsPort.pinTicketDocuments("infra.CYC", "CYC-31", [{ documentId: "doc-a", version: 1 }]);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-31", "doc-a", "tickets/infra.CYC-31/a.md", 1);
+    await docsPort.pinTicketDocuments("infra.CYC", "infra.CYC-31", [
+      { documentId: "doc-a", version: 1 },
+    ]);
 
     const res = LoopTicketsActResultSchema.parse(await act("return", ["CYC-31"]));
     expect(res.results).toEqual([{ key: "CYC-31", status: "ok" }]);
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-31")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-31")).toEqual([]);
   });
 
   test("to_backlog rolls back move and labels if pin release fails, and keeps pins if move fails", async () => {
     tracker.seed(32);
-    docsPort.linkDoc("infra.CYC", "CYC-32", "doc-a", "tickets/CYC-32/a.md", 2);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-32", "doc-a", "tickets/infra.CYC-32/a.md", 2);
     expect(LoopTicketsActResultSchema.parse(await approve(["CYC-32"])).results).toEqual([
       { key: "CYC-32", status: "ok" },
     ]);
@@ -544,7 +554,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
       },
     ]);
     expect(tracker.issues.get(32)).toMatchObject({ columnId: 2, labelIds: [11] });
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-32")).toHaveLength(1);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-32")).toHaveLength(1);
 
     tracker.failMoveWith = null;
     docsPort.failReleaseWith = new Error("gateway release unavailable");
@@ -558,7 +568,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
       },
     ]);
     expect(tracker.issues.get(32)).toMatchObject({ columnId: 2, labelIds: [11] });
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-32")).toHaveLength(1);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-32")).toHaveLength(1);
   });
 
   test("board card and ticket detail expose linked docs, priority, criteriaCount, readiness, and docUpdatedAfterPin", async () => {
@@ -571,7 +581,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
       priority: null,
       description: "没有验收标准",
     });
-    docsPort.linkDoc("infra.CYC", "CYC-40", "doc-40", "tickets/CYC-40/plan.md", 2);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-40", "doc-40", "tickets/infra.CYC-40/plan.md", 2);
 
     const board = LoopBoardSchema.parse(
       await handler.call(LOOP_BOARD_GET, { project: "infra.CYC" }),
@@ -590,7 +600,7 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
     expect(c40?.documents).toHaveLength(1);
     expect(c40?.documents?.[0]).toMatchObject({
       id: "doc-40",
-      path: "tickets/CYC-40/plan.md",
+      path: "tickets/infra.CYC-40/plan.md",
       latestVersion: 2,
       pinnedVersion: null,
       updatedAfterPin: false,
@@ -621,12 +631,70 @@ describe("CYC-654 n2: approve readiness check, atomic document pinning, release 
 
   test("approve remains desktop-only and confirmed-only", async () => {
     tracker.seed(50);
-    docsPort.linkDoc("infra.CYC", "CYC-50", "doc-50", "tickets/CYC-50/spec.md", 1);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-50", "doc-50", "tickets/infra.CYC-50/spec.md", 1);
 
     await expect(approve(["CYC-50"], { actorKind: "operator" })).rejects.toThrow(ApiError);
     await expect(approve(["CYC-50"], { confirmed: false })).rejects.toThrow(ApiError);
     expect(tracker.writes).toEqual([]);
-    expect(await docsPort.listTicketDocumentPins("infra.CYC", "CYC-50")).toEqual([]);
+    expect(await docsPort.listTicketDocumentPins("infra.CYC", "infra.CYC-50")).toEqual([]);
+  });
+
+  test("unfetched backlog cards beyond eligibility budget leave readiness and criteriaCount undefined when listing omits description", async () => {
+    tracker.omitDescriptionInList = true;
+    for (let i = 1; i <= 45; i++) {
+      tracker.seed(100 + i, {
+        priority: "high",
+        description: "## 验收标准\n1. 可验证\n",
+      });
+    }
+
+    const board = LoopBoardSchema.parse(
+      await handler.call(LOOP_BOARD_GET, { project: "infra.CYC" }),
+    );
+    const backlogCards = board.columns[0]?.cards ?? [];
+    expect(backlogCards).toHaveLength(45);
+
+    const fetched = backlogCards.find((c) => c.key === "CYC-101");
+    expect(fetched?.criteriaCount).toBe(1);
+    expect(fetched?.readiness).toEqual({ ok: true, missing: [] });
+
+    const unfetched = backlogCards.find((c) => c.key === "CYC-145");
+    expect(unfetched?.criteriaCount).toBeUndefined();
+    expect(unfetched?.readiness).toBeUndefined();
+  });
+
+  test("logs enum-only failure reason when return pin release or rollback fails", async () => {
+    tracker.seed(61, { labelIds: [12] });
+    docsPort.linkDoc("infra.CYC", "infra.CYC-61", "doc-61", "tickets/infra.CYC-61/spec.md", 1);
+    docsPort.failReleaseWith = new Error("gateway 503 secret-details");
+
+    const returned = LoopTicketsActResultSchema.parse(await act("return", ["CYC-61"]));
+    expect(returned.results).toEqual([{ key: "CYC-61", status: "ok" }]);
+    expect(
+      logs.some(
+        (line) =>
+          line.includes("return") && line.includes("offline") && !line.includes("secret-details"),
+      ),
+    ).toBe(true);
+
+    logs = [];
+    tracker.seed(62);
+    docsPort.linkDoc("infra.CYC", "infra.CYC-62", "doc-62", "tickets/infra.CYC-62/spec.md", 1);
+    tracker.failMoveWith = new Error("tracker move 503");
+    docsPort.failReleaseWith = new Error("gateway 403 secret-rollback-details");
+
+    const moveFailed = LoopTicketsActResultSchema.parse(await approve(["CYC-62"]));
+    expect(moveFailed.results).toEqual([
+      { key: "CYC-62", status: "failed", reason: "offline", message: "tracker move 503" },
+    ]);
+    expect(
+      logs.some(
+        (line) =>
+          line.includes("rollback") &&
+          line.includes("forbidden") &&
+          !line.includes("secret-rollback-details"),
+      ),
+    ).toBe(true);
   });
 
   test("createGatewayTicketDocuments calls n1 HTTP pin endpoints and surfaces gateway errors", async () => {

@@ -204,6 +204,8 @@ const keyForms = (pk: string, rawKey: string): string[] => {
   const p = T.resolveProjectIssueKey(pk, rawKey);
   return p ? [...new Set([rawKey, p.fullKey, p.shortKey])] : [rawKey];
 };
+const docTicketKey = (pk: string, rawKey: string): string =>
+  T.resolveProjectIssueKey(pk, rawKey)?.fullKey ?? rawKey;
 const isActiveReview = (
   n: StoredNotice,
   latest: ReadonlyMap<string, number>,
@@ -705,7 +707,8 @@ export class LoopApiHandler {
         const auto = hasLabel(setup, issue, p.labels.auto);
         const graph = run ? graphs.get(run.key) : undefined;
         if (issue.parentId !== null) parentIds.add(issue.parentId);
-        const criteriaCount = acceptanceOf(issue.description).length;
+        const criteriaCount =
+          issue.description.trim() !== "" ? acceptanceOf(issue.description).length : undefined;
         const card: P.LoopCard = {
           key: issue.key,
           title: issue.title,
@@ -723,8 +726,9 @@ export class LoopApiHandler {
           chat: chatOf(col.stateType, role, auto),
           statusSince: issue.statusSince ?? null,
           agent: ticketAgents.get(issue.number) ?? null,
-          criteriaCount,
-          readiness: approveReadinessOf(issue.priority, criteriaCount),
+          ...(criteriaCount !== undefined
+            ? { criteriaCount, readiness: approveReadinessOf(issue.priority, criteriaCount) }
+            : {}),
         };
         if (pending && reasonJobs.length < 20) reasonJobs.push({ card, issue });
         cards.push(card);
@@ -754,16 +758,17 @@ export class LoopApiHandler {
     const docsPort = this.#docsPort(p);
     if (!docsPort || cards.length === 0) return;
     await T.mapLimit([...cards], 8, async (card) => {
+      const ticketKey = docTicketKey(p.projectKey, card.key);
       try {
         const [docs, pins] = await Promise.all([
-          docsPort.listTicketDocuments(p.projectKey, card.key),
-          docsPort.listTicketDocumentPins(p.projectKey, card.key),
+          docsPort.listTicketDocuments(p.projectKey, ticketKey),
+          docsPort.listTicketDocumentPins(p.projectKey, ticketKey),
         ]);
         card.documents = mergeTicketDocuments(docs, pins);
         card.docUpdatedAfterPin = pins.some((pin) => pin.updatedAfterPin);
       } catch (e) {
         this.#api.log(
-          `ticket documents read failed for ${p.projectKey} ${card.key}: ${e instanceof Error ? e.name : typeof e}`,
+          `ticket documents read failed for ${p.projectKey} ${ticketKey}: ${e instanceof Error ? e.name : typeof e}`,
         );
       }
     });
@@ -927,10 +932,11 @@ export class LoopApiHandler {
     let documentPins: P.LoopTicketDocumentPin[] | undefined;
     let docUpdatedAfterPin: boolean | undefined;
     if (docsPort) {
+      const ticketKey = docTicketKey(pk, issue.key);
       try {
         const [docs, pins] = await Promise.all([
-          docsPort.listTicketDocuments(pk, issue.key),
-          docsPort.listTicketDocumentPins(pk, issue.key),
+          docsPort.listTicketDocuments(pk, ticketKey),
+          docsPort.listTicketDocumentPins(pk, ticketKey),
         ]);
         documents = mergeTicketDocuments(docs, pins);
         documentPins = pins;
@@ -1684,6 +1690,7 @@ export class LoopApiHandler {
     const { project: p, setup, verb } = ctx;
     const parsed = T.resolveProjectIssueKey(p.projectKey, key);
     if (!parsed) return { key, status: "skipped", reason: "not_found" };
+    const ticketKey = parsed.fullKey;
     const pending = labelIdOf(setup, p.labels.pending);
     const auto = labelIdOf(setup, p.labels.auto);
     const skip = labelIdOf(setup, p.labels.skip);
@@ -1706,14 +1713,18 @@ export class LoopApiHandler {
       await moveWithLabels(p.tracker, issue, nextLabels, target.id);
       if (verb === "to_backlog" && docsPort) {
         try {
-          await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key);
+          await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey);
         } catch (e) {
           await moveWithLabels(
             p.tracker,
             issue,
             nextLabels === null ? null : issue.labelIds,
             issue.columnId,
-          ).catch(() => {});
+          ).catch((rollbackErr) => {
+            this.#api.log(
+              `ticket to_backlog rollback failed for ${p.projectKey} ${ticketKey}: ${failWord(rollbackErr)}`,
+            );
+          });
           const message = errorMessageOf(e);
           return { key, status: "failed", reason: "pin_failed", ...(message ? { message } : {}) };
         }
@@ -1759,13 +1770,17 @@ export class LoopApiHandler {
         try {
           const pinned = await docsPort.pinTicketDocuments(
             p.projectKey,
-            issue.key,
+            ticketKey,
             undefined,
             ctx.actor,
           );
           pinnedAny = pinned.length > 0;
         } catch (e) {
-          await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key).catch(() => {});
+          await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey).catch((rollbackErr) => {
+            this.#api.log(
+              `ticket approve pin_rollback failed for ${p.projectKey} ${ticketKey}: ${failWord(rollbackErr)}`,
+            );
+          });
           const message = errorMessageOf(e);
           return {
             key,
@@ -1779,7 +1794,11 @@ export class LoopApiHandler {
         await moveWithLabels(p.tracker, issue, nextLabels, (todo as Column).id);
       } catch (e) {
         if (pinnedAny && docsPort) {
-          await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key).catch(() => {});
+          await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey).catch((rollbackErr) => {
+            this.#api.log(
+              `ticket approve move_rollback failed for ${p.projectKey} ${ticketKey}: ${failWord(rollbackErr)}`,
+            );
+          });
         }
         const message = errorMessageOf(e);
         return { key, status: "failed", reason: failWord(e), ...(message ? { message } : {}) };
@@ -1789,7 +1808,11 @@ export class LoopApiHandler {
     }
     await moveWithLabels(p.tracker, issue, nextLabels, null);
     if (docsPort) {
-      await docsPort.releaseTicketDocumentPins(p.projectKey, issue.key).catch(() => {});
+      await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey).catch((releaseErr) => {
+        this.#api.log(
+          `ticket return pin_release failed for ${p.projectKey} ${ticketKey}: ${failWord(releaseErr)}`,
+        );
+      });
     }
     await this.#commentAction(ctx, issue, "退回", false);
     return { key, status: "ok" };
