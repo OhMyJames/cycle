@@ -5,9 +5,10 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { methods } from "@agentclientprotocol/sdk/experimental/v2";
+import { type ConnectionState, CycleClient, connectUnix } from "@cycle/client";
 import { blobName, daemonManifestName, daemonSignatureName } from "../src/channel.ts";
 import { pathsFor } from "../src/config.ts";
 import { dbPath } from "../src/data-dir.ts";
@@ -15,9 +16,12 @@ import { CycleDb } from "../src/db.ts";
 import { Daemon } from "../src/index.ts";
 import { RELEASE_KEYS, type ReleaseKeys, verifySignature } from "../src/release-keys.ts";
 import {
+  applySwitch,
+  cleanStaleSocket,
   forgetOld,
   oldDir,
   putStaged,
+  readBad,
   readStaged,
   recordBad,
   SelfUpdate,
@@ -776,3 +780,163 @@ test("daemon startup fails with reason and elapsed time logged when cycle.db sta
     holder.close();
   }
 });
+
+test("cleanStaleSocket removes a dead unix socket without touching a live one", async () => {
+  const sock = join(dir, "stale.sock");
+  Bun.spawnSync([
+    process.execPath,
+    "-e",
+    'Bun.listen({ unix: process.argv[1], socket: { data() {}, open() {}, close() {}, error() {} } }); process.kill(process.pid, "SIGKILL");',
+    sock,
+  ]);
+  expect(existsSync(sock)).toBe(true);
+  expect(await isListening(sock)).toBe(false);
+  expect(await cleanStaleSocket(sock)).toBe(true);
+  expect(existsSync(sock)).toBe(false);
+
+  const live = Bun.listen({
+    unix: sock,
+    socket: { data() {}, open() {}, close() {}, error() {} },
+  });
+  try {
+    expect(await cleanStaleSocket(sock)).toBe(false);
+    expect(await isListening(sock)).toBe(true);
+  } finally {
+    live.stop(true);
+    await rm(sock, { force: true });
+  }
+});
+
+test("a version marked bad in daemon-update.json is never retried until a newer version or manual clear", async () => {
+  const installDir = await installed(OLD);
+  const stateFile = join(dir, "data", "daemon-update.json");
+
+  // Pending in memory before being marked bad must also be skipped by tryApply.
+  const c200 = channel(manifestFor(NEW, { version: "0.3.200" }), NEW);
+  const first = updater(installDir, c200.baseUrl, { stateFile });
+  expect(await first.update.check()).toEqual({ updates: "on", pending: { version: "0.3.200" } });
+  await recordBad(stateFile, "0.3.200");
+  expect(await first.update.tryApply()).toBe(false);
+  expect(first.applied).toEqual([]);
+  expect(first.update.state).toEqual({ updates: "on", skipped: "failed_before" });
+  expect(existsSync(stagedDir(installDir))).toBe(false);
+
+  // Repeated checks against the same bad version never download or stage it again.
+  const c200Again = channel(manifestFor(NEW, { version: "0.3.200" }), NEW);
+  const second = updater(installDir, c200Again.baseUrl, { stateFile });
+  expect(await second.update.check()).toEqual({ updates: "on", skipped: "failed_before" });
+  expect(await second.update.check()).toEqual({ updates: "on", skipped: "failed_before" });
+  expect(await second.update.tryApply()).toBe(false);
+  expect(c200Again.asked.some((n) => n.startsWith("daemon-blob-"))).toBe(false);
+  expect(second.applied).toEqual([]);
+
+  // A newer version is accepted even though 0.3.200 is marked bad.
+  const v201 = { ...NEW, cycle: "daemon v201" };
+  const c201 = channel(manifestFor(v201, { version: "0.3.201" }), v201);
+  const third = updater(installDir, c201.baseUrl, { stateFile });
+  expect(await third.update.check()).toEqual({ updates: "on", pending: { version: "0.3.201" } });
+  expect(await third.update.tryApply()).toBe(true);
+  expect(third.applied).toEqual(["0.3.201"]);
+
+  // Manual intervention (clearing daemon-update.json) allows 0.3.200 to be taken again.
+  await rm(stateFile, { force: true });
+  await rm(stagedDir(installDir), { recursive: true, force: true });
+  await rm(`${stagedDir(installDir)}.json`, { force: true });
+  const c200Manual = channel(manifestFor(NEW, { version: "0.3.200" }), NEW);
+  const fourth = updater(installDir, c200Manual.baseUrl, { stateFile });
+  expect(await fourth.update.check()).toEqual({ updates: "on", pending: { version: "0.3.200" } });
+  expect(await fourth.update.tryApply()).toBe(true);
+  expect(fourth.applied).toEqual(["0.3.200"]);
+});
+
+test("failed switch rolls back, logs reason, cleans stale socket, marks bad, and already-connected client reconnects", async () => {
+  const paths = pathsFor(join(dir, "data"));
+  const stateFile = join(paths.dataDir, "daemon-update.json");
+  const installDir = join(dir, "daemon", "bin");
+  const main = join(import.meta.dir, "..", "src", "main.ts");
+  await mkdir(installDir, { recursive: true });
+  await writeFile(
+    join(installDir, "cycle"),
+    `#!/bin/sh\nexec "${process.execPath}" "${main}" "$@"\n`,
+  );
+  await chmod(join(installDir, "cycle"), 0o755);
+
+  // Stage a broken version that leaves a stale daemon.sock behind (SIGKILL) and never serves.
+  const broken = join(dir, "broken");
+  await mkdir(broken, { recursive: true });
+  await writeFile(
+    join(broken, "cycle"),
+    `#!/bin/sh\nexec "${process.execPath}" -e 'const i = process.argv.indexOf("--socket"); const s = process.argv[i + 1]; if (s) { Bun.listen({ unix: s, socket: { data() {}, open() {}, close() {}, error() {} } }); process.kill(process.pid, "SIGKILL"); } process.exit(1);' -- "$@"\n`,
+  );
+  await chmod(join(broken, "cycle"), 0o755);
+  await putStaged(installDir, broken, "0.3.1227");
+
+  const running = await serve(paths);
+  const states: ConnectionState[] = [];
+  const client = new CycleClient({
+    connect: () => connectUnix(paths.socket),
+    backoff: { first: 25, max: 100 },
+    events: { connection: (s) => states.push(s) },
+  });
+  let rolledBackPid: number | undefined;
+  try {
+    await client.start();
+    expect(client.state).toBe("connected");
+    expect(await client.listSessions()).toEqual([]);
+
+    let doneCalled = false;
+    const outcome = await applySwitch({
+      paths,
+      installDir,
+      stateFile,
+      fromVersion: "0.3.1223",
+      staged: { version: "0.3.1227" },
+      close: async (beforeRelease) => {
+        await running.close();
+        await beforeRelease?.();
+      },
+      log: running.log,
+      startTimeoutMs: 5_000,
+      rollbackTimeoutMs: 10_000,
+      onDone: () => {
+        doneCalled = true;
+      },
+    });
+    expect(doneCalled).toBe(true);
+    expect(outcome.outcome).toBe("rolled_back");
+    expect(outcome.reason).toBeTruthy();
+
+    // Rolled-back daemon is listening and recorded the bad version.
+    expect(await isListening(paths.socket)).toBe(true);
+    expect(await readBad(stateFile)).toContain("0.3.1227");
+    const pidText = await readFile(join(paths.dataDir, "daemon.pid"), "utf8").catch(() => "");
+    rolledBackPid = Number(pidText.trim()) || undefined;
+    expect(rolledBackPid).toBeGreaterThan(0);
+
+    // Log explains the rollback reason.
+    const log = await readFile(paths.log, "utf8");
+    expect(log).toContain("self_update_rolled_back");
+    expect(log).toContain("from=0.3.1223");
+    expect(log).toContain("to=0.3.1227");
+    expect(log).toMatch(/reason=/);
+
+    // Already-connected client reconnects automatically without restarting.
+    await until(() => states.includes("reconnecting"), "client to notice disconnect", 5_000);
+    await until(
+      () => client.state === "connected",
+      "client to reconnect to rolled-back daemon",
+      10_000,
+    );
+    const transitions = states.filter((s, i) => s !== states[i - 1]);
+    expect(transitions).toEqual(["connecting", "connected", "reconnecting", "connected"]);
+    expect(await client.listSessions()).toEqual([]);
+  } finally {
+    await client.close();
+    await running.close().catch(() => {});
+    if (rolledBackPid && rolledBackPid !== process.pid) {
+      try {
+        process.kill(rolledBackPid, "SIGTERM");
+      } catch {}
+    }
+  }
+}, 20_000);

@@ -210,29 +210,16 @@ const startServe = async (paths: cfg.Paths, options: ServeOptions = {}): Promise
 
   const switchTo = async (staged: su.Staged): Promise<void> => {
     if (closing) return;
-    const stateFile = join(paths.dataDir, "daemon-update.json");
-    let swapped = false;
-    await close(async () => {
-      await su.swapIn(installDir);
-      swapped = true;
+    await su.applySwitch({
+      paths,
+      installDir,
+      stateFile: join(paths.dataDir, "daemon-update.json"),
+      fromVersion: VERSION,
+      staged,
+      close,
+      log,
+      onDone: options.switched ?? (() => process.exit(0)),
     });
-    const [program, done] = [
-      join(installDir, "cycle"),
-      options.switched ?? (() => process.exit(0)),
-    ];
-    if (swapped) {
-      const started = await su.startAndWait(paths, program);
-      if (started.listening) return done();
-      started.kill();
-      await su
-        .swapBack(installDir)
-        .catch((e: unknown) => log.warn("self_update_swap_back_failed", { error: errorText(e) }));
-    } else {
-      await su.forgetStaged(installDir).catch(() => {});
-    }
-    await su.recordBad(stateFile, staged.version).catch(() => {});
-    await su.startAndWait(paths, program).catch(() => undefined);
-    done();
   };
 
   if (notUpdating === undefined) {

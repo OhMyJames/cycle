@@ -43,8 +43,15 @@ export const startDetached = (paths: Paths, command: string[] = selfCommand()) =
       env: process.env,
     };
     const child = Bun.spawn(argv, opts);
+    let done = false;
+    void child.exited.then(() => {
+      done = true;
+    });
     child.unref();
-    return { exited: () => child.exitCode !== null, pid: child.pid };
+    return {
+      exited: () => done || child.exitCode !== null || child.signalCode !== null,
+      pid: child.pid,
+    };
   } finally {
     fs.closeSync(fd);
   }

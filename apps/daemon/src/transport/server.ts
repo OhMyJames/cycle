@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { ndJsonStream, type Stream } from "@agentclientprotocol/sdk/experimental/v2";
@@ -154,7 +155,9 @@ export const listenUnix = async (opts: {
   return {
     close: () => {
       server.stop(true);
-      void rm(path, { force: true });
+      try {
+        rmSync(path, { force: true });
+      } catch {}
     },
   };
 };
