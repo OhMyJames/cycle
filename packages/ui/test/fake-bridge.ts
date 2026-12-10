@@ -33,6 +33,8 @@ import type {
   LoopRetryIntentsResult,
   LoopRunAnswer,
   LoopRunsAnswer,
+  LoopSaveTicketStepsInput,
+  LoopSaveTicketStepsResult,
   LoopStatsAnswer,
   LoopSurface,
   LoopTicketAnswer,
@@ -142,6 +144,13 @@ export const fakeBridge = (
           identifier: string,
           input: LoopUpdateTicketInput,
         ) => LoopUpdateTicketResult | Promise<LoopUpdateTicketResult>);
+    loopSaveTicketSteps?:
+      | LoopSaveTicketStepsResult
+      | ((
+          projectKey: string,
+          identifier: string,
+          input: LoopSaveTicketStepsInput,
+        ) => LoopSaveTicketStepsResult | Promise<LoopSaveTicketStepsResult>);
     /** What starting a conversation about a ticket comes to. Default: it started. */
     loopNotices?: Record<string, LoopNoticesAnswer>;
     loopDismissNotices?:
@@ -983,6 +992,17 @@ export const fakeBridge = (
         typeof options.loopUpdateTicket === "function"
           ? options.loopUpdateTicket(projectKey, identifier, input)
           : (options.loopUpdateTicket ?? { kind: "ok", identifier }),
+    ),
+    loopSaveTicketSteps: record(
+      "loopSaveTicketSteps",
+      async (
+        projectKey: string,
+        identifier: string,
+        input: LoopSaveTicketStepsInput,
+      ): Promise<LoopSaveTicketStepsResult> =>
+        typeof options.loopSaveTicketSteps === "function"
+          ? options.loopSaveTicketSteps(projectKey, identifier, input)
+          : (options.loopSaveTicketSteps ?? { kind: "ok", identifier, body: input.body }),
     ),
   };
   return {

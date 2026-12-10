@@ -816,3 +816,69 @@ describe("CYC-648 loop_ticket_written analytics", () => {
     expect(sent).toHaveLength(4);
   });
 });
+
+describe("CYC-656 loop_steps_edited and loop_steps_saved analytics", () => {
+  test("loop_steps_edited is a UI event with enum-only action and rejects free text", () => {
+    expect(isUiEvent("loop_steps_edited")).toBe(true);
+    const { analytics, sent } = make();
+    for (const action of ["add", "remove", "reorder"] as const) {
+      analytics.track("loop_steps_edited", { action });
+    }
+    expect(sent).toHaveLength(3);
+    expect(sent.map((m) => m.properties.action)).toEqual(["add", "remove", "reorder"]);
+
+    expect(analytics.trackUnchecked("loop_steps_edited", { action: "add", stepId: "step-1" })).toBe(
+      false,
+    );
+    expect(
+      analytics.trackUnchecked("loop_steps_edited", { action: "add", title: "Secret step" }),
+    ).toBe(false);
+    expect(analytics.trackUnchecked("loop_steps_edited", { action: "rename" })).toBe(false);
+    expect(sent).toHaveLength(3);
+  });
+
+  test("loop_steps_saved is a main-process event with enum-only result and boolean cleared", () => {
+    expect(isUiEvent("loop_steps_saved")).toBe(false);
+    const { analytics, sent } = make();
+    for (const result of [
+      "ok",
+      "invalid_graph",
+      "no_server",
+      "offline",
+      "forbidden",
+      "conflict",
+      "not_allowed",
+      "not_found",
+      "refused",
+      "unsupported",
+    ] as const) {
+      analytics.track("loop_steps_saved", { result, cleared: false });
+    }
+    analytics.track("loop_steps_saved", { result: "ok", cleared: true });
+    expect(sent).toHaveLength(11);
+    expect(sent[0]?.event).toBe("loop_steps_saved");
+    expect(sent[0]?.properties).toMatchObject({ result: "ok", cleared: false });
+
+    expect(
+      analytics.trackUnchecked("loop_steps_saved", {
+        result: "invalid_graph",
+        cleared: false,
+        reasons: ["cycle detected"],
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_steps_saved", {
+        result: "ok",
+        cleared: false,
+        identifier: "CYC-656",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_steps_saved", {
+        result: "cycle",
+        cleared: false,
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(11);
+  });
+});

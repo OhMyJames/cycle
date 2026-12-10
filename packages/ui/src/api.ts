@@ -1204,6 +1204,11 @@ export type AppApi = {
     identifier: string,
     input: LoopUpdateTicketInput,
   ): Promise<LoopUpdateTicketResult>;
+  loopSaveTicketSteps(
+    projectKey: string,
+    identifier: string,
+    input: LoopSaveTicketStepsInput,
+  ): Promise<LoopSaveTicketStepsResult>;
 };
 
 export type LoopProjectInfo = {
@@ -1398,6 +1403,28 @@ export type LoopUpdateTicketInput = {
 };
 export type LoopUpdateTicketResult =
   | { kind: "ok"; identifier: string; updatedAt?: string | null }
+  | { kind: "failed"; reason: LoopTicketWriteFailure };
+
+export type LoopStepSpec = {
+  id: string;
+  title: string;
+  goal: string;
+  dependsOn: string[];
+  verify: string[];
+  filesHint?: string[];
+  role?: LoopGraphNodeRole;
+};
+export type LoopSaveTicketStepsInput = {
+  steps: LoopStepSpec[];
+  body: string;
+  expectedUpdatedAt: string | null;
+  column: string;
+  stateType?: string;
+};
+export type LoopSaveTicketStepsFailure = LoopTicketWriteFailure | "invalid_graph";
+export type LoopSaveTicketStepsResult =
+  | { kind: "ok"; identifier: string; body: string; updatedAt?: string | null }
+  | { kind: "failed"; reason: "invalid_graph"; reasons: string[] }
   | { kind: "failed"; reason: LoopTicketWriteFailure };
 
 export type LoopNoticeKind =
@@ -1774,6 +1801,7 @@ const METHODS: { readonly [method in keyof AppApi]-?: true } = {
   loopActMany: true,
   loopCreateTicket: true,
   loopUpdateTicket: true,
+  loopSaveTicketSteps: true,
   loopNotices: true,
   loopDismissNotices: true,
 };

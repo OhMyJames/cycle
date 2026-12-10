@@ -6,7 +6,7 @@ type Split<S extends string, A extends string = never> = S extends `${infer H} $
 const words = <S extends string>(s: S) => s.split(" ") as unknown as readonly Split<S>[];
 
 export const MAIN_METHODS = words(
-  "copyText browserLoad browserBack browserForward browserShow browserState copyImage saveImage updateState checkForUpdate installUpdate interfaceState interfaceBooted applyInterfaceUpdate track analytics setAnalytics preferences setPreferences account signIn cancelSignIn signOut syncGateway teamModelsStatus refreshTeamModels reconnectTeamModels loopProjects workspaceRepo loopRuns loopBoard loopTimeline loopStats loopTicket loopRun loopCancelRun loopDismissBlockedRun loopRetryIntents loopOperatorActions loopUndoOperatorAction loopAct loopGraphAct loopActMany loopCreateTicket loopUpdateTicket loopChat loopNotices loopDismissNotices",
+  "copyText browserLoad browserBack browserForward browserShow browserState copyImage saveImage updateState checkForUpdate installUpdate interfaceState interfaceBooted applyInterfaceUpdate track analytics setAnalytics preferences setPreferences account signIn cancelSignIn signOut syncGateway teamModelsStatus refreshTeamModels reconnectTeamModels loopProjects workspaceRepo loopRuns loopBoard loopTimeline loopStats loopTicket loopRun loopCancelRun loopDismissBlockedRun loopRetryIntents loopOperatorActions loopUndoOperatorAction loopAct loopGraphAct loopActMany loopCreateTicket loopUpdateTicket loopSaveTicketSteps loopChat loopNotices loopDismissNotices",
 ) satisfies readonly ApiMethod[];
 
 export type MainMethod = (typeof MAIN_METHODS)[number];
