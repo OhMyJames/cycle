@@ -3947,7 +3947,7 @@ test("CYC-648 edit mode appears only in Backlog drawer, sends expectedUpdatedAt,
   ]);
 });
 
-test("CYC-648 edit conflict refetches ticket, preserves draft, and lets retry save against fresh updatedAt", async () => {
+test("CYC-661 edit conflict shows remote title and body, preserves draft, blocks plain save, and requires explicit overwrite or discard", async () => {
   const backlogItem = ticket(920, "Backlog");
   let remoteDetail: LoopTicketDetail = detailOf(backlogItem, {
     body: "Before edit",
@@ -4001,15 +4001,26 @@ test("CYC-648 edit conflict refetches ticket, preserves draft, and lets retry sa
     updatedAt: "2026-12-09T01:00:00.000Z",
   };
 
-  const saveBtn = within(drawer).getByRole("button", { name: "Save changes" });
-  await user.click(saveBtn);
-  const alert = await within(drawer).findByRole("alert");
-  expect(alert.textContent).toMatch(/changed meanwhile/);
+  await user.click(within(drawer).getByRole("button", { name: "Save changes" }));
+
+  const conflictAlert = await within(drawer).findByRole("alert");
+  expect(conflictAlert.textContent).toMatch(/changed elsewhere/i);
+  await within(drawer).findByText("Remote concurrent title");
+  await within(drawer).findByText("Remote concurrent body");
   expect(titleInput.value).toBe("My unsaved title");
   expect(bodyInput.value).toBe("My unsaved acceptance criteria");
 
-  await waitFor(() => expect(saveBtn.hasAttribute("disabled")).toBe(false));
-  await user.click(saveBtn);
+  expect(within(drawer).queryByRole("button", { name: "Save changes" })).toBeNull();
+  await user.click(titleInput);
+  await user.keyboard("{Enter}");
+  expect(updates).toHaveLength(1);
+
+  const discardBtn = within(drawer).getByRole("button", { name: "Discard my changes" });
+  const overwriteBtn = within(drawer).getByRole("button", { name: "Overwrite with mine" });
+  expect(discardBtn.hasAttribute("disabled")).toBe(false);
+  expect(overwriteBtn.hasAttribute("disabled")).toBe(false);
+
+  await user.click(overwriteBtn);
   await within(drawer).findByText("My unsaved title");
   await within(drawer).findByText("My unsaved acceptance criteria");
   expect(updates).toEqual([
@@ -4032,6 +4043,73 @@ test("CYC-648 edit conflict refetches ticket, preserves draft, and lets retry sa
       },
     ],
   ]);
+});
+
+test("CYC-661 edit conflict discard drops draft and shows remote version without writing", async () => {
+  const backlogItem = ticket(922, "Backlog");
+  let remoteDetail: LoopTicketDetail = detailOf(backlogItem, {
+    body: "Initial body",
+    priority: "medium",
+    updatedAt: "2026-12-09T00:00:00.000Z",
+  }).ticket;
+  let failRemoteFetch = true;
+  const updates: unknown[] = [];
+  const fake = fakeBridge({
+    connected: true,
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [backlogItem] }) },
+    loopUpdateTicket: (projectKey, identifier, input) => {
+      updates.push([projectKey, identifier, input]);
+      if (input.expectedUpdatedAt !== remoteDetail.updatedAt) {
+        return { kind: "failed", reason: "conflict" };
+      }
+      return { kind: "ok", identifier, updatedAt: "2026-12-09T02:00:00.000Z" };
+    },
+  });
+  let loadCount = 0;
+  fake.bridge.loopTicket = async () => {
+    loadCount += 1;
+    if (loadCount === 2 && failRemoteFetch) {
+      return { kind: "unreachable" };
+    }
+    return { kind: "ok", ticket: remoteDetail };
+  };
+  await renderApp(fake.bridge);
+  const user = userEvent.setup();
+
+  await user.click(await screen.findByRole("button", { name: "Kanban" }));
+  await switchKanbanView(user, "Backlog");
+  await user.click(await screen.findByRole("button", { name: "Ticket 922" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-922" });
+  await user.click(await within(drawer).findByRole("button", { name: "Edit ticket CYC-922" }));
+
+  const titleInput = within(drawer).getByRole("textbox", { name: "Title" }) as HTMLInputElement;
+  await user.clear(titleInput);
+  await user.type(titleInput, "Draft to discard");
+
+  remoteDetail = {
+    ...remoteDetail,
+    title: "Remote winning title",
+    body: "Remote winning body",
+    updatedAt: "2026-12-09T01:00:00.000Z",
+  };
+
+  await user.click(within(drawer).getByRole("button", { name: "Save changes" }));
+  await within(drawer).findByText(/Could not load the latest version/i);
+  const overwriteWhileFailed = within(drawer).getByRole("button", { name: "Overwrite with mine" });
+  expect(overwriteWhileFailed.hasAttribute("disabled")).toBe(true);
+
+  failRemoteFetch = false;
+  await user.click(within(drawer).getByRole("button", { name: "Read again" }));
+  await within(drawer).findByText("Remote winning title");
+  await within(drawer).findByText("Remote winning body");
+  expect(titleInput.value).toBe("Draft to discard");
+
+  await user.click(within(drawer).getByRole("button", { name: "Discard my changes" }));
+  await within(drawer).findByRole("heading", { name: "Remote winning title" });
+  await within(drawer).findByText("Remote winning body");
+  expect(updates).toHaveLength(1);
 });
 
 test("CYC-648 bridge throwing unsupported method maps to unsupported message on create and update", async () => {

@@ -943,6 +943,16 @@ export const enUS = {
   "loop.type.Research": "Research",
   "loop.edit.open": "Edit ticket",
   "loop.edit.save": "Save changes",
+  "loop.edit.conflict.title": "This ticket was changed elsewhere",
+  "loop.edit.conflict.body":
+    "Review the latest version below, then choose whether to overwrite it with your draft or discard your changes.",
+  "loop.edit.conflict.loading": "Loading the latest version…",
+  "loop.edit.conflict.loadFailed":
+    "Could not load the latest version. Read it again before overwriting, or discard your changes.",
+  "loop.edit.conflict.remoteTitle": "Current title",
+  "loop.edit.conflict.remoteBody": "Current description",
+  "loop.edit.conflict.overwrite": "Overwrite with mine",
+  "loop.edit.conflict.discard": "Discard my changes",
   "loop.eligibility.ready": "Ready for Loop",
   "loop.eligibility.notReady": "Not ready for Loop",
   "loop.eligibility.code.unsupported_type": "Type not handled by Loop",

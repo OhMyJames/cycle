@@ -884,6 +884,29 @@ describe("CYC-648 loop_ticket_written analytics", () => {
     ).toBe(false);
     expect(sent).toHaveLength(4);
   });
+
+  test("CYC-661 loop_ticket_conflict_resolved accepts overwrite|discard only and rejects free text", () => {
+    expect(isUiEvent("loop_ticket_conflict_resolved")).toBe(true);
+    const { analytics, sent } = make();
+    for (const choice of ["overwrite", "discard"] as const) {
+      analytics.track("loop_ticket_conflict_resolved", { choice });
+    }
+    expect(sent).toHaveLength(2);
+    expect(sent.map((e) => e.properties.choice)).toEqual(["overwrite", "discard"]);
+
+    expect(
+      analytics.trackUnchecked("loop_ticket_conflict_resolved", {
+        choice: "overwrite",
+        title: "Secret title",
+      }),
+    ).toBe(false);
+    expect(
+      analytics.trackUnchecked("loop_ticket_conflict_resolved", {
+        choice: "merge",
+      }),
+    ).toBe(false);
+    expect(sent).toHaveLength(2);
+  });
 });
 
 describe("CYC-656 loop_steps_edited and loop_steps_saved analytics", () => {
