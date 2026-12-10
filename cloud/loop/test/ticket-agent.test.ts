@@ -2,13 +2,16 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as P from "@cycle/protocol/loop";
+import { type ApiError, type ApiTracker, type LoopApi, LoopApiHandler } from "../src/api.ts";
 import { openDb, SqliteStore } from "../src/db/store.ts";
 import type { FlowHost } from "../src/engine/flow.ts";
 import { createWtSession } from "../src/flows/dev/index.ts";
 import { reviewTask } from "../src/flows/review/index.ts";
 import { PlanFlow } from "../src/operator/plan/index.ts";
 import { loadRoles, ROLES, sessionAgent } from "../src/roles.ts";
-import type { SessionInput, SessionRole, Sessions } from "../src/types.ts";
+import { answerLoopMessage, type Config as ServerConfig } from "../src/server.ts";
+import type { Issue, SessionInput, SessionRole, Sessions } from "../src/types.ts";
 import {
   config,
   done,
@@ -505,6 +508,310 @@ describe("session creation threads per-ticket agent", () => {
       });
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("loop/ticket/agent/set API, state gating, validation & audit", () => {
+  const COLUMNS = [
+    { id: 1, name: "Backlog", stateType: "backlog", position: 0 },
+    { id: 2, name: "Todo", stateType: "unstarted", position: 1 },
+    { id: 3, name: "In Progress", stateType: "started", position: 2 },
+    { id: 4, name: "Done", stateType: "completed", position: 3 },
+    { id: 5, name: "Canceled", stateType: "canceled", position: 4 },
+  ];
+  const makeTracker = (issues: Issue[]): ApiTracker => {
+    const byNum = new Map(issues.map((i) => [i.number, i]));
+    return {
+      getProject: async () => ({
+        columns: COLUMNS,
+        labels: [
+          { id: 10, name: "auto" },
+          { id: 11, name: "待批准" },
+          { id: 12, name: "Loop 跳过" },
+        ],
+        issueTypes: [{ id: 1, name: "Feature" }],
+      }),
+      listRows: async (columnId) =>
+        [...byNum.values()]
+          .filter((i) => i.columnId === columnId)
+          .map((i) => ({
+            id: i.id,
+            number: i.number,
+            title: i.title,
+            description: i.description,
+            columnId: i.columnId,
+            priority: i.priority,
+            typeId: i.typeId,
+            labelIds: i.labelIds,
+            parentId: i.parentId,
+            updatedAt: i.updatedAt,
+          })),
+      get: async (num) => {
+        const found = byNum.get(num);
+        if (!found) throw new Error("404 not found");
+        return found;
+      },
+      listComments: async () => [],
+      comment: async () => {},
+      moveToColumn: async () => {},
+      setLabelIds: async () => {},
+    };
+  };
+
+  const makeApi = (
+    store: SqliteStore,
+    issues: Issue[],
+    listAgents?: LoopApi["listAgents"],
+  ): { loopApi: LoopApi; handler: LoopApiHandler } => {
+    const loopApi: LoopApi = {
+      version: "test",
+      startedAt: new Date("2026-12-10T00:00:00.000Z"),
+      now: fixedNow("2026-12-10T03:00:00.000Z"),
+      log: () => {},
+      projects: [
+        {
+          projectKey: "infra.CYC",
+          tracker: makeTracker(issues),
+          store,
+          workers: 1,
+          labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+        },
+      ],
+      ...(listAgents ? { listAgents } : {}),
+    };
+    return { loopApi, handler: new LoopApiHandler(loopApi) };
+  };
+
+  test("allows setting and clearing agent in Backlog and Todo, exposes agent and runnable agents on ticket/board, and audits actor", async () => {
+    const dir = tmpDir();
+    const db = openDb(dir);
+    const store = SqliteStore.forProject(
+      db,
+      dir,
+      "infra.CYC",
+      fixedNow("2026-12-10T03:00:00.000Z"),
+    );
+    try {
+      const backlog = issue({
+        id: 1,
+        number: 10,
+        key: "CYC-10",
+        columnId: 1,
+        title: "Backlog item",
+      });
+      const todo = issue({ id: 2, number: 11, key: "CYC-11", columnId: 2, title: "Todo item" });
+      const { handler, loopApi } = makeApi(store, [backlog, todo], async () => [
+        { id: "claude", name: "Claude Code", available: true },
+        { id: "codex", name: "Codex", available: false },
+        { id: "agy", name: "Antigravity", available: true },
+      ]);
+
+      // Initial ticket detail exposes agent: null and only runnable (available: true) agents
+      const before = P.LoopTicketDetailSchema.parse(
+        await handler.call(P.LOOP_TICKET_GET, { project: "infra.CYC", key: "CYC-10" }),
+      );
+      expect(before.agent).toBeNull();
+      expect(before.availableAgents).toEqual([
+        { id: "claude", name: "Claude Code" },
+        { id: "agy", name: "Antigravity" },
+      ]);
+
+      // Set agent on Backlog ticket via server RPC route
+      const serverCfg: ServerConfig = {
+        projects: [
+          {
+            name: "Cycle",
+            projectKey: "infra.CYC",
+            repo: { url: "https://github.com/org/repo", forge: "github" },
+            token: "tok",
+          },
+        ],
+      };
+      const rpcReply = await answerLoopMessage(
+        serverCfg,
+        {
+          id: 1,
+          method: P.LOOP_TICKET_AGENT_SET,
+          params: {
+            project: "infra.CYC",
+            key: "CYC-10",
+            agent: "claude",
+            actor: "Alice (alice@example.com)",
+            actorKind: "desktop",
+          },
+        },
+        () => dir,
+        handler,
+        loopApi,
+      );
+      expect(rpcReply).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { status: "ok", key: "CYC-10", agent: "claude" },
+      });
+
+      // Set agent on Todo ticket
+      const todoRes = P.LoopTicketAgentSetResultSchema.parse(
+        await handler.call(P.LOOP_TICKET_AGENT_SET, {
+          project: "infra.CYC",
+          key: "CYC-11",
+          agent: "agy",
+          actor: "Bob (bob@example.com)",
+          actorKind: "desktop",
+        }),
+      );
+      expect(todoRes).toEqual({ status: "ok", key: "CYC-11", agent: "agy" });
+
+      // Ticket detail and board cards reflect the stored agents
+      const afterDetail = P.LoopTicketDetailSchema.parse(
+        await handler.call(P.LOOP_TICKET_GET, { project: "infra.CYC", key: "CYC-10" }),
+      );
+      expect(afterDetail.agent).toBe("claude");
+
+      const board = P.LoopBoardSchema.parse(
+        await handler.call(P.LOOP_BOARD_GET, { project: "infra.CYC" }),
+      );
+      const cards = board.columns.flatMap((c) => c.cards);
+      expect(cards.find((c) => c.key === "CYC-10")?.agent).toBe("claude");
+      expect(cards.find((c) => c.key === "CYC-11")?.agent).toBe("agy");
+
+      // Clear back to follow project settings (null)
+      const cleared = P.LoopTicketAgentSetResultSchema.parse(
+        await handler.call(P.LOOP_TICKET_AGENT_SET, {
+          project: "infra.CYC",
+          key: "CYC-10",
+          agent: null,
+          actor: "Alice (alice@example.com)",
+          actorKind: "desktop",
+        }),
+      );
+      expect(cleared).toEqual({ status: "ok", key: "CYC-10", agent: null });
+      expect(store.ticketAgent(10)).toBeNull();
+
+      // Audit log records actor and actorKind for every change
+      const actions = store.actions("CYC-10");
+      expect(actions.map((a) => ({ kind: a.kind, data: a.data }))).toEqual([
+        {
+          kind: "ticket_agent_set",
+          data: {
+            ticketNumber: 10,
+            previous: null,
+            agent: "claude",
+            actor: "Alice (alice@example.com)",
+            actorKind: "desktop",
+          },
+        },
+        {
+          kind: "ticket_agent_set",
+          data: {
+            ticketNumber: 10,
+            previous: "claude",
+            agent: null,
+            actor: "Alice (alice@example.com)",
+            actorKind: "desktop",
+          },
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("rejects changes outside Backlog and Todo with not_allowed and leaves stored choice unchanged", async () => {
+    const dir = tmpDir();
+    const db = openDb(dir);
+    const store = SqliteStore.forProject(db, dir, "infra.CYC", fixedNow());
+    try {
+      const inProgress = issue({ id: 3, number: 12, key: "CYC-12", columnId: 3 });
+      const completed = issue({ id: 4, number: 13, key: "CYC-13", columnId: 4 });
+      const canceled = issue({ id: 5, number: 14, key: "CYC-14", columnId: 5 });
+      store.setTicketAgent(12, "claude", "seed");
+      store.setTicketAgent(13, "claude", "seed");
+      store.setTicketAgent(14, "claude", "seed");
+      const { handler } = makeApi(store, [inProgress, completed, canceled], async () => [
+        { id: "claude", name: "Claude Code", available: true },
+        { id: "agy", name: "Antigravity", available: true },
+      ]);
+
+      for (const key of ["CYC-12", "CYC-13", "CYC-14"]) {
+        const res = P.LoopTicketAgentSetResultSchema.parse(
+          await handler.call(P.LOOP_TICKET_AGENT_SET, {
+            project: "infra.CYC",
+            key,
+            agent: "agy",
+            actor: "alice",
+            actorKind: "desktop",
+          }),
+        );
+        expect(res.status).toBe("failed");
+        if (res.status === "failed") {
+          expect(res.reason).toBe("not_allowed");
+          expect(res.message).toBeTruthy();
+        }
+      }
+      expect(store.ticketAgent(12)).toBe("claude");
+      expect(store.ticketAgent(13)).toBe("claude");
+      expect(store.ticketAgent(14)).toBe("claude");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("rejects unrunnable or unknown agent with agent_unavailable and readable reason, keeping previous choice unchanged", async () => {
+    const dir = tmpDir();
+    const db = openDb(dir);
+    const store = SqliteStore.forProject(db, dir, "infra.CYC", fixedNow());
+    try {
+      const backlog = issue({ id: 1, number: 20, key: "CYC-20", columnId: 1 });
+      store.setTicketAgent(20, "claude", "seed");
+      const { handler } = makeApi(store, [backlog], async () => [
+        { id: "claude", name: "Claude Code", available: true },
+        { id: "codex", name: "Codex", available: false },
+      ]);
+
+      const unavailable = P.LoopTicketAgentSetResultSchema.parse(
+        await handler.call(P.LOOP_TICKET_AGENT_SET, {
+          project: "infra.CYC",
+          key: "CYC-20",
+          agent: "codex",
+          actor: "alice",
+          actorKind: "desktop",
+        }),
+      );
+      expect(unavailable.status).toBe("failed");
+      if (unavailable.status === "failed") {
+        expect(unavailable.reason).toBe("agent_unavailable");
+        expect(unavailable.message).toBeTruthy();
+      }
+      expect(store.ticketAgent(20)).toBe("claude");
+
+      const unknown = P.LoopTicketAgentSetResultSchema.parse(
+        await handler.call(P.LOOP_TICKET_AGENT_SET, {
+          project: "infra.CYC",
+          key: "CYC-20",
+          agent: "nonexistent",
+          actor: "alice",
+          actorKind: "desktop",
+        }),
+      );
+      expect(unknown.status).toBe("failed");
+      if (unknown.status === "failed") {
+        expect(unknown.reason).toBe("agent_unavailable");
+        expect(unknown.message).toBeTruthy();
+      }
+      expect(store.ticketAgent(20)).toBe("claude");
+
+      // Missing actor is rejected with actor_required
+      await expect(
+        handler.call(P.LOOP_TICKET_AGENT_SET, {
+          project: "infra.CYC",
+          key: "CYC-20",
+          agent: "claude",
+        }),
+      ).rejects.toMatchObject({ reason: "actor_required" } satisfies Partial<ApiError>);
+    } finally {
+      db.close();
     }
   });
 });

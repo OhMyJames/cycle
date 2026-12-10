@@ -377,12 +377,14 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
   };
+  const sharedClient = o.sharedClient;
   const handler = new LoopApiHandler({
     version: "operator",
     startedAt: clock.now(),
     now: clock.now,
     log: () => {},
     projects: [api],
+    listAgents: () => sharedClient.client.agents().then((r) => r.agents),
   });
   const operator = new Operator({
     config,
