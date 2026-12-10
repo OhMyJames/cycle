@@ -54,6 +54,7 @@ import {
   ColumnAge,
   CreateTicketDialog,
   formatEligibility,
+  type OpenTicketChat,
   PRIORITIES,
   PriorityBadge,
   TicketActions,
@@ -831,7 +832,9 @@ export function Board({
   answer,
   openIdentifier,
   projectChatOpen = false,
+  activeTicketChatId,
   onToggleProjectChat,
+  onOpenTicketChat,
   onOpen,
   onOpenConsole,
   onBack,
@@ -841,7 +844,9 @@ export function Board({
   answer: LoopBoardAnswer | "loading" | undefined;
   openIdentifier: string | undefined;
   projectChatOpen?: boolean | undefined;
+  activeTicketChatId?: string | undefined;
   onToggleProjectChat?: (() => void) | undefined;
+  onOpenTicketChat?: OpenTicketChat | undefined;
   onOpen: (identifier: string) => void;
   onOpenConsole?: (() => void) | undefined;
   onBack: () => void;
@@ -861,11 +866,12 @@ export function Board({
     onOpen,
     onBack,
     onChatStarted,
+    onOpenTicketChat,
   );
 
   const [chatErr, setChatErr] = useState<{
     problem: string;
-    orphan?: { locationId: string; sessionId: string } | undefined;
+    orphan?: { identifier: string; locationId: string; sessionId: string } | undefined;
   }>();
   const [chatBusy, setChatBusy] = useState(false);
   const chatBusyRef = useRef(false);
@@ -879,7 +885,7 @@ export function Board({
   }
 
   const chat = async (identifier: string) => {
-    if (chatBusyRef.current) return;
+    if (chatBusyRef.current || activeTicketChatId === identifier) return;
     chatBusyRef.current = true;
     setChatBusy(true);
     setChatErr(undefined);
@@ -890,9 +896,13 @@ export function Board({
           problem: t(`loop.chat.fail.${result.reason}`),
           orphan:
             result.sessionId !== undefined && result.locationId !== undefined
-              ? { locationId: result.locationId, sessionId: result.sessionId }
+              ? { identifier, locationId: result.locationId, sessionId: result.sessionId }
               : undefined,
         });
+        return;
+      }
+      if (onOpenTicketChat !== undefined) {
+        onOpenTicketChat(identifier, result.locationId, result.sessionId);
         return;
       }
       onChatStarted();
@@ -1199,6 +1209,11 @@ export function Board({
                 onClick={() => {
                   const orphan = chatErr.orphan;
                   if (!orphan) return;
+                  if (onOpenTicketChat !== undefined) {
+                    setChatErr(undefined);
+                    onOpenTicketChat(orphan.identifier, orphan.locationId, orphan.sessionId);
+                    return;
+                  }
                   onChatStarted();
                   void store.selectSession(orphan.locationId, orphan.sessionId);
                 }}

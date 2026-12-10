@@ -275,7 +275,9 @@ export class Daemon {
               resolveSessionCwd: (sessionId) => this.#index.get(sessionId)?.cwd,
               resolveSessionProject: (sessionId) => {
                 const origin = this.#index.get(sessionId)?.origin;
-                return origin?.kind === "project_chat" ? origin.project : undefined;
+                return origin?.kind === "project_chat" || origin?.kind === "ticket_chat"
+                  ? origin.project
+                  : undefined;
               },
             });
         const cloudTicketsHost: Parameters<ConnectorService["useTickets"]>[0] = cloudTicketsStore

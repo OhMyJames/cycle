@@ -363,8 +363,13 @@ export const startApp = async (options: AppOptions) => {
     join(userData, "project-chats.json"),
     () => account.status().user?.email,
   );
+  const ticketChatStore = Loop.fileTicketChatStore(
+    join(userData, "ticket-chats.json"),
+    () => account.status().user?.email,
+  );
   const projectChatInFlight = new Map<string, Promise<UA.LoopProjectChatResult>>();
-  const chatDeps = () => ({
+  const ticketChatInFlight = new Map<string, Promise<UA.LoopChatResult>>();
+  const chatDeps = (store: Loop.ProjectChatStore) => ({
     locationId: "local",
     cwd: options.loop?.chatCwd ?? "",
     agents: () => manager.agents("local"),
@@ -377,7 +382,7 @@ export const startApp = async (options: AppOptions) => {
       origin?: UA.SessionOrigin;
     }) => manager.createSession("local", p),
     prompt: (sid: string, text: string) => manager.prompt("local", sid, text),
-    store: projectChatStore,
+    store,
   });
   const methods: Handlers = {
     browserLoad: (url) => browser.load(url),
@@ -429,7 +434,7 @@ export const startApp = async (options: AppOptions) => {
     loopBoard: (k) => Loop.answerBoard(lp(), k, track),
     loopTimeline: (k, opts) => Loop.answerTimeline(lp(), k, opts, track),
     loopStats: (k) => Loop.answerStats(lp(), k, track),
-    loopTicket: (k, id) => Loop.answerTicket(lp(), k, id, track),
+    loopTicket: (k, id) => Loop.answerTicket(lp(), k, id, track, chatDeps(ticketChatStore)),
     loopRun: (k, id) => Loop.answerRun(lp(), k, id),
     loopCancelRun: (k, id) => Loop.cancelLoopRun(lp(), k, id, track),
     loopDismissBlockedRun: (k, id) => Loop.dismissBlockedLoopRun(lp(), k, id, track),
@@ -439,15 +444,33 @@ export const startApp = async (options: AppOptions) => {
     loopAct: (k, id, act, ok, why, surf, opts) =>
       Loop.actOnTicket(lp(), k, id, act, ok, track, why, surf, opts),
     loopGraphAct: (k, id, nid, act, edits) => Loop.actOnGraph(lp(), k, id, nid, act, track, edits),
-    loopChat: (k, id, agent, surf) =>
-      Loop.startTicketChat(lp(), chatDeps(), k, id, track, agent, surf),
+    loopChat: (k, id, agent, surf) => {
+      const key = typeof k === "string" && typeof id === "string" ? `${k}/${id}` : "";
+      const existing = key ? ticketChatInFlight.get(key) : undefined;
+      if (existing) return existing;
+      const run = Loop.startTicketChat(
+        lp(),
+        chatDeps(ticketChatStore),
+        k,
+        id,
+        track,
+        agent,
+        surf,
+      ).finally(() => {
+        if (key && ticketChatInFlight.get(key) === run) ticketChatInFlight.delete(key);
+      });
+      if (key) ticketChatInFlight.set(key, run);
+      return run;
+    },
     loopProjectChat: (k, agent) => {
       const key = typeof k === "string" ? k : "";
       const existing = key ? projectChatInFlight.get(key) : undefined;
       if (existing) return existing;
-      const run = Loop.openProjectChat(lp(), chatDeps(), k, track, agent).finally(() => {
-        if (key && projectChatInFlight.get(key) === run) projectChatInFlight.delete(key);
-      });
+      const run = Loop.openProjectChat(lp(), chatDeps(projectChatStore), k, track, agent).finally(
+        () => {
+          if (key && projectChatInFlight.get(key) === run) projectChatInFlight.delete(key);
+        },
+      );
       if (key) projectChatInFlight.set(key, run);
       return run;
     },
