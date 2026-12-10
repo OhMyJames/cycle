@@ -315,6 +315,21 @@ export const LoopTicketsUpdateResultSchema = z.discriminatedUnion("status", [
 ]);
 export type LoopTicketsUpdateResult = z.infer<typeof LoopTicketsUpdateResultSchema>;
 
+export const LoopTicketChangeFieldSchema = zEnum("title body priority type");
+export type LoopTicketChangeField = z.infer<typeof LoopTicketChangeFieldSchema>;
+export const LoopTicketChangeRecordSchema = obj({
+  kind: zEnum("created updated"),
+  ...fields("project key", S1),
+  title: S,
+  previousTitle: S.optional(),
+  changedFields: arr(LoopTicketChangeFieldSchema),
+  type: LoopTicketTypeSchema.optional(),
+  priority: LoopTicketPrioritySchema.nullable().optional(),
+  previousPriority: LoopTicketPrioritySchema.nullable().optional(),
+  updatedAt: S1N.optional(),
+});
+export type LoopTicketChangeRecord = z.infer<typeof LoopTicketChangeRecordSchema>;
+
 export const LoopIntentsRetryParamsSchema = obj({
   project: S1,
   id: N1.optional(),

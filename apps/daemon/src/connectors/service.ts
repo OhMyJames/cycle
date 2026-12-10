@@ -12,6 +12,7 @@ import { McpGateway } from "./gateway.ts";
 import { type AuthFlow, type Fetch, OAuthBroker, secureUrl } from "./oauth.ts";
 import { bunSpawn, type Spawn, StdioBridge } from "./stdio-bridge.ts";
 import * as S from "./store.ts";
+import * as T from "./tickets-mcp.ts";
 import * as W from "./worktree-mcp.ts";
 
 export const STDIO_ENV_ALLOWLIST = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR"] as const;
@@ -244,6 +245,8 @@ export class ConnectorService {
   #worktrees: { host: W.WorktreeHost; agents: ReadonlySet<string> } | undefined;
   #documents: D.DocumentsHost | undefined;
   #documentsEpoch = 0;
+  #tickets: T.TicketsHost | undefined;
+  #ticketsEpoch = 0;
 
   constructor(opts: ConnectorServiceOptions) {
     this.#catalog = opts.catalog;
@@ -299,6 +302,13 @@ export class ConnectorService {
     if (had !== (host !== undefined)) this.#changed();
   };
   hasDocuments = (): boolean => this.#documents !== undefined;
+  useTickets = (host: T.TicketsHost | undefined): void => {
+    const had = this.#tickets !== undefined;
+    this.#tickets = host;
+    this.#ticketsEpoch += 1;
+    if (had !== (host !== undefined)) this.#changed();
+  };
+  hasTickets = (): boolean => this.#tickets !== undefined;
   list = async (): Promise<P.Connector[]> =>
     Promise.all((await this.#catalog.list()).map((e) => this.#view(e)));
 
@@ -865,14 +875,32 @@ export class ConnectorService {
           docs = false;
         }
       }
+      const ticketsHost = this.#tickets;
+      const ticketsEpoch = this.#ticketsEpoch;
+      let tickets = Boolean(
+        ticketsHost &&
+          origin?.kind !== "loop" &&
+          !taken.has(T.TICKETS_SERVER_NAME) &&
+          !entries.some((e) => nameOf(e) === T.TICKETS_SERVER_NAME),
+      );
+      if (tickets && ticketsHost?.canExpose) {
+        try {
+          tickets =
+            (await this.#checkCanExpose(ticketsHost, sid, cwd)) &&
+            this.#ticketsEpoch === ticketsEpoch;
+        } catch {
+          tickets = false;
+        }
+      }
       if (this.#closed || this.#pendingSessions.get(sid) !== token) return [];
-      if (entries.length === 0 && !wt && !docs) return [];
+      if (entries.length === 0 && !wt && !docs && !tickets) return [];
       this.#gateway ??= McpGateway.start((s, c, r) => this.#forward(s, c, r));
       this.#sessions.set(sid, { cwd, bridges: new Map(), starting: new Map(), active: true });
       const key = this.#gateway.grant(sid, [
         ...entries.map((e) => e.id),
         ...(wt ? [W.WORKTREE_CONNECTOR_ID] : []),
         ...(docs ? [D.DOCUMENTS_CONNECTOR_ID] : []),
+        ...(tickets ? [T.TICKETS_CONNECTOR_ID] : []),
       ]);
       const [gw, headers] = [this.#gateway, [{ name: "Authorization", value: `Bearer ${key}` }]];
       const mk = (name: string, id: string): McpServer =>
@@ -880,6 +908,7 @@ export class ConnectorService {
       return [
         ...(wt ? [mk(W.WORKTREE_SERVER_NAME, W.WORKTREE_CONNECTOR_ID)] : []),
         ...(docs ? [mk(D.DOCUMENTS_SERVER_NAME, D.DOCUMENTS_CONNECTOR_ID)] : []),
+        ...(tickets ? [mk(T.TICKETS_SERVER_NAME, T.TICKETS_CONNECTOR_ID)] : []),
         ...entries.map((e) => mk(nameOf(e), e.id)),
       ];
     } finally {
@@ -887,7 +916,11 @@ export class ConnectorService {
     }
   }
 
-  async #checkCanExpose(host: D.DocumentsHost, sid: string, cwd: string): Promise<boolean> {
+  async #checkCanExpose(
+    host: Pick<D.DocumentsHost, "canExpose" | "canExposeFallback">,
+    sid: string,
+    cwd: string,
+  ): Promise<boolean> {
     const canExpose = host.canExpose;
     if (!canExpose) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -944,6 +977,7 @@ export class ConnectorService {
     if (cid === W.WORKTREE_CONNECTOR_ID && this.#worktrees)
       return W.handleWorktreeMcp(this.#worktrees.host, sid, req);
     if (cid === D.DOCUMENTS_CONNECTOR_ID) return D.handleDocumentsMcp(this.#documents, sid, req);
+    if (cid === T.TICKETS_CONNECTOR_ID) return T.handleTicketsMcp(this.#tickets, sid, req);
     const [gen, e] = [this.#gen(cid), await this.#catalog.get(cid)];
     if (!e?.enabled) return new Response("Not found", { status: 404 });
     if (e.transport.type === "stdio") return this.#stdio(sid, e, e.transport, gen, req);

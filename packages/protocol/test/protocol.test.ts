@@ -46,6 +46,7 @@ import {
   LoopGraphActResultSchema,
   LoopGraphNodeSchema,
   LoopRunDetailSchema,
+  LoopTicketChangeRecordSchema,
   LoopTicketDetailSchema,
   LoopTicketsCreateParamsSchema,
   LoopTicketsCreateResultSchema,
@@ -1010,4 +1011,34 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       updatedAt: "2026-12-09T09:00:00.000Z",
     }).success,
   ).toBe(true);
+
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "created",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "New ticket",
+      changedFields: ["title", "type"],
+      type: "Feature",
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "updated",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Renamed ticket",
+      previousTitle: "New ticket",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(true);
+  expect(
+    LoopTicketChangeRecordSchema.safeParse({
+      kind: "deleted",
+      project: "infra.CYC",
+      key: "CYC-10",
+      title: "Bad",
+      changedFields: ["title"],
+    }).success,
+  ).toBe(false);
 });
