@@ -24,7 +24,7 @@ import type { StateDirOf } from "../src/server.ts";
 import { answerLoopMessage, type Config, ConfigSchema } from "../src/server.ts";
 import { computeStats } from "../src/stats.ts";
 import { type RunRecord, RunRecordSchema } from "../src/store.ts";
-import type { Issue, IssueComment } from "../src/types.ts";
+import type { Issue, IssueComment, IssueDocument } from "../src/types.ts";
 import { readyDescription } from "./helpers.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "loop-api-"));
@@ -49,6 +49,7 @@ class FakeTracker implements ApiTracker {
     { id: 4, name: "Done", stateType: "completed", position: 5 },
   ];
   issues = new Map<number, Record<string, unknown>>();
+  issueDocuments = new Map<number, IssueDocument[] | Error>();
   comments: { number: number; text: string }[] = [];
   writes: string[] = [];
   seed(n: number, column: number, labelIds: number[], title = `ticket ${n}`, parent?: string) {
@@ -118,6 +119,12 @@ class FakeTracker implements ApiTracker {
     this.#check();
     this.writes.push(`comment ${issue.number}`);
     this.comments.push({ number: issue.number, text });
+  }
+  async listIssueDocuments(issue: Pick<Issue, "id">): Promise<IssueDocument[]> {
+    this.#check();
+    const docs = this.issueDocuments.get(issue.id);
+    if (docs instanceof Error) throw docs;
+    return docs ?? [];
   }
 }
 
@@ -878,6 +885,29 @@ describe("loop/ticket/get and the move verbs", () => {
     expect((await detail("CYC-92")).actions).toEqual(["approve"]);
   });
 
+  test("CYC-653: loop/ticket/get returns legacyDocuments from tracker.listIssueDocuments and degrades on failure", async () => {
+    tracker.seed(93, 1, []);
+    tracker.seed(94, 1, []);
+    tracker.seed(95, 1, []);
+    tracker.issueDocuments.set(193, [
+      { id: 10, title: "Spec", version: 2, locked: true, archived: false },
+      { id: 11, title: "Old", version: 0, locked: false, archived: true },
+    ]);
+    tracker.issueDocuments.set(195, new Error("list_issue_documents failed"));
+    try {
+      const withDocs = await detail("CYC-93");
+      expect(withDocs.legacyDocuments).toEqual([
+        { id: 10, title: "Spec", version: 2, locked: true, archived: false },
+        { id: 11, title: "Old", version: 0, locked: false, archived: true },
+      ]);
+      expect((await detail("CYC-94")).legacyDocuments).toBeUndefined();
+      expect((await detail("CYC-95")).legacyDocuments).toBeUndefined();
+    } finally {
+      tracker.issueDocuments.delete(193);
+      tracker.issueDocuments.delete(195);
+    }
+  });
+
   test("acceptance and links come out of the body", async () => {
     tracker.seed(78, 1, []);
     set(78, {
@@ -1141,7 +1171,7 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
       return super.get(number);
     }
     docReads = 0;
-    async listIssueDocuments() {
+    override async listIssueDocuments() {
       this.docReads++;
       return [];
     }
@@ -1329,6 +1359,7 @@ describe("board cards: role, actions, statusSince, eligibility (CYC-557)", () =>
     t.labels.push({ id: 77, name: "完整流程" });
     t.ready(50, 2, [77]);
     t.gets = [];
+    t.docReads = 0;
     const b = await board();
     expect(cardOf(b, "CYC-50")?.eligibility?.codes).toContain("full_flow_docs");
     expect(t.docReads).toBe(1);

@@ -42,12 +42,22 @@ import {
   tsOf,
 } from "../src/index.ts";
 import {
+  LOOP_DOCUMENT_TICKETS_LIST,
   LOOP_GRAPH_VALIDATE,
   LOOP_TICKET_AGENT_SET,
+  LOOP_TICKET_DOCUMENTS_ATTACH,
+  LOOP_TICKET_DOCUMENTS_CREATE,
+  LOOP_TICKET_DOCUMENTS_DETACH,
+  LOOP_TICKET_DOCUMENTS_LIST,
   LOOP_TICKETS_CREATE,
   LOOP_TICKETS_UPDATE,
   LoopCardSchema,
   LoopColumnSchema,
+  LoopDocumentRecordSchema,
+  LoopDocumentTicketLinkSchema,
+  LoopDocumentTicketsListParamsSchema,
+  LoopDocumentTicketsListResultSchema,
+  LoopDocumentVersionRecordSchema,
   LoopGraphActionSchema,
   LoopGraphActParamsSchema,
   LoopGraphActResultSchema,
@@ -60,6 +70,16 @@ import {
   LoopTicketAgentSetResultSchema,
   LoopTicketChangeRecordSchema,
   LoopTicketDetailSchema,
+  LoopTicketDocumentErrorSchema,
+  LoopTicketDocumentSchema,
+  LoopTicketDocumentsAttachParamsSchema,
+  LoopTicketDocumentsAttachResultSchema,
+  LoopTicketDocumentsCreateParamsSchema,
+  LoopTicketDocumentsCreateResultSchema,
+  LoopTicketDocumentsDetachParamsSchema,
+  LoopTicketDocumentsDetachResultSchema,
+  LoopTicketDocumentsListParamsSchema,
+  LoopTicketDocumentsListResultSchema,
   LoopTicketsCreateParamsSchema,
   LoopTicketsCreateResultSchema,
   LoopTicketsUpdateParamsSchema,
@@ -1021,6 +1041,10 @@ test("loop/tickets/create and loop/tickets/update schemas validate params and re
       acceptance: [],
       links: [],
       updatedAt: "2026-12-09T09:00:00.000Z",
+      legacyDocuments: [
+        { id: 10, title: "Spec", version: 2, locked: true, archived: false },
+        { id: 11, title: "Old", version: 0, locked: false, archived: true },
+      ],
     }).success,
   ).toBe(true);
 
@@ -1209,6 +1233,169 @@ test("loop/ticket/agent/set schema validates params, results, card agent, and ti
       ],
     }).success,
   ).toBe(true);
+});
+
+test("ticket document link schemas validate params, results, and gateway errors", () => {
+  expect(LOOP_TICKET_DOCUMENTS_LIST).toBe("loop/ticket/documents/list");
+  expect(LOOP_TICKET_DOCUMENTS_ATTACH).toBe("loop/ticket/documents/attach");
+  expect(LOOP_TICKET_DOCUMENTS_DETACH).toBe("loop/ticket/documents/detach");
+  expect(LOOP_DOCUMENT_TICKETS_LIST).toBe("loop/document/tickets/list");
+  expect(LOOP_TICKET_DOCUMENTS_CREATE).toBe("loop/ticket/documents/create");
+
+  expect(LoopTicketDocumentsListParamsSchema.parse({ project: "CYC", key: "CYC-653" })).toEqual({
+    project: "CYC",
+    key: "CYC-653",
+  });
+  expect(
+    LoopTicketDocumentsListParamsSchema.safeParse({ project: "", key: "CYC-653" }).success,
+  ).toBe(false);
+  expect(LoopTicketDocumentsListParamsSchema.safeParse({ project: "CYC", key: "" }).success).toBe(
+    false,
+  );
+
+  expect(
+    LoopTicketDocumentsAttachParamsSchema.parse({
+      project: "CYC",
+      key: "CYC-653",
+      documentId: "  doc-1  ",
+    }),
+  ).toEqual({ project: "CYC", key: "CYC-653", documentId: "doc-1" });
+  expect(
+    LoopTicketDocumentsAttachParamsSchema.safeParse({
+      project: "CYC",
+      key: "CYC-653",
+      documentId: "   ",
+    }).success,
+  ).toBe(false);
+
+  expect(
+    LoopTicketDocumentsDetachParamsSchema.parse({
+      project: "CYC",
+      key: "CYC-653",
+      documentId: "doc-1",
+    }),
+  ).toEqual({ project: "CYC", key: "CYC-653", documentId: "doc-1" });
+  expect(
+    LoopTicketDocumentsDetachParamsSchema.safeParse({
+      project: "CYC",
+      key: "CYC-653",
+      documentId: "",
+    }).success,
+  ).toBe(false);
+
+  expect(
+    LoopDocumentTicketsListParamsSchema.parse({ project: "CYC", documentId: "doc-1" }),
+  ).toEqual({ project: "CYC", documentId: "doc-1" });
+  expect(
+    LoopDocumentTicketsListParamsSchema.safeParse({ project: "CYC", documentId: "" }).success,
+  ).toBe(false);
+
+  expect(
+    LoopTicketDocumentsCreateParamsSchema.parse({
+      project: "CYC",
+      key: "CYC-653",
+      path: "  spec.md  ",
+      content: "# Spec\n",
+    }),
+  ).toEqual({
+    project: "CYC",
+    key: "CYC-653",
+    path: "spec.md",
+    content: "# Spec\n",
+  });
+  expect(
+    LoopTicketDocumentsCreateParamsSchema.parse({
+      project: "CYC",
+      key: "CYC-653",
+      path: "notes/spec.md",
+      content: "aGVsbG8=",
+      encoding: "base64",
+      contentType: "text/markdown; charset=utf-8",
+    }),
+  ).toEqual({
+    project: "CYC",
+    key: "CYC-653",
+    path: "notes/spec.md",
+    content: "aGVsbG8=",
+    encoding: "base64",
+    contentType: "text/markdown; charset=utf-8",
+  });
+  for (const bad of [
+    { project: "CYC", key: "CYC-653", path: "   ", content: "" },
+    { project: "CYC", key: "CYC-653", path: "spec.md" },
+    { project: "CYC", key: "CYC-653", path: "spec.md", content: "", encoding: "hex" },
+    { project: "CYC", key: "CYC-653", path: "spec.md", content: "", contentType: "" },
+  ]) {
+    expect(LoopTicketDocumentsCreateParamsSchema.safeParse(bad).success).toBe(false);
+  }
+
+  const docRecord = {
+    id: "doc-1",
+    projectKey: "infra.CYC",
+    path: "tickets/CYC-653/spec.md",
+    createdBy: "u-1",
+    createdAt: "2026-12-10T00:00:00.000Z",
+    latestVersion: 1,
+  };
+  const versionRecord = {
+    documentId: "doc-1",
+    version: 1,
+    size: 7,
+    sha256: "abc123",
+    contentType: "text/markdown; charset=utf-8",
+    createdBy: "u-1",
+    sessionId: null,
+    createdAt: "2026-12-10T00:00:00.000Z",
+    via: "desktop",
+  };
+  const linkRecord = {
+    projectKey: "infra.CYC",
+    ticketKey: "CYC-653",
+    documentId: "doc-1",
+    createdBy: "u-1",
+    createdAt: "2026-12-10T00:01:00.000Z",
+  };
+  const ticketDoc = {
+    ...docRecord,
+    linkedBy: "u-1",
+    linkedAt: "2026-12-10T00:01:00.000Z",
+  };
+
+  expect(LoopDocumentRecordSchema.parse(docRecord)).toEqual(docRecord);
+  expect(LoopDocumentVersionRecordSchema.parse(versionRecord)).toEqual(versionRecord);
+  expect(LoopDocumentTicketLinkSchema.parse(linkRecord)).toEqual(linkRecord);
+  expect(LoopTicketDocumentSchema.parse(ticketDoc)).toEqual(ticketDoc);
+  expect(LoopTicketDocumentsListResultSchema.parse({ documents: [ticketDoc] })).toEqual({
+    documents: [ticketDoc],
+  });
+  expect(
+    LoopTicketDocumentsAttachResultSchema.parse({ link: linkRecord, document: docRecord }),
+  ).toEqual({ link: linkRecord, document: docRecord });
+  expect(LoopTicketDocumentsDetachResultSchema.parse({ detached: true })).toEqual({
+    detached: true,
+  });
+  expect(LoopDocumentTicketsListResultSchema.parse({ tickets: [linkRecord] })).toEqual({
+    tickets: [linkRecord],
+  });
+  expect(
+    LoopTicketDocumentsCreateResultSchema.parse({
+      document: docRecord,
+      version: versionRecord,
+      link: linkRecord,
+    }),
+  ).toEqual({
+    document: docRecord,
+    version: versionRecord,
+    link: linkRecord,
+  });
+
+  expect(
+    LoopTicketDocumentErrorSchema.parse({ error: "path_conflict", message: "already exists" }),
+  ).toEqual({ error: "path_conflict", message: "already exists" });
+  expect(LoopTicketDocumentErrorSchema.parse({ error: "not_found" })).toEqual({
+    error: "not_found",
+  });
+  expect(LoopTicketDocumentErrorSchema.safeParse({ error: "" }).success).toBe(false);
 });
 
 test("loop/graph/validate schemas validate params and results", () => {

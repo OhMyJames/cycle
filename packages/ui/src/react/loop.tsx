@@ -423,6 +423,7 @@ export function LoopMain({
           <LoopConsole
             key={chosen.projectKey}
             projectKey={chosen.projectKey}
+            locationId={locationId}
             answer={loop.boards[chosen.projectKey]}
             openIdentifier={openIdentifier}
             onOpen={(identifier) =>
@@ -434,6 +435,7 @@ export function LoopMain({
         ) : chosen !== undefined ? (
           <Board
             projectKey={chosen.projectKey}
+            locationId={locationId}
             answer={loop.boards[chosen.projectKey]}
             openIdentifier={openIdentifier}
             projectChatOpen={projectChatOpen}

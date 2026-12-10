@@ -361,6 +361,10 @@ export class AppStore extends StoreBase {
   actOnLoopGraph = this.#loop.actOnGraph;
   createLoopTicket = this.#loop.createTicket;
   updateLoopTicket = this.#loop.updateTicket;
+  loadLoopTicketDocuments = this.#loop.loadTicketDocuments;
+  attachLoopTicketDocument = this.#loop.attachTicketDocument;
+  detachLoopTicketDocument = this.#loop.detachTicketDocument;
+  createLoopTicketDocument = this.#loop.createTicketDocument;
   saveLoopTicketSteps = this.#loop.saveTicketSteps;
   setLoopTicketAgent = this.#loop.setTicketAgent;
   chatAboutLoopTicket = this.#loop.chat;

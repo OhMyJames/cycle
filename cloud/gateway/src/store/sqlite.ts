@@ -10,6 +10,7 @@ const MIGRATIONS = [
   "CREATE TABLE documents (id TEXT PRIMARY KEY, project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, path TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, latest_version INTEGER NOT NULL CHECK (latest_version >= 1), UNIQUE (project_key, path)); CREATE INDEX idx_documents_project_path ON documents(project_key, path); CREATE TABLE document_versions (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, version INTEGER NOT NULL CHECK (version >= 1), size INTEGER NOT NULL CHECK (size >= 0), sha256 TEXT NOT NULL, content_type TEXT NOT NULL DEFAULT 'application/octet-stream', created_by TEXT NOT NULL, session_id TEXT, created_at TEXT NOT NULL, via TEXT NOT NULL DEFAULT 'api', PRIMARY KEY (document_id, version));",
   "CREATE TABLE web_sessions (id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, max_expires_at TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX idx_web_sessions_user ON web_sessions(user_id); CREATE INDEX idx_web_sessions_expires ON web_sessions(expires_at);",
   "ALTER TABLE projects ADD COLUMN created_by_user_id TEXT; CREATE INDEX idx_projects_created_by ON projects(created_by_user_id);",
+  "CREATE TABLE document_ticket_links (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), UNIQUE (document_id, ticket_key));",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
@@ -21,6 +22,7 @@ const AC = `id,actor_user_id actorUserId,action,target_type targetType,target_id
 const PC = `key,name,plan_url planUrl,plan_key planKey,repo_forge forge,repo_url url,repo_default_branch defaultBranch,repo_token token,settings_json,created_by_user_id createdByUserId,created_at createdAt,updated_at updatedAt`;
 const DC = `id,project_key projectKey,path,created_by createdBy,created_at createdAt,latest_version latestVersion`;
 const VC = `document_id documentId,version,size,sha256,content_type contentType,created_by createdBy,session_id sessionId,created_at createdAt,via`;
+const DTL = `project_key projectKey,ticket_key ticketKey,document_id documentId,created_by createdBy,created_at createdAt`;
 const generateDocumentId = () => randomBytes(16).toString("base64url");
 const AUTH_SQL = `SELECT t.id tid,t.user_id userId,t.label,t.token_hash tokenHash,t.scopes_json,t.created_at tca,t.last_used_at lastUsedAt,t.revoked_at revokedAt,${UP} FROM gateway_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?`;
 const WEB_AUTH_SQL = `SELECT s.id sid,s.session_hash sessionHash,s.user_id userId,s.csrf_token csrfToken,s.expires_at expiresAt,s.max_expires_at maxExpiresAt,s.created_at sca,${UP} FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.session_hash=?`;
@@ -409,41 +411,63 @@ export class SqliteGatewayStore {
     const conflict = this.#findDocumentPathConflict(projectKey, path);
     return conflict ? { ok: false, reason: conflict } : { ok: true, id: generateDocumentId() };
   }
+  #insertDocument(scope: DocumentScope, input: T.CreateDocumentInput): T.CreateDocumentResult {
+    if (!this.getProject(input.projectKey)) return { ok: false, reason: "not_found" };
+    const conflict = this.#findDocumentPathConflict(input.projectKey, input.path);
+    if (conflict) return { ok: false, reason: conflict };
+    const id = input.id ?? generateDocumentId();
+    const now = this.#ts();
+    const createdBy = input.createdBy ?? scope.userId;
+    const contentType = input.contentType ?? "application/octet-stream";
+    const sessionId = input.sessionId ?? null;
+    const via = input.via ?? "api";
+    const docSql = `INSERT INTO documents VALUES (?,?,?,?,?,1) RETURNING ${DC}`;
+    const document = this.#must<T.DocumentRecord>(
+      docSql,
+      id,
+      input.projectKey,
+      input.path,
+      createdBy,
+      now,
+    );
+    const verSql = `INSERT INTO document_versions VALUES (?,1,?,?,?,?,?,?,?) RETURNING ${VC}`;
+    const version = this.#must<T.DocumentVersionRecord>(
+      verSql,
+      id,
+      input.size,
+      input.sha256,
+      contentType,
+      createdBy,
+      sessionId,
+      now,
+      via,
+    );
+    return { ok: true, document, version };
+  }
   createDocument(scope: DocumentScope, input: T.CreateDocumentInput): T.CreateDocumentResult {
     if (!isVisibleInScope(scope, { projectKey: input.projectKey }))
       return { ok: false, reason: "not_found" };
-    return this.transaction((): T.CreateDocumentResult => {
-      if (!this.getProject(input.projectKey)) return { ok: false, reason: "not_found" };
-      const conflict = this.#findDocumentPathConflict(input.projectKey, input.path);
-      if (conflict) return { ok: false, reason: conflict };
-      const id = input.id ?? generateDocumentId();
-      const now = this.#ts();
-      const createdBy = input.createdBy ?? scope.userId;
-      const contentType = input.contentType ?? "application/octet-stream";
-      const sessionId = input.sessionId ?? null;
-      const via = input.via ?? "api";
-      const docSql = `INSERT INTO documents VALUES (?,?,?,?,?,1) RETURNING ${DC}`;
-      const document = this.#must<T.DocumentRecord>(
-        docSql,
-        id,
+    return this.transaction(() => this.#insertDocument(scope, input));
+  }
+  createDocumentForTicket(
+    scope: DocumentScope,
+    ticketKey: string,
+    input: T.CreateDocumentInput,
+  ): T.CreateTicketDocumentResult {
+    if (!isVisibleInScope(scope, { projectKey: input.projectKey }))
+      return { ok: false, reason: "not_found" };
+    return this.transaction((): T.CreateTicketDocumentResult => {
+      const created = this.#insertDocument(scope, input);
+      if (!created.ok) return created;
+      const link = this.#must<T.DocumentTicketLinkRecord>(
+        `INSERT INTO document_ticket_links (project_key,ticket_key,document_id,created_by,created_at) VALUES (?,?,?,?,?) RETURNING ${DTL}`,
         input.projectKey,
-        input.path,
-        createdBy,
-        now,
+        ticketKey,
+        created.document.id,
+        created.document.createdBy,
+        created.document.createdAt,
       );
-      const verSql = `INSERT INTO document_versions VALUES (?,1,?,?,?,?,?,?,?) RETURNING ${VC}`;
-      const version = this.#must<T.DocumentVersionRecord>(
-        verSql,
-        id,
-        input.size,
-        input.sha256,
-        contentType,
-        createdBy,
-        sessionId,
-        now,
-        via,
-      );
-      return { ok: true, document, version };
+      return { ok: true, document: created.document, version: created.version, link };
     });
   }
   getDocument(
@@ -561,5 +585,74 @@ export class SqliteGatewayStore {
       const document = this.#must<T.DocumentRecord>(updSql, nextVersion, doc.id, input.baseVersion);
       return { ok: true, document, version };
     });
+  }
+  attachDocumentToTicket(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+    createdBy?: string,
+  ): T.AttachDocumentToTicketResult {
+    return this.transaction((): T.AttachDocumentToTicketResult => {
+      const document = this.getDocument(scope, documentId, projectKey);
+      if (!document) return { ok: false, reason: "not_found" };
+      const existing = this.#get<T.DocumentTicketLinkRecord>(
+        `SELECT ${DTL} FROM document_ticket_links WHERE project_key=? AND ticket_key=? AND document_id=?`,
+        projectKey,
+        ticketKey,
+        document.id,
+      );
+      if (existing) return { ok: true, link: existing, document, created: false };
+      const link = this.#must<T.DocumentTicketLinkRecord>(
+        `INSERT INTO document_ticket_links (project_key,ticket_key,document_id,created_by,created_at) VALUES (?,?,?,?,?) RETURNING ${DTL}`,
+        projectKey,
+        ticketKey,
+        document.id,
+        createdBy ?? scope.userId,
+        this.#ts(),
+      );
+      return { ok: true, link, document, created: true };
+    });
+  }
+  detachDocumentFromTicket(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+  ): T.DetachDocumentFromTicketResult {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey))
+      return { ok: false, reason: "not_found" };
+    const changes = this.#chg(
+      "DELETE FROM document_ticket_links WHERE project_key=? AND ticket_key=? AND document_id=?",
+      projectKey,
+      ticketKey,
+      documentId,
+    );
+    return { ok: true, detached: changes > 0 };
+  }
+  listTicketDocuments(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+  ): T.TicketDocumentRecord[] | null {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) return null;
+    return this.#all<T.TicketDocumentRecord>(
+      `SELECT ${pfx("d.", DC)},l.created_by linkedBy,l.created_at linkedAt FROM document_ticket_links l JOIN documents d ON d.id=l.document_id AND d.project_key=l.project_key WHERE l.project_key=? AND l.ticket_key=? ORDER BY d.path,d.id`,
+      projectKey,
+      ticketKey,
+    );
+  }
+  listDocumentTickets(
+    scope: DocumentScope,
+    projectKey: string,
+    documentId: string,
+  ): T.DocumentTicketLinkRecord[] | null {
+    const document = this.getDocument(scope, documentId, projectKey);
+    if (!document) return null;
+    return this.#all<T.DocumentTicketLinkRecord>(
+      `SELECT ${DTL} FROM document_ticket_links WHERE project_key=? AND document_id=? ORDER BY ticket_key`,
+      projectKey,
+      document.id,
+    );
   }
 }

@@ -50,6 +50,7 @@ import {
 } from "./icons.tsx";
 import { ExecutionGraph } from "./loop-graph.tsx";
 import { PHASE_WORD, RunWorkflow } from "./loop-run.tsx";
+import { TicketDocumentsSection } from "./loop-ticket-docs.tsx";
 import { Markdown } from "./markdown.tsx";
 import { useNow } from "./now.ts";
 import {
@@ -1209,6 +1210,7 @@ type EditDraft = {
 export function TicketDrawer({
   projectKey,
   identifier,
+  locationId,
   summary,
   isParent = false,
   closing = false,
@@ -1223,6 +1225,7 @@ export function TicketDrawer({
 }: {
   projectKey: string;
   identifier: string;
+  locationId?: string | undefined;
   summary?: LoopTicket | undefined;
   isParent?: boolean | undefined;
   closing?: boolean;
@@ -1817,6 +1820,15 @@ export function TicketDrawer({
             )}
           </DetailSection>
 
+          <TicketDocumentsSection
+            projectKey={projectKey}
+            identifier={ticket.identifier}
+            locationId={locationId}
+            legacyDocuments={ticket.legacyDocuments}
+            closing={closing}
+            version={version}
+          />
+
           <DetailSection title={t("loop.detail.links")} count={ticket.links.length}>
             {ticket.links.length === 0 ? (
               <p data-slot="loop-detail-empty">{t("loop.detail.none")}</p>
@@ -1842,6 +1854,7 @@ export function useTicketDrawer(
   onOpen: (identifier: string) => void,
   onBack: () => void,
   onChatStarted: () => void,
+  locationId?: string | undefined,
   onOpenTicketChat?: OpenTicketChat | undefined,
 ) {
   const { t } = useI18n();
@@ -1949,6 +1962,7 @@ export function useTicketDrawer(
         key={drawerId}
         projectKey={projectKey}
         identifier={drawerId}
+        locationId={locationId}
         summary={openIdentifier !== undefined ? openSummary : sameProjectHeld?.summary}
         isParent={
           openIdentifier !== undefined ? openIsParent : (sameProjectHeld?.isParent ?? false)

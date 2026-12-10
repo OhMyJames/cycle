@@ -829,6 +829,7 @@ function useColumnMoves(root: RefObject<HTMLElement | null>) {
 
 export function Board({
   projectKey,
+  locationId,
   answer,
   openIdentifier,
   projectChatOpen = false,
@@ -841,6 +842,7 @@ export function Board({
   onChatStarted,
 }: {
   projectKey: string;
+  locationId?: string | undefined;
   answer: LoopBoardAnswer | "loading" | undefined;
   openIdentifier: string | undefined;
   projectChatOpen?: boolean | undefined;
@@ -866,6 +868,7 @@ export function Board({
     onOpen,
     onBack,
     onChatStarted,
+    locationId,
     onOpenTicketChat,
   );
 

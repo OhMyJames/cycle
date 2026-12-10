@@ -57,6 +57,7 @@ describe("migrations", () => {
       expect(tables).toEqual([
         "audit_logs",
         "auth_sessions",
+        "document_ticket_links",
         "document_versions",
         "documents",
         "gateway_tokens",

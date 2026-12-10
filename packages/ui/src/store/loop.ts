@@ -4,11 +4,15 @@ import type {
   LoopAction,
   LoopActResult,
   LoopActSurface,
+  LoopAttachTicketDocumentResult,
   LoopBoardAnswer,
   LoopCancelRunResult,
   LoopChatResult,
+  LoopCreateTicketDocumentInput,
+  LoopCreateTicketDocumentResult,
   LoopCreateTicketInput,
   LoopCreateTicketResult,
+  LoopDetachTicketDocumentResult,
   LoopDismissNoticesTarget,
   LoopGraphNodeAction,
   LoopGraphNodeEdits,
@@ -30,6 +34,7 @@ import type {
   LoopSurface,
   LoopTicketAnswer,
   LoopTicketChangeEvent,
+  LoopTicketDocumentsAnswer,
   LoopTimelineEntry,
   LoopUpdateTicketInput,
   LoopUpdateTicketResult,
@@ -467,6 +472,49 @@ export class LoopSlice {
   ): Promise<LoopUpdateTicketResult> =>
     this.#writeTicket(key, () => this.#kit.bridge.loopUpdateTicket(key, id, input));
 
+  loadTicketDocuments = (key: string, id: string): Promise<LoopTicketDocumentsAnswer> =>
+    this.#kit.bridge.loopTicketDocuments(key, id).catch(
+      (e): LoopTicketDocumentsAnswer => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline",
+      }),
+    );
+
+  attachTicketDocument = (
+    key: string,
+    id: string,
+    documentId: string,
+  ): Promise<LoopAttachTicketDocumentResult> =>
+    this.#kit.bridge.loopAttachTicketDocument(key, id, documentId).catch(
+      (e): LoopAttachTicketDocumentResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline",
+      }),
+    );
+
+  detachTicketDocument = (
+    key: string,
+    id: string,
+    documentId: string,
+  ): Promise<LoopDetachTicketDocumentResult> =>
+    this.#kit.bridge.loopDetachTicketDocument(key, id, documentId).catch(
+      (e): LoopDetachTicketDocumentResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline",
+      }),
+    );
+
+  createTicketDocument = (
+    key: string,
+    id: string,
+    input: LoopCreateTicketDocumentInput,
+  ): Promise<LoopCreateTicketDocumentResult> =>
+    this.#kit.bridge.loopCreateTicketDocument(key, id, input).catch(
+      (e): LoopCreateTicketDocumentResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported" : "offline",
+      }),
+    );
   saveTicketSteps = (
     key: string,
     id: string,

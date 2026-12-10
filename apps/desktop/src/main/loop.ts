@@ -492,7 +492,7 @@ const readTicket = async (
   if (c.kind === "no_server") return NO_SERVER;
   const p = c.kind === "ok" ? LP.LoopTicketDetailSchema.safeParse(c.result) : undefined;
   if (!p?.success) return UNREACHABLE;
-  const { attention, graph, updatedAt, agent, availableAgents, ...rest } = p.data;
+  const { attention, graph, updatedAt, legacyDocuments, agent, availableAgents, ...rest } = p.data;
   return {
     kind: "ok",
     ticket: {
@@ -500,6 +500,7 @@ const readTicket = async (
       ...(attention ? { attention } : {}),
       ...opt("graph", graph),
       ...opt("updatedAt", updatedAt),
+      ...opt("legacyDocuments", legacyDocuments),
       ...opt("agent", agent),
       ...opt("availableAgents", availableAgents),
     },
@@ -846,6 +847,98 @@ export const updateTicket = async (
   return done({ kind: "ok", identifier: p.data.key, ...opt("updatedAt", p.data.updatedAt) });
 };
 
+type GatewayRestResult =
+  | { kind: "ok"; data: unknown }
+  | { kind: "failed"; reason: string; message?: string };
+
+const statusReasonOf = (status: number): string =>
+  status === 400
+    ? "invalid_request"
+    : status === 401
+      ? "unauthorized"
+      : status === 403
+        ? "forbidden"
+        : status === 404
+          ? "not_found"
+          : status === 409
+            ? "conflict"
+            : status === 413
+              ? "payload_too_large"
+              : status === 503
+                ? "unavailable"
+                : `http_${status}`;
+
+const callGatewayRest = async (
+  gw: LoopGateway,
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+  ms = 20_000,
+): Promise<GatewayRestResult> => {
+  const st = gw.status?.();
+  if (st && (!st.open || st.state !== "signed-in")) return fail("no_server");
+  const issuer = gw.client().issuer.replace(/\/+$/, "");
+  if (!issuer) return fail("no_server");
+  const tok = await gw.tokenFor(issuer).catch(() => undefined);
+  if (tok === undefined) return fail("no_server");
+  const doFetch = gw.fetch ?? fetch;
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const send = async (bearer: string) => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), ms);
+    const headers: Record<string, string> = { authorization: `Bearer ${bearer}` };
+    if (payload !== undefined) headers["content-type"] = "application/json";
+    try {
+      return await doFetch(`${issuer}${path}`, {
+        method,
+        headers,
+        ...(payload !== undefined ? { body: payload } : {}),
+        signal: ctrl.signal,
+      });
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(t);
+    }
+  };
+  let res = await send(tok);
+  if (res?.status === 401) {
+    try {
+      await gw.renewNow();
+      res = await send(await gw.tokenFor(issuer));
+    } catch {
+      return fail("no_server");
+    }
+  }
+  if (!res) return fail("no_server");
+  let parsedBody: unknown;
+  try {
+    parsedBody = await res.json();
+  } catch {
+    parsedBody = undefined;
+  }
+  if (!res.ok) {
+    const err = LP.LoopTicketDocumentErrorSchema.safeParse(parsedBody);
+    if (err.success) {
+      return {
+        kind: "failed",
+        reason: err.data.error,
+        ...opt("message", err.data.message),
+      };
+    }
+    return fail(statusReasonOf(res.status));
+  }
+  return { kind: "ok", data: parsedBody };
+};
+
+const hasControlChar = (s: string): boolean => {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 0x1f || c === 0x7f) return true;
+  }
+  return false;
+};
+
 type LineSpan = { start: number; textEnd: number; end: number; text: string };
 type FenceState = { char: string; len: number } | undefined;
 
@@ -1014,6 +1107,150 @@ const isStepsEditableColumn = (stateType: unknown, column: unknown): boolean => 
     return norm === "backlog" || norm === "todo" || norm === "to do";
   }
   return false;
+};
+
+const ticketDocPathOf = (ticketKey: string, rawPath: string): string | undefined => {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.startsWith("/") || trimmed.endsWith("/")) return undefined;
+  if (trimmed.includes("\\") || hasControlChar(trimmed)) return undefined;
+  const segments = trimmed.split("/");
+  if (segments.some((s) => s.length === 0 || s === "." || s === "..")) return undefined;
+  const ticketDir = `tickets/${ticketKey}`;
+  if (trimmed === ticketDir) return undefined;
+  const prefix = `${ticketDir}/`;
+  const full = trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`;
+  return full.length <= 1024 ? full : undefined;
+};
+
+const enc = encodeURIComponent;
+
+export const listTicketDocuments = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+): Promise<UI.LoopTicketDocumentsAnswer> => {
+  const key = idOf(k, id);
+  if (!key) return fail("invalid_request");
+  if (!l) return fail("no_server");
+  const res = await callGatewayRest(
+    l.gateway,
+    "GET",
+    `/v1/projects/${enc(k as string)}/tickets/${enc(key)}/documents`,
+  );
+  if (res.kind !== "ok") return res;
+  const p = LP.LoopTicketDocumentsListResultSchema.safeParse(res.data);
+  return p.success ? { kind: "ok", documents: p.data.documents } : fail("invalid_response");
+};
+
+export const attachTicketDocument = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+  documentId: unknown,
+): Promise<UI.LoopAttachTicketDocumentResult> => {
+  const key = idOf(k, id);
+  const parsed = key
+    ? LP.LoopTicketDocumentsAttachParamsSchema.safeParse({ project: k, key, documentId })
+    : undefined;
+  if (!parsed?.success) return fail("invalid_request");
+  if (!l) return fail("no_server");
+  const res = await callGatewayRest(
+    l.gateway,
+    "POST",
+    `/v1/projects/${enc(parsed.data.project)}/tickets/${enc(parsed.data.key)}/documents`,
+    { documentId: parsed.data.documentId },
+  );
+  if (res.kind !== "ok") return res;
+  const p = LP.LoopTicketDocumentsAttachResultSchema.safeParse(res.data);
+  return p.success
+    ? { kind: "ok", link: p.data.link, document: p.data.document }
+    : fail("invalid_response");
+};
+
+export const detachTicketDocument = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+  documentId: unknown,
+): Promise<UI.LoopDetachTicketDocumentResult> => {
+  const key = idOf(k, id);
+  const parsed = key
+    ? LP.LoopTicketDocumentsDetachParamsSchema.safeParse({ project: k, key, documentId })
+    : undefined;
+  if (!parsed?.success) return fail("invalid_request");
+  if (!l) return fail("no_server");
+  const res = await callGatewayRest(
+    l.gateway,
+    "DELETE",
+    `/v1/projects/${enc(parsed.data.project)}/tickets/${enc(parsed.data.key)}/documents/${enc(parsed.data.documentId)}`,
+  );
+  if (res.kind !== "ok") return res;
+  const p = LP.LoopTicketDocumentsDetachResultSchema.safeParse(res.data);
+  return p.success ? { kind: "ok", detached: p.data.detached } : fail("invalid_response");
+};
+
+export const listDocumentTickets = async (
+  l: LoopOpt,
+  k: unknown,
+  documentId: unknown,
+): Promise<UI.LoopDocumentTicketsAnswer> => {
+  const parsed = validKey(k)
+    ? LP.LoopDocumentTicketsListParamsSchema.safeParse({ project: k, documentId })
+    : undefined;
+  if (!parsed?.success) return fail("invalid_request");
+  if (!l) return fail("no_server");
+  const res = await callGatewayRest(
+    l.gateway,
+    "GET",
+    `/v1/projects/${enc(parsed.data.project)}/documents/${enc(parsed.data.documentId)}/tickets`,
+  );
+  if (res.kind !== "ok") return res;
+  const p = LP.LoopDocumentTicketsListResultSchema.safeParse(res.data);
+  return p.success ? { kind: "ok", tickets: p.data.tickets } : fail("invalid_response");
+};
+
+export const createTicketDocument = async (
+  l: LoopOpt,
+  k: unknown,
+  id: unknown,
+  input: unknown,
+): Promise<UI.LoopCreateTicketDocumentResult> => {
+  const key = idOf(k, id);
+  if (!key || typeof input !== "object" || input === null) return fail("invalid_request");
+  const obj = input as Record<string, unknown>;
+  const parsed = LP.LoopTicketDocumentsCreateParamsSchema.safeParse({
+    project: k,
+    key,
+    path: obj.path,
+    content: obj.content,
+    ...opt("encoding", obj.encoding),
+    ...opt("contentType", obj.contentType),
+  });
+  if (!parsed.success) return fail("invalid_request");
+  const fullPath = ticketDocPathOf(key, parsed.data.path);
+  if (!fullPath) return fail("invalid_request");
+  if (!l) return fail("no_server");
+  const created = await callGatewayRest(
+    l.gateway,
+    "POST",
+    `/v1/projects/${enc(parsed.data.project)}/tickets/${enc(parsed.data.key)}/documents`,
+    {
+      path: fullPath,
+      content: parsed.data.content,
+      ...opt("encoding", parsed.data.encoding),
+      ...opt("contentType", parsed.data.contentType),
+      via: "desktop",
+    },
+  );
+  if (created.kind !== "ok") return created;
+  const p = LP.LoopTicketDocumentsCreateResultSchema.safeParse(created.data);
+  if (!p.success) return fail("invalid_response");
+  return {
+    kind: "ok",
+    document: p.data.document,
+    version: p.data.version,
+    link: p.data.link,
+  };
 };
 
 export const saveTicketSteps = async (

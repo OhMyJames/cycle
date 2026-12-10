@@ -103,4 +103,29 @@ export type AppendDocumentVersionResult =
   | { ok: true; document: DocumentRecord; version: DocumentVersionRecord }
   | { ok: false; reason: "not_found" }
   | { ok: false; reason: "conflict"; latestVersion: number };
+export type DocumentTicketLinkRecord = {
+  projectKey: string;
+  ticketKey: string;
+  documentId: string;
+  createdBy: string;
+  createdAt: string;
+};
+export type TicketDocumentRecord = DocumentRecord & {
+  linkedBy: string;
+  linkedAt: string;
+};
+export type AttachDocumentToTicketResult =
+  | { ok: true; link: DocumentTicketLinkRecord; document: DocumentRecord; created: boolean }
+  | { ok: false; reason: "not_found" };
+export type DetachDocumentFromTicketResult =
+  | { ok: true; detached: boolean }
+  | { ok: false; reason: "not_found" };
+export type CreateTicketDocumentResult =
+  | {
+      ok: true;
+      document: DocumentRecord;
+      version: DocumentVersionRecord;
+      link: DocumentTicketLinkRecord;
+    }
+  | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
 export type GatewayStore = SqliteGatewayStore;

@@ -103,6 +103,9 @@ export const EVENTS = {
     action: z.enum(["create", "update"]),
     result: z.enum(["success", "failure"]),
   }),
+  loop_ticket_document_acted: o({
+    action: z.enum(["attach", "detach", "create", "view"]),
+  }),
   loop_project_chat_opened: o({
     result: z.enum([
       "created",
@@ -555,6 +558,7 @@ export const UI_EVENTS = [
   "loop_board_view_changed",
   "loop_ticket_chat",
   "loop_tickets_acted",
+  "loop_ticket_document_acted",
   "loop_session_joined",
   "loop_run_viewed",
   "loop_graph_viewed",

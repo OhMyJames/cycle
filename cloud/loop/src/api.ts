@@ -848,6 +848,21 @@ export class LoopApiHandler {
       } catch {}
       if (graph) break;
     }
+    let legacyDocuments: P.LoopLegacyDocument[] | undefined;
+    if (tr.listIssueDocuments) {
+      try {
+        const docs = await tr.listIssueDocuments(issue);
+        if (docs.length > 0) {
+          legacyDocuments = docs.map((d) => ({
+            id: d.id,
+            title: d.title,
+            version: d.version,
+            locked: d.locked,
+            archived: d.archived,
+          }));
+        }
+      } catch {}
+    }
     return {
       identifier: issue.key,
       title: issue.title,
@@ -861,6 +876,7 @@ export class LoopApiHandler {
       links: linksOf(issue.development, issue.description),
       ...(graph ? { graph: graphOf(graph, roles) } : {}),
       updatedAt: issue.updatedAt ?? null,
+      ...(legacyDocuments ? { legacyDocuments } : {}),
       agent: typeof db.ticketAgent === "function" ? db.ticketAgent(parsed.number) : null,
       availableAgents: await this.#runnableAgents(),
     };
