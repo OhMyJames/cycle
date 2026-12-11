@@ -269,3 +269,34 @@ test("in-Loop ticket hides new chat button, shows open existing chat when mapped
   expect(within(drawer2).queryByRole("button", { name: /Talk with an agent/ })).toBeNull();
   expect(within(drawer2).queryByRole("button", { name: /Open ticket chat/ })).toBeNull();
 });
+
+test("ticket chat input keeps focus on every typed character", async () => {
+  const todoTicket: LoopTicket = {
+    identifier: "CYC-702",
+    title: "Keep typing focus",
+    priority: "medium",
+    column: "Todo",
+    chat: "new",
+  };
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: baseBoard({ todo: [todoTicket] }) },
+    loopTickets: { "CYC-702": detailOf(todoTicket, { chat: "new" }) },
+    loopChat: { kind: "started", locationId: "local", sessionId: "tc-702" },
+    snapshot: () => history(),
+  });
+
+  await user.click(await screen.findByRole("button", { name: "Keep typing focus" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-702" });
+  await user.click(within(drawer).getByRole("button", { name: "Talk with an agent CYC-702" }));
+  const panel = await screen.findByRole("complementary", { name: "Ticket chat · CYC-702" });
+  const input = await within(panel).findByRole("textbox", { name: "Message" });
+  await user.click(input);
+  expect(document.activeElement).toBe(input);
+
+  for (const char of "hello world") {
+    await user.keyboard(char);
+    expect(document.activeElement, `after typing "${char}"`).toBe(input);
+  }
+  expect(input.textContent).toBe("hello world");
+});

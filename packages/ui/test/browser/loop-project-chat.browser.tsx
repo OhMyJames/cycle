@@ -8,7 +8,7 @@ import type {
   LoopTicketDetail,
 } from "../../src/api.ts";
 import { emptyConversation } from "../../src/model/index.ts";
-import { type FakeOptions, mountLoop } from "./mount.tsx";
+import { type FakeOptions, history, mountLoop } from "./mount.tsx";
 
 const TICKET_CHANGED = "_cycle/tickets/changed";
 
@@ -350,4 +350,61 @@ test("agent ticket create and edit show change cards with before/after title and
   expect(cards.length).toBe(2);
   await user.click(cards[1] as HTMLButtonElement);
   expect(await screen.findByRole("heading", { name: "Support backlog quick filter" })).toBeTruthy();
+});
+
+test("project chat input keeps focus on every typed character while history, a suggestion and background updates are present", async () => {
+  const mounted = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: baseBoard() },
+    loopProjectChat: () => ({
+      kind: "started",
+      locationId: "local",
+      sessionId: "pc-cyc",
+      created: false,
+    }),
+    snapshot: () =>
+      history(
+        {
+          sessionUpdate: "user_message",
+          messageId: "u-0",
+          content: [{ type: "text", text: "Earlier question" }],
+        } as unknown as SessionUpdate,
+        {
+          sessionUpdate: "agent_message",
+          messageId: "a-0",
+          content: [{ type: "text", text: "Earlier answer" }],
+        } as unknown as SessionUpdate,
+        {
+          sessionUpdate: "_cycle/prompt_suggestion",
+          suggestion: "Break the backlog into tickets",
+        } as unknown as SessionUpdate,
+      ),
+  });
+  const { user, emit } = mounted;
+
+  await user.click(await screen.findByRole("button", { name: "Project chat" }));
+  const panel = await screen.findByRole("complementary", { name: "Project chat" });
+  const input = await within(panel).findByRole("textbox", { name: "Message" });
+  await within(panel).findByText("Earlier answer");
+  await user.click(input);
+  expect(document.activeElement).toBe(input);
+
+  let version = 3;
+  for (const [index, char] of Array.from("hello world").entries()) {
+    await user.keyboard(char);
+    expect(document.activeElement, `after typing "${char}"`).toBe(input);
+    version += 1;
+    emit({
+      type: "update",
+      locationId: "local",
+      sessionId: "pc-cyc",
+      version,
+      update: {
+        sessionUpdate: "_cycle/prompt_suggestion",
+        suggestion: `Suggestion ${index}`,
+      } as unknown as SessionUpdate,
+    });
+    expect(document.activeElement, `after update ${index}`).toBe(input);
+  }
+  expect(input.textContent).toBe("hello world");
 });
