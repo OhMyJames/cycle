@@ -130,7 +130,6 @@ describe("Loop gateway session state machine", () => {
     expect(status).toEqual({ kind: "responding", decision: "approve" });
     expect(permissionActionsFor(status)).toEqual({ canAnswer: false, showButtons: true });
 
-    // A second click while responding is ignored (does not switch decision to deny).
     const dup = beginPermissionAnswer(responding, "req-1", "deny");
     expect(dup).toBe(responding);
   });
@@ -216,7 +215,6 @@ describe("Loop gateway session state machine", () => {
       });
       expect(permissionActionsFor(status)).toEqual({ canAnswer: true, showButtons: true });
 
-      // Retrying from a retryable failure transitions back to responding.
       const retried = beginPermissionAnswer(failed, "req-1", "approve");
       expect(permissionStatusOf(retried, "req-1")).toEqual({
         kind: "responding",
@@ -249,5 +247,33 @@ describe("Loop gateway session state machine", () => {
     });
     if (refreshed.kind !== "ready") throw new Error("expected ready");
     expect(refreshed.pendingPermissions.map((p) => p.requestId)).toEqual(["req-1"]);
+  });
+
+  test("failed refresh preserves ready transcript and in-flight state with a non-destructive refreshError", () => {
+    const ready = applyLoopSessionAnswer(initialLoopSessionState(), readyAnswer());
+    const inFlight = beginPermissionAnswer(ready, "req-1", "approve");
+    const afterFail = applyLoopSessionAnswer(inFlight, {
+      kind: "failed",
+      reason: "executor_offline",
+      message: "temporary disconnect",
+    });
+
+    expect(afterFail.kind).toBe("ready");
+    if (afterFail.kind !== "ready") throw new Error("expected ready");
+    expect(afterFail.entries).toHaveLength(2);
+    expect(afterFail.pendingPermissions).toEqual([pendingPerm]);
+    expect(permissionStatusOf(afterFail, "req-1")).toEqual({
+      kind: "responding",
+      decision: "approve",
+    });
+    expect(afterFail.refreshError).toEqual({
+      reason: "executor_offline",
+      message: "temporary disconnect",
+    });
+
+    const recovered = applyLoopSessionAnswer(afterFail, readyAnswer());
+    expect(recovered.kind).toBe("ready");
+    if (recovered.kind !== "ready") throw new Error("expected ready");
+    expect(recovered.refreshError).toBeUndefined();
   });
 });

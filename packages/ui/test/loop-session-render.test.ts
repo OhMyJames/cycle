@@ -69,7 +69,6 @@ describe("LoopGatewaySessionView static markup render", () => {
       permissionStates: { "req-42": { kind: "pending" } },
     });
 
-    // Renders header and session entries.
     expect(html).toContain("[CYC-669] Dev");
     expect(html).toContain("Implement the gateway session viewer.");
     expect(html).toContain("Checking existing panel structure.");
@@ -78,11 +77,9 @@ describe("LoopGatewaySessionView static markup render", () => {
     expect(html).toContain("Waiting for permission approval.");
     expect(html).toContain(enUS["loop.session.truncated"]);
 
-    // Untrusted assistant output must not render executable HTML or javascript: links.
     expect(html).not.toContain("<script");
     expect(html).not.toContain("javascript:alert");
 
-    // Renders pending permission with both Approve and Deny actions.
     expect(html).toContain('data-slot="permissions"');
     expect(html).toContain("Run shell command");
     expect(html).toContain("bun test ./packages/ui/test/loop-session-render.test.ts");
@@ -184,5 +181,29 @@ describe("LoopGatewaySessionView static markup render", () => {
     });
     expect(emptyHtml).toContain(enUS["loop.session.empty.title"]);
     expect(emptyHtml).not.toContain('data-kind="loop-permission-approve"');
+  });
+
+  test("renders non-destructive refreshError banner alongside existing transcript and pending permissions", () => {
+    const html = renderView({
+      kind: "ready",
+      sessionId: "sess-1",
+      state: "waiting",
+      entries: sampleEntries,
+      truncated: false,
+      pendingPermissions: [samplePermission],
+      permissionStates: { "req-42": { kind: "responding", decision: "approve" } },
+      refreshError: {
+        reason: "executor_offline",
+        message: "executor reconnecting",
+      },
+    });
+
+    expect(html).toContain('data-slot="loop-session-refresh-error"');
+    expect(html).toContain('role="alert"');
+    expect(html).toContain(enUS["loop.session.loadFail.executor_offline"]);
+    expect(html).toContain("executor reconnecting");
+    expect(html).toContain("Implement the gateway session viewer.");
+    expect(html).toContain("Run shell command");
+    expect(html).toContain(enUS["loop.session.permission.approving"]);
   });
 });

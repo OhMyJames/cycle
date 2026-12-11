@@ -175,8 +175,8 @@ const setupGatewayWithExecutor = async (fake: ReturnType<typeof fakeAgent>) => {
             workers: 1,
             labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
             readSession: (sessionId, readOpts) => sessions.readSession(sessionId, readOpts),
-            answerPermission: (sessionId, requestId, decision) =>
-              sessions.answerPermission(sessionId, requestId, decision),
+            answerPermission: (sessionId, requestId, decision, actor) =>
+              sessions.answerPermission(sessionId, requestId, decision, actor),
             hasSession: (sessionId) => sessions.hasSession(sessionId),
           },
         };
@@ -437,6 +437,19 @@ describe("cloud/gateway Loop session read and permission answer (/loop/rpc)", ()
 
     await turnPromise;
     expect(answerSeen).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    const alphaStore = env.loopStores.get("team.ALPHA");
+    if (!alphaStore) throw new Error("missing alpha store");
+    await waitUntil(() =>
+      alphaStore.eventsSync().some((e) => e.run === "ALPHA-1" && e.kind === "permission_answered"),
+    );
+    const answeredEvent = alphaStore
+      .eventsSync()
+      .find((e) => e.run === "ALPHA-1" && e.kind === "permission_answered");
+    expect(answeredEvent).toMatchObject({
+      answer: "allow",
+      actor: "alice (alice@example.com)",
+    });
   });
 
   test("relays deny decision and returns session_ended after turn finishes", async () => {
@@ -563,6 +576,117 @@ describe("cloud/gateway Loop session read and permission answer (/loop/rpc)", ()
     expect(answerOffline).toMatchObject({ status: "failed", reason: "executor_offline" });
 
     void turnPromise;
+  });
+
+  test("catches unexpected daemon errors in readSession and answerPermission as executor_offline instead of HTTP 500", async () => {
+    const gwDataDir = makeTempDir("gw-err-");
+    const store = new SqliteGatewayStore(":memory:");
+    store.createProject(makeProjectInput("team.ALPHA"));
+    const alice = addUser(store, "alice", "cyc_gw_alice_err");
+    store.addProjectMember("team.ALPHA", alice.id);
+
+    const config = loadConfig(
+      {
+        CYCLE_GATEWAY_BASE_URL: "http://127.0.0.1:0/gateway",
+        CYCLE_GATEWAY_DATA_DIR: gwDataDir,
+        CYCLE_GATEWAY_UPSTREAM_ISSUER: "https://auth.test/application/o/cycle-gateway/",
+        CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: "cid",
+        CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: "secret",
+      },
+      { mkdir: true },
+    );
+
+    const app = await createGatewayApp({
+      config,
+      store,
+      key: generateSigningKey(),
+      loopOptions: {
+        startWorkers: false,
+        setUpProject: async (file: ConfigFile, opts) => {
+          if (!opts.sharedDb || !opts.loopDir) throw new Error("expected sharedDb and loopDir");
+          const projectStore = SqliteStore.forProject(
+            opts.sharedDb,
+            opts.loopDir,
+            file.projectKey,
+            () => new Date(),
+          );
+          return {
+            name: file.projectKey,
+            pipeline: {
+              step: async () => ({ status: "idle" }),
+              watch: async () => {},
+              intervalSeconds: 60,
+            },
+            release: async () => {},
+            close: async () => {},
+            workers: 1,
+            api: {
+              projectKey: file.projectKey,
+              tracker: makeFakeTracker(file.projectKey),
+              store: projectStore,
+              workers: 1,
+              labels: { auto: "auto", pending: "待批准", skip: "Loop 跳过" },
+              hasSession: (sid) => sid === "s-boom",
+              readSession: async () => {
+                throw Object.assign(new Error("daemon internal error"), { code: -32603 });
+              },
+              answerPermission: async () => {
+                throw Object.assign(new Error("daemon permission boom"), { code: -32603 });
+              },
+            },
+          };
+        },
+      },
+    });
+    await app.loop.settled();
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: app.fetch,
+      websocket: app.websocket,
+    });
+    cleanups.push(async () => {
+      await app.close();
+      server.stop(true);
+      store.close();
+    });
+
+    const callRpc = async (method: string, params: unknown) => {
+      const res = await fetch(`http://127.0.0.1:${server.port}/gateway/loop/rpc`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer cyc_gw_alice_err",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return { status: res.status, body: (await res.json()) as { result?: unknown } };
+    };
+
+    const readRes = await callRpc(LP.LOOP_SESSION_GET, {
+      project: "team.ALPHA",
+      sessionId: "s-boom",
+    });
+    expect(readRes.status).toBe(200);
+    expect(LP.LoopSessionGetResultSchema.parse(readRes.body.result)).toMatchObject({
+      status: "failed",
+      reason: "executor_offline",
+      message: expect.stringContaining("daemon internal error"),
+    });
+
+    const ansRes = await callRpc(LP.LOOP_SESSION_PERMISSION_ANSWER, {
+      project: "team.ALPHA",
+      sessionId: "s-boom",
+      requestId: "req-1",
+      decision: "approve",
+    });
+    expect(ansRes.status).toBe(200);
+    expect(LP.LoopSessionPermissionAnswerResultSchema.parse(ansRes.body.result)).toMatchObject({
+      status: "failed",
+      reason: "executor_offline",
+      message: expect.stringContaining("daemon permission boom"),
+    });
   });
 
   test("injectVerifiedActor overwrites forged actor for loop/session/permission/answer", () => {

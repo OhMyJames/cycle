@@ -4738,7 +4738,6 @@ test("CYC-669: LoopSessionPanel opens without executor connection and answers pe
     within(panel).getByText("bun test ./cloud/gateway/test/loop-sessions.test.ts"),
   ).toBeTruthy();
 
-  // Approve the first pending permission.
   const firstCard = within(panel).getByRole("region", { name: "Run shell command" });
   await user.click(within(firstCard).getByRole("button", { name: "Approve" }));
   await waitFor(() =>
@@ -4753,8 +4752,8 @@ test("CYC-669: LoopSessionPanel opens without executor connection and answers pe
   expect(await within(firstCard).findByText("Approved. The session will continue.")).toBeTruthy();
   expect(within(firstCard).queryByRole("button", { name: "Approve" })).toBeNull();
   expect(within(firstCard).queryByRole("button", { name: "Deny" })).toBeNull();
+  await waitFor(() => expect(fake.named("loopSession").length).toBeGreaterThanOrEqual(2));
 
-  // Second permission returns already_answered: never shown as approved, buttons removed.
   const secondCard = within(panel).getByRole("region", { name: "Write release notes" });
   await user.click(within(secondCard).getByRole("button", { name: "Deny" }));
   expect(
@@ -4762,4 +4761,116 @@ test("CYC-669: LoopSessionPanel opens without executor connection and answers pe
   ).toBeTruthy();
   expect(within(secondCard).queryByText("Approved. The session will continue.")).toBeNull();
   expect(within(secondCard).queryByRole("button", { name: "Approve" })).toBeNull();
+  await waitFor(() => expect(fake.named("loopSession").length).toBeGreaterThanOrEqual(3));
+});
+
+test("CYC-669: gateway LoopSessionPanel polls active sessions and keeps transcript on failed refresh", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  let readCall = 0;
+  const fake = fakeBridge({
+    connected: false,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({}) },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            key: "run-669-poll",
+            id: "CYC-669",
+            title: "Poll active Loop session",
+            kind: "dev",
+            state: "active",
+            phase: "dev",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-poll-669",
+                label: "dev",
+                role: "dev",
+                status: "running",
+                sessionId: "sess-poll-669",
+                startedAt: null,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+    loopSession: () => {
+      readCall += 1;
+      if (readCall === 1) {
+        return {
+          kind: "ok",
+          sessionId: "sess-poll-669",
+          state: "active",
+          entries: [{ seq: 1, kind: "assistant", text: "Initial active output." }],
+          truncated: false,
+          pendingPermissions: [],
+        };
+      }
+      if (readCall === 2) {
+        return {
+          kind: "failed",
+          reason: "executor_offline",
+          message: "executor reconnecting",
+        };
+      }
+      return {
+        kind: "ok",
+        sessionId: "sess-poll-669",
+        state: "ended",
+        entries: [
+          { seq: 1, kind: "assistant", text: "Initial active output." },
+          { seq: 2, kind: "assistant", text: "Completed after reconnect." },
+        ],
+        truncated: false,
+        pendingPermissions: [],
+      };
+    },
+  });
+
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Loop" }));
+  await openOverviewProject(user, "Cycle");
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Poll active Loop session");
+
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  expect(await within(panel).findByText("Initial active output.")).toBeTruthy();
+
+  await waitFor(
+    () => {
+      expect(within(panel).getByRole("alert").textContent).toContain("executor reconnecting");
+    },
+    { timeout: 6_000 },
+  );
+  expect(within(panel).getByText("Initial active output.")).toBeTruthy();
+
+  await user.click(
+    within(within(panel).getByRole("alert")).getByRole("button", { name: "Reload session" }),
+  );
+  expect(await within(panel).findByText("Completed after reconnect.")).toBeTruthy();
+  expect(within(panel).queryByRole("alert")).toBeNull();
 });

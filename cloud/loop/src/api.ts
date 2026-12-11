@@ -61,6 +61,7 @@ export type ProjectApi = {
     sessionId: string,
     requestId: string,
     decision: P.LoopPermissionDecision,
+    actor?: string,
   ) => Promise<P.LoopSessionPermissionAnswerResult>;
   hasSession?: (sessionId: string) => boolean;
 };

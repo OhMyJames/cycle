@@ -19,6 +19,7 @@ const RESOURCE_NOT_FOUND = -32002;
 const MAX_SESSION_ENTRIES = 200;
 const MAX_ENTRY_TEXT_CHARS = 16_000;
 const MAX_TRACKED_SESSIONS = 100;
+const MAX_ENDED_SESSIONS = 500;
 const MAX_SETTLED_REQUESTS = 500;
 const DEFAULT_READ_LIMIT = 100;
 export type WorktreeClient = {
@@ -239,18 +240,34 @@ export class SharedDaemonClient {
     this.#unclaimed.clear();
   }
   #bufferOf(sid: string): SessionBuffer {
-    let buf = this.#history.get(sid);
-    if (!buf) {
-      if (this.#history.size >= MAX_TRACKED_SESSIONS) {
-        const oldest = this.#history.keys().next().value;
-        if (oldest !== undefined) {
-          this.#history.delete(oldest);
-          this.#watched.delete(oldest);
+    const existing = this.#history.get(sid);
+    if (existing) {
+      this.#history.delete(sid);
+      this.#history.set(sid, existing);
+      return existing;
+    }
+    if (this.#history.size >= MAX_TRACKED_SESSIONS) {
+      let victim: string | undefined;
+      for (const [k, v] of this.#history) {
+        if (v.state !== "active") {
+          victim = k;
+          break;
         }
       }
-      buf = { entries: [], toolIndex: new Map(), truncated: false, state: "idle", nextSeq: 1 };
-      this.#history.set(sid, buf);
+      victim ??= this.#history.keys().next().value;
+      if (victim !== undefined) {
+        this.#history.delete(victim);
+        this.#watched.delete(victim);
+      }
     }
+    const buf: SessionBuffer = {
+      entries: [],
+      toolIndex: new Map(),
+      truncated: false,
+      state: "idle",
+      nextSeq: 1,
+    };
+    this.#history.set(sid, buf);
     return buf;
   }
   #trimBuffer(buf: SessionBuffer): void {
@@ -689,6 +706,7 @@ export class DaemonSessions implements Sessions {
     sessionId: string,
     requestId: string,
     decision: LP.LoopPermissionDecision,
+    actor?: string,
   ): Promise<LP.LoopSessionPermissionAnswerResult> {
     if (this.#client.state !== "connected")
       return { status: "failed", reason: "executor_offline", message: "executor is offline" };
@@ -716,7 +734,6 @@ export class DaemonSessions implements Sessions {
         reason: "not_found",
         message: "no matching option for permission decision",
       };
-    // Claim the waiter atomically before settling so concurrent duplicate answers fail.
     this.#waiters.delete(requestId);
     this.#waiterSession.delete(requestId);
     const settled = this.#left.settle(requestId, answer);
@@ -724,6 +741,7 @@ export class DaemonSessions implements Sessions {
       this.#emit(settled.left.run, "permission_answered", {
         ...settled.left.data,
         answer: settled.answer,
+        ...(actor !== undefined && actor !== "" ? { actor } : {}),
       });
     } else {
       this.#left.markSettled(requestId);
@@ -732,6 +750,14 @@ export class DaemonSessions implements Sessions {
     const turn = this.#turns.get(sessionId);
     if (turn && turn.waiting === 0) this.#hooks.onPermissionResolved?.(sessionId);
     return { status: "ok", sessionId, requestId, decision };
+  }
+  #markEnded(sessionId: string): void {
+    this.#ended.delete(sessionId);
+    this.#ended.add(sessionId);
+    if (this.#ended.size > MAX_ENDED_SESSIONS) {
+      const oldest = this.#ended.values().next().value;
+      if (oldest !== undefined) this.#ended.delete(oldest);
+    }
   }
   async create(input: Parameters<Sessions["create"]>[0]) {
     await this.#connected();
@@ -901,7 +927,7 @@ export class DaemonSessions implements Sessions {
     } finally {
       disarm();
       this.#turns.delete(sessionId);
-      this.#ended.add(sessionId);
+      this.#markEnded(sessionId);
       for (const [reqId, sid] of [...this.#waiterSession]) {
         if (sid === sessionId) {
           const w = this.#waiters.get(reqId);

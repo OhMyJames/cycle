@@ -181,7 +181,12 @@ test("readSession exposes content and pending permission, approve continues sess
   expect(perm.command).toBe("curl");
   expect(perm.title).toBe("Allow it?");
 
-  const answered = await sessions.answerPermission(sessionId, perm.requestId, "approve");
+  const answered = await sessions.answerPermission(
+    sessionId,
+    perm.requestId,
+    "approve",
+    "Alice (alice@example.com)",
+  );
   expect(LoopSessionPermissionAnswerResultSchema.parse(answered)).toEqual({
     status: "ok",
     sessionId,
@@ -205,7 +210,12 @@ test("readSession exposes content and pending permission, approve continues sess
   // Wait past the notice delay to confirm the timer was cleared.
   await new Promise((r) => setTimeout(r, 80));
   expect(noticeFired).toBe(false);
-  expect(events.filter((e) => e.kind === "permission_answered")).toHaveLength(1);
+  const answeredEvents = events.filter((e) => e.kind === "permission_answered");
+  expect(answeredEvents).toHaveLength(1);
+  expect(answeredEvents[0]?.data).toMatchObject({
+    answer: "allow",
+    actor: "Alice (alice@example.com)",
+  });
 }, 10_000);
 
 test("deny answers pending permission with rejection and continues session", async () => {
@@ -381,3 +391,62 @@ test("unknown session or request returns explicit not_found / session_not_found 
   const missingAnswer = await sessions.answerPermission("does-not-exist", "req-x", "approve");
   expect(missingAnswer).toMatchObject({ status: "failed", reason: "not_found" });
 }, 10_000);
+
+test("SharedDaemonClient preserves active session buffer over older ended sessions when evicting", async () => {
+  let releaseActive: (() => void) | undefined;
+  let activeStarted = false;
+  const {
+    shared,
+    sessions,
+    sessionId: activeId,
+  } = await setup(
+    fakeAgent({
+      onPrompt: async ({ prompt, say }) => {
+        const text = JSON.stringify(prompt);
+        if (text.includes("hold-active")) {
+          await say({
+            sessionUpdate: "agent_message_chunk",
+            messageId: "m-active",
+            content: { type: "text", text: "still running" },
+          });
+          activeStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseActive = resolve;
+          });
+          return undefined;
+        }
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m-done",
+          content: { type: "text", text: "done" },
+        });
+        return undefined;
+      },
+    }),
+  );
+
+  const activeTurn = sessions.turn(activeId, "hold-active", context);
+  await waitFor(() => activeStarted);
+
+  const endedIds: string[] = [];
+  for (let i = 0; i < 105; i++) {
+    const { sessionId } = await sessions.create({
+      role: "dev",
+      agent: "fake",
+      title: `s-${i}`,
+      cwd: "/tmp",
+    });
+    await sessions.turn(sessionId, `msg-${i}`, context);
+    endedIds.push(sessionId);
+  }
+
+  expect(shared.sessionState(activeId)).toBe("active");
+  const readActive = await sessions.readSession(activeId);
+  expect(readActive.status).toBe("ok");
+  if (readActive.status !== "ok") throw new Error("expected ok");
+  expect(readActive.entries.some((e) => e.text.includes("still running"))).toBe(true);
+  expect(shared.sessionState(endedIds[0] ?? "")).toBeUndefined();
+
+  releaseActive?.();
+  await activeTurn;
+}, 20_000);

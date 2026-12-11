@@ -486,14 +486,24 @@ export async function createLoopControlPlane(
           reason: "executor_offline",
           message: "executor is offline",
         } satisfies LP.LoopSessionGetResult);
-      const res = await api.readSession(sessionId, { limit });
-      log(`loop api ${rpc.method} ${res.status}`);
-      return rpcOk(res);
+      try {
+        const res = await api.readSession(sessionId, { limit });
+        log(`loop api ${rpc.method} ${res.status}`);
+        return rpcOk(res);
+      } catch (err) {
+        const message = H.errMsg(err).slice(0, 500);
+        log(`loop api ${rpc.method} error: ${message}`);
+        return rpcOk({
+          status: "failed",
+          reason: "executor_offline",
+          message,
+        } satisfies LP.LoopSessionGetResult);
+      }
     }
     if (rpc.method === LP.LOOP_SESSION_PERMISSION_ANSWER) {
       const parsed = LP.LoopSessionPermissionAnswerParamsSchema.safeParse(msg.params);
       if (!parsed.success) return rpcInvalid();
-      const { project, sessionId, requestId, decision } = parsed.data;
+      const { project, sessionId, requestId, decision, actor } = parsed.data;
       if (allow && !allow(project))
         return rpcOk({
           status: "failed",
@@ -513,9 +523,19 @@ export async function createLoopControlPlane(
           reason: "executor_offline",
           message: "executor is offline",
         } satisfies LP.LoopSessionPermissionAnswerResult);
-      const res = await api.answerPermission(sessionId, requestId, decision);
-      log(`loop api ${rpc.method} ${res.status}`);
-      return rpcOk(res);
+      try {
+        const res = await api.answerPermission(sessionId, requestId, decision, actor);
+        log(`loop api ${rpc.method} ${res.status}`);
+        return rpcOk(res);
+      } catch (err) {
+        const message = H.errMsg(err).slice(0, 500);
+        log(`loop api ${rpc.method} error: ${message}`);
+        return rpcOk({
+          status: "failed",
+          reason: "executor_offline",
+          message,
+        } satisfies LP.LoopSessionPermissionAnswerResult);
+      }
     }
     const reply = await L.answerLoopMessage(
       cachedConfig,

@@ -26,6 +26,11 @@ export type LoopPermissionItemStatus =
       message?: string | undefined;
     };
 
+export type LoopGatewaySessionRefreshError = {
+  reason: LoopSessionReadFailure;
+  message?: string | undefined;
+};
+
 export type LoopGatewaySessionState =
   | { kind: "loading" }
   | {
@@ -41,6 +46,7 @@ export type LoopGatewaySessionState =
       truncated: boolean;
       pendingPermissions: LoopPendingPermission[];
       permissionStates: Record<string, LoopPermissionItemStatus>;
+      refreshError?: LoopGatewaySessionRefreshError | undefined;
     };
 
 export type LoopSessionPanelMode = "direct" | "gateway";
@@ -100,17 +106,25 @@ export const applyLoopSessionAnswer = (
   answer: LoopSessionAnswer,
 ): LoopGatewaySessionState => {
   if (answer.kind === "failed") {
-    return {
-      kind: "error",
+    const failure: LoopGatewaySessionRefreshError = {
       reason: answer.reason,
       ...(answer.message !== undefined ? { message: answer.message } : {}),
     };
+    if (prev.kind === "ready") {
+      return { ...prev, refreshError: failure };
+    }
+    return { kind: "error", ...failure };
   }
   const permissionStates: Record<string, LoopPermissionItemStatus> = {};
   for (const perm of answer.pendingPermissions) {
     const existing = prev.kind === "ready" ? prev.permissionStates[perm.requestId] : undefined;
     permissionStates[perm.requestId] =
-      existing?.kind === "responding" ? existing : { kind: "pending" };
+      existing &&
+      (existing.kind === "responding" ||
+        existing.kind === "answered" ||
+        existing.kind === "already_answered")
+        ? existing
+        : { kind: "pending" };
   }
   return {
     kind: "ready",

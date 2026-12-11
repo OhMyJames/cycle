@@ -263,6 +263,31 @@ export function LoopGatewaySessionView({
         </div>
       ) : (
         <>
+          {state.refreshError !== undefined ? (
+            <div data-slot="loop-session-refresh-error" role="alert">
+              <div data-slot="loop-session-refresh-error-body">
+                <WarningIcon size={16} aria-hidden="true" />
+                <div data-slot="loop-session-refresh-error-text">
+                  <p>{t(`loop.session.loadFail.${state.refreshError.reason}`)}</p>
+                  {state.refreshError.message !== undefined && state.refreshError.message !== "" ? (
+                    <span data-slot="loop-session-refresh-error-detail">
+                      {state.refreshError.message}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <Button
+                data-variant="ghost"
+                data-size="sm"
+                aria-disabled={refreshing || undefined}
+                onClick={() => {
+                  if (!refreshing) onRefresh();
+                }}
+              >
+                {t("loop.session.refresh")}
+              </Button>
+            </div>
+          ) : null}
           {state.entries.length === 0 ? (
             <div data-slot="loop-session-panel-state">
               <StateBlock
@@ -310,6 +335,8 @@ export function LoopGatewaySessionView({
   );
 }
 
+const LOOP_SESSION_POLL_MS = 3_000;
+
 function GatewayLoopSessionPanel({
   projectKey,
   sessionId,
@@ -328,6 +355,7 @@ function GatewayLoopSessionPanel({
   const store = useAppStore();
   const [state, setState] = useState<LoopGatewaySessionState>(initialLoopSessionState);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshingRef = useRef(false);
   const loadReq = useRef(0);
   const activeKey = `${projectKey}:${sessionId}`;
   const activeKeyRef = useRef(activeKey);
@@ -337,9 +365,11 @@ function GatewayLoopSessionPanel({
     (reset: boolean) => {
       const req = ++loadReq.current;
       if (reset) setState(initialLoopSessionState());
+      refreshingRef.current = true;
       setRefreshing(true);
       void store.readLoopSession(projectKey, sessionId).then((answer) => {
         if (loadReq.current !== req) return;
+        refreshingRef.current = false;
         setRefreshing(false);
         setState((prev) => applyLoopSessionAnswer(prev, answer));
       });
@@ -351,8 +381,20 @@ function GatewayLoopSessionPanel({
     load(true);
     return () => {
       loadReq.current += 1;
+      refreshingRef.current = false;
     };
   }, [load]);
+
+  const shouldPoll =
+    state.kind === "ready" && (state.state === "active" || state.state === "waiting");
+
+  useEffect(() => {
+    if (!shouldPoll) return;
+    const timer = setInterval(() => {
+      if (!refreshingRef.current) load(false);
+    }, LOOP_SESSION_POLL_MS);
+    return () => clearInterval(timer);
+  }, [shouldPoll, load]);
 
   const handleAnswer = useCallback(
     (requestId: string, decision: LoopPermissionDecision) => {
@@ -366,10 +408,11 @@ function GatewayLoopSessionPanel({
           (result.kind === "failed" && result.reason === "already_answered")
         ) {
           void store.loadLoopNotices(projectKey);
+          load(false);
         }
       });
     },
-    [store, projectKey, sessionId],
+    [store, projectKey, sessionId, load],
   );
 
   return (
