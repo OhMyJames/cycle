@@ -45,11 +45,28 @@ afterEach(async () => {
 type ImportedBundle = {
   size: number;
   refs: readonly { src: string; dst: string }[];
+  prerequisites: string[];
+};
+
+const parseBundlePrerequisites = (bundle: Buffer): string[] => {
+  const sep = bundle.indexOf("\n\n");
+  const header = (sep === -1 ? bundle : bundle.subarray(0, sep)).toString("utf8");
+  const prereqs: string[] = [];
+  for (const line of header.split("\n")) {
+    if (line.startsWith("-")) {
+      const sha = line.slice(1).split(" ", 1)[0];
+      if (sha) prereqs.push(sha);
+    }
+  }
+  return prereqs;
 };
 
 const setupLargeRepoEnv = async (opts: {
   bundleMaxBytes: number;
+  revListPageSize?: number;
+  maxExecOutputChars?: number;
   onImportBundle?: (info: { callIndex: number; size: number }) => void | Promise<void>;
+  onExec?: (argv: readonly string[]) => void;
 }) => {
   const upstream = join(baseDir, "upstream.git");
   const seed = join(baseDir, "seed");
@@ -86,9 +103,14 @@ const setupLargeRepoEnv = async (opts: {
     worktreeGit: (async (params: Proto.WorktreeGitParams) => {
       if (params.op === "import_bundle" && params.bundleBase64 !== undefined) {
         importCallIndex += 1;
-        const size = Buffer.from(params.bundleBase64, "base64").byteLength;
+        const raw = Buffer.from(params.bundleBase64, "base64");
+        const size = raw.byteLength;
         await opts.onImportBundle?.({ callIndex: importCallIndex, size });
-        importedBundles.push({ size, refs: params.refs });
+        importedBundles.push({
+          size,
+          refs: params.refs,
+          prerequisites: parseBundlePrerequisites(raw),
+        });
       }
       const resolved =
         "repoRoot" in params
@@ -98,9 +120,21 @@ const setupLargeRepoEnv = async (opts: {
     }) as WorktreeClient["worktreeGit"],
   };
 
+  const execWithOpts: typeof runCommand = async (argv, execOpts) => {
+    opts.onExec?.(argv);
+    const res = await runCommand(argv, execOpts);
+    if (opts.maxExecOutputChars !== undefined && res.output.length > opts.maxExecOutputChars) {
+      return {
+        ...res,
+        output: res.output.slice(res.output.length - opts.maxExecOutputChars),
+      };
+    }
+    return res;
+  };
+
   const workspace = daemonWorkspace({
     client,
-    exec: runCommand,
+    exec: execWithOpts,
     env: process.env,
     repoRoot,
     baseBranch: "main",
@@ -108,6 +142,7 @@ const setupLargeRepoEnv = async (opts: {
     stateDir,
     delivery: { repo: deliveryRepo },
     bundleMaxBytes: opts.bundleMaxBytes,
+    ...(opts.revListPageSize !== undefined ? { revListPageSize: opts.revListPageSize } : {}),
   });
 
   const commitBlob = async (name: string, bytes: number, msg: string) => {
@@ -158,7 +193,6 @@ test("syncs oversized history to an empty daemon repo in multiple bounded batche
   );
   expect(await runGit(deliveryRepo.dir, ["for-each-ref", "refs/loop/sync-tmp"])).toBe("");
 
-  // Subsequent incremental sync sends only the new commit in a single batch.
   const batchesAfterSeed = importedBundles.length;
   const nextSha = await commitBlob("incremental.bin", 1024, "incremental commit");
   await runGit(seed, ["push", "origin", "main"]);
@@ -211,9 +245,12 @@ test("resumes from daemon refSha after mid-sync disconnect with fewer batches an
   const resumed = await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 });
   expect(resumed.code).toBe(0);
 
-  const resumedBatches = importedBundles.length - batchesBeforeDisconnect;
-  expect(resumedBatches).toBeGreaterThan(0);
-  expect(resumedBatches).toBeLessThan(importedBundles.length);
+  const resumedBundles = importedBundles.slice(batchesBeforeDisconnect);
+  expect(resumedBundles.length).toBeGreaterThan(0);
+  expect(resumedBundles[0]?.prerequisites).toContain(midSha);
+  for (const batch of resumedBundles) {
+    expect(batch.prerequisites.length).toBeGreaterThan(0);
+  }
   for (const batch of importedBundles) {
     expect(batch.size).toBeLessThanOrEqual(limit);
   }
@@ -296,7 +333,6 @@ test("PR branch target steps origin/main without moving it past real main and fa
   await runGit(seed, ["push", "-u", "origin", "main"]);
   expect((await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 })).code).toBe(0);
 
-  // Advance main past limit, fetch into delivery.git without syncing daemon yet.
   for (let i = 1; i <= 5; i += 1) {
     await commitBlob(`m${i}.bin`, 4096, `main ${i}`);
   }
@@ -325,7 +361,6 @@ test("PR branch target steps origin/main without moving it past real main and fa
   expect(await runGit(daemonRepoPath, ["rev-parse", "refs/loop-pr/pr-small"])).toBe(prSha);
   expect(await runGit(deliveryRepo.dir, ["for-each-ref", "refs/loop/sync-tmp"])).toBe("");
 
-  // A PR branch whose own delta exceeds the limit fails with size and leaves origin/main untouched.
   await runGit(seed, ["checkout", "-b", "feat/huge-pr"]);
   const hugePrSha = await commitBlob("pr-huge.bin", limit + 4096, "huge pr delta");
   await runGit(seed, ["push", "origin", "feat/huge-pr"]);
@@ -343,4 +378,120 @@ test("PR branch target steps origin/main without moving it past real main and fa
   expect(Number(sizeMatch?.[1])).toBeGreaterThan(limit);
   expect(await runGit(daemonRepoPath, ["rev-parse", "refs/remotes/origin/main"])).toBe(realMainTip);
   expect(await runGit(deliveryRepo.dir, ["for-each-ref", "refs/loop/sync-tmp"])).toBe("");
+}, 30_000);
+
+test("stops at mid-range oversized commit after importing earlier fitting batches", async () => {
+  const limit = 12 * 1024;
+  const { seed, deliveryRepo, repoRoot, daemonRepoPath, workspace, commitBlob } =
+    await setupLargeRepoEnv({ bundleMaxBytes: limit });
+
+  await commitBlob("base.bin", 1024, "base");
+  await runGit(seed, ["push", "-u", "origin", "main"]);
+  expect((await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 })).code).toBe(0);
+
+  await runGit(seed, ["checkout", "-b", "feat/keep-mid"]);
+  const keepPrSha = await commitBlob("keep-mid.bin", 512, "keep pr");
+  await runGit(seed, ["push", "origin", "feat/keep-mid"]);
+  await runGit(seed, ["checkout", "main"]);
+  expect(
+    (
+      await workspace.fetchPrBranch(
+        { cwd: repoRoot, timeoutMs: 30_000 },
+        "feat/keep-mid",
+        "pr-keep-mid",
+        keepPrSha,
+      )
+    ).code,
+  ).toBe(0);
+
+  await commitBlob("fit-1.bin", 4096, "fit 1");
+  const lastFitSha = await commitBlob("fit-2.bin", 4096, "fit 2");
+  const hugeSha = await commitBlob("mid-huge.bin", limit + 4096, "mid oversized");
+  await commitBlob("after-huge.bin", 1024, "after oversized");
+  await runGit(seed, ["push", "origin", "main"]);
+
+  const res = await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 });
+  expect(res.code).not.toBe(0);
+  expect(res.output).toContain(hugeSha);
+  const sizeMatch = res.output.match(/(\d+)\s*字节/);
+  expect(sizeMatch).not.toBeNull();
+  expect(Number(sizeMatch?.[1])).toBeGreaterThan(limit);
+
+  expect(await runGit(daemonRepoPath, ["rev-parse", "refs/remotes/origin/main"])).toBe(lastFitSha);
+  expect(await runGit(daemonRepoPath, ["rev-parse", "refs/loop-pr/pr-keep-mid"])).toBe(keepPrSha);
+  expect(await runGit(deliveryRepo.dir, ["for-each-ref", "refs/loop/sync-tmp"])).toBe("");
+}, 30_000);
+
+test("pages rev-list past exec output cap and validates commit list completeness", async () => {
+  const limit = 12 * 1024;
+  const { seed, deliveryRepo, repoRoot, daemonRepoPath, workspace, importedBundles, commitBlob } =
+    await setupLargeRepoEnv({
+      bundleMaxBytes: limit,
+      revListPageSize: 3,
+      maxExecOutputChars: 200,
+    });
+
+  for (let i = 1; i <= 10; i += 1) {
+    await commitBlob(`paged-${i}.bin`, 4096, `paged ${i}`);
+  }
+  await runGit(seed, ["push", "-u", "origin", "main"]);
+  const mainTip = await runGit(seed, ["rev-parse", "HEAD"]);
+
+  const res = await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 });
+  expect(res.code).toBe(0);
+  expect(importedBundles.length).toBeGreaterThan(1);
+  for (const batch of importedBundles) {
+    expect(batch.size).toBeLessThanOrEqual(limit);
+  }
+  expect(await runGit(daemonRepoPath, ["rev-parse", "refs/remotes/origin/main"])).toBe(mainTip);
+  expect(await runGit(daemonRepoPath, ["rev-list", "--count", "refs/remotes/origin/main"])).toBe(
+    "10",
+  );
+  expect(await runGit(deliveryRepo.dir, ["for-each-ref", "refs/loop/sync-tmp"])).toBe("");
+}, 30_000);
+
+test("fails cleanly instead of misreporting oversized commit when rev-list page is truncated", async () => {
+  const limit = 12 * 1024;
+  const { seed, deliveryRepo, repoRoot, workspace, commitBlob } = await setupLargeRepoEnv({
+    bundleMaxBytes: limit,
+    revListPageSize: 10,
+    maxExecOutputChars: 82,
+  });
+
+  for (let i = 1; i <= 6; i += 1) {
+    await commitBlob(`trunc-${i}.bin`, 4096, `trunc ${i}`);
+  }
+  await runGit(seed, ["push", "-u", "origin", "main"]);
+
+  const res = await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 });
+  expect(res.code).not.toBe(0);
+  expect(res.output).not.toContain("单次提交");
+  expect(await runGit(deliveryRepo.dir, ["for-each-ref", "refs/loop/sync-tmp"])).toBe("");
+}, 30_000);
+
+test("searches outward per batch without bundling the full remainder on every step", async () => {
+  const limit = 10 * 1024;
+  const probedShas: string[] = [];
+  const { seed, repoRoot, daemonRepoPath, workspace, importedBundles, commitBlob } =
+    await setupLargeRepoEnv({
+      bundleMaxBytes: limit,
+      onExec: (argv) => {
+        const idx = argv.indexOf("update-ref");
+        if (idx !== -1 && argv[idx + 1]?.startsWith("refs/loop/sync-tmp/") && argv[idx + 2]) {
+          probedShas.push(argv[idx + 2] ?? "");
+        }
+      },
+    });
+
+  for (let i = 1; i <= 10; i += 1) {
+    await commitBlob(`probe-${i}.bin`, 4096, `probe ${i}`);
+  }
+  await runGit(seed, ["push", "-u", "origin", "main"]);
+  const mainTip = await runGit(seed, ["rev-parse", "HEAD"]);
+
+  const res = await workspace.fetchMain({ cwd: repoRoot, timeoutMs: 30_000 });
+  expect(res.code).toBe(0);
+  expect(importedBundles.length).toBeGreaterThanOrEqual(4);
+  expect(await runGit(daemonRepoPath, ["rev-parse", "refs/remotes/origin/main"])).toBe(mainTip);
+  expect(probedShas.filter((sha) => sha === mainTip).length).toBeLessThanOrEqual(1);
 }, 30_000);

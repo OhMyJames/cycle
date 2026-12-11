@@ -51,11 +51,13 @@ type DaemonWsHooks = {
   auth?: E.GitDeliverAuth;
   onFloorHit?: (hits: string[], branch: string, headSha: string) => void;
   bundleMaxBytes?: number;
+  revListPageSize?: number;
 };
 export type DaemonWsDeps = DaemonWsBase & DaemonWsRepo & DaemonWsHooks;
 export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
   const { client, exec, env, repoRoot, stateDir, delivery, auth, onFloorHit } = deps;
   const bundleMaxBytes = deps.bundleMaxBytes ?? WORKTREE_BUNDLE_MAX_BYTES;
+  const revListPageSize = Math.max(1, Math.floor(deps.revListPageSize ?? 2000));
   const baseBranch = deps.baseBranch ?? "main";
   const baseRef = deps.baseRef ?? `origin/${baseBranch}`;
   const originMainRef = `refs/remotes/origin/${baseBranch}`;
@@ -202,6 +204,56 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
       });
       return { kind: "ok" };
     });
+  const listFirstParentCommits = async (
+    targetSha: string,
+    initialBase: string | null,
+    dstRef: string,
+    timeoutMs: number,
+  ): Promise<Out | string[]> => {
+    const rangeSpec = initialBase === null ? targetSha : `${initialBase}..${targetSha}`;
+    const countOut = await gitDir(timeoutMs, "rev-list", "--first-parent", "--count", rangeSpec);
+    if (countOut.code !== 0 || countOut.timedOut) return countOut;
+    const expectedCount = Number(countOut.output.trim());
+    if (!Number.isInteger(expectedCount) || expectedCount <= 0)
+      return badOut(
+        `无法分批同步 ${dstRef}：未找到从 ${initialBase ?? "根提交"} 到 ${targetSha} 的提交序列`,
+      );
+    const newestFirst: string[] = [];
+    let cursor = targetSha;
+    while (newestFirst.length < expectedCount) {
+      const limit = Math.min(revListPageSize, expectedCount - newestFirst.length);
+      const pageRange = initialBase === null ? cursor : `${initialBase}..${cursor}`;
+      const rev = await gitDir(
+        timeoutMs,
+        "rev-list",
+        "--first-parent",
+        `--max-count=${limit}`,
+        pageRange,
+      );
+      if (rev.code !== 0 || rev.timedOut) return rev;
+      const page = trimLines(rev.output);
+      if (page.length !== limit || !page.every((sha) => HEX_SHA.test(sha)))
+        return badOut(
+          `无法分批同步 ${dstRef}：提交序列不完整（期望 ${expectedCount} 条，当前页返回 ${page.length} 条）`,
+        );
+      newestFirst.push(...page);
+      if (newestFirst.length < expectedCount) {
+        const oldest = page[page.length - 1];
+        if (oldest === undefined) break;
+        cursor = `${oldest}^1`;
+      }
+    }
+    const commits = newestFirst.reverse();
+    if (
+      commits.length !== expectedCount ||
+      commits[commits.length - 1] !== targetSha ||
+      !commits.every((sha) => HEX_SHA.test(sha))
+    )
+      return badOut(
+        `无法分批同步 ${dstRef}：提交序列校验失败（期望 ${expectedCount} 条且以 ${targetSha} 结尾，实际 ${commits.length} 条）`,
+      );
+    return commits;
+  };
   const stepRefToDaemon = async (
     targetSha: string,
     dstRef: string,
@@ -209,21 +261,14 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
     timeoutMs: number,
     initialTooLargeSize?: number,
   ): Promise<Out> => {
-    const revArgs =
-      initialBase === null
-        ? ["rev-list", "--first-parent", "--reverse", targetSha]
-        : ["rev-list", "--first-parent", "--reverse", `${initialBase}..${targetSha}`];
-    const rev = await gitDir(timeoutMs, ...revArgs);
-    if (rev.code !== 0 || rev.timedOut) return rev;
-    const commits = trimLines(rev.output);
-    if (commits.length === 0)
-      return badOut(
-        `无法分批同步 ${dstRef}：未找到从 ${initialBase ?? "根提交"} 到 ${targetSha} 的提交序列`,
-      );
+    const listed = await listFirstParentCommits(targetSha, initialBase, dstRef, timeoutMs);
+    if (!Array.isArray(listed)) return listed;
+    const commits = listed;
     const tmpRef = `refs/loop/sync-tmp/${randomBytes(8).toString("hex")}`;
     try {
       let base = initialBase;
       let idx = 0;
+      let lastStepSize: number | undefined;
       while (idx < commits.length) {
         const stepOut = await withTempBundle("step-best", (bestFile) =>
           withTempBundle(
@@ -258,15 +303,41 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
               if (idx === 0 && initialTooLargeSize !== undefined) {
                 if (hi === idx) firstTooLargeSize = initialTooLargeSize;
                 hi -= 1;
-              } else {
-                const full = await probe(hi);
-                if (full.kind === "error") return full.out;
-                if (full.kind === "ok") {
-                  best = hi;
-                  lo = hi + 1;
-                } else {
-                  if (hi === idx) firstTooLargeSize = full.size;
-                  hi -= 1;
+              }
+
+              if (lo <= hi) {
+                const hasEstimate =
+                  lastStepSize !== undefined ||
+                  (idx === 0 && initialTooLargeSize !== undefined && initialTooLargeSize > 0);
+                const estimatedStep =
+                  lastStepSize !== undefined
+                    ? lastStepSize
+                    : idx === 0 && initialTooLargeSize !== undefined && initialTooLargeSize > 0
+                      ? Math.max(
+                          1,
+                          Math.floor((commits.length * bundleMaxBytes) / initialTooLargeSize),
+                        )
+                      : 1;
+                let step = Math.min(hi - lo + 1, Math.max(1, estimatedStep));
+                let usedEstimate = hasEstimate;
+                while (lo <= hi) {
+                  const candidate = Math.min(hi, lo + step - 1);
+                  const res = await probe(candidate);
+                  if (res.kind === "error") return res.out;
+                  if (res.kind === "ok") {
+                    best = candidate;
+                    lo = candidate + 1;
+                    if (lo > hi) break;
+                    step = Math.min(
+                      hi - lo + 1,
+                      usedEstimate ? Math.max(1, Math.ceil(estimatedStep / 4)) : step * 2,
+                    );
+                    usedEstimate = false;
+                  } else {
+                    if (candidate === idx) firstTooLargeSize = res.size;
+                    hi = candidate - 1;
+                    break;
+                  }
                 }
               }
 
@@ -303,6 +374,7 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
           ),
         );
         if ("code" in stepOut) return stepOut;
+        lastStepSize = stepOut.nextIdx - idx;
         idx = stepOut.nextIdx;
         base = stepOut.nextBase;
       }
