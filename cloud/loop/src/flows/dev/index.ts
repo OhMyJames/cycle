@@ -18,6 +18,7 @@ import type { Done } from "../../ports/workspace.ts";
 import * as PR from "../../pr.ts";
 import * as FF from "../../preflight.ts";
 import * as P from "../../prompts/index.ts";
+import * as RD from "../../result-doc.ts";
 import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import * as S from "../../store.ts";
@@ -1379,12 +1380,272 @@ async function qa(c: Ctx) {
     fixVerify: V.gateCommands(config.verification),
     stage: "qa",
   };
+  const gitHead = await workspace.head(at);
+  const headSha = gitHead.ok ? gitHead.sha : null;
+  const prevDoc = run.dev.resultDoc ?? null;
+  const nextResultDoc: S.ResultDocState | null =
+    prevDoc === null
+      ? null
+      : headSha !== null && prevDoc.headSha === headSha && prevDoc.stale !== true
+        ? prevDoc
+        : { ...prevDoc, stale: true };
   await runGraphQa(c.h, DEV_QA, run, c.issue, wt, nodeCtx, buildPrompt, c.save, {
     to: "dev",
-    passPatch: { phase: "delivering", dev: { activeNodeId: null } },
+    passPatch: { phase: "result_doc", dev: { activeNodeId: null, resultDoc: nextResultDoc } },
     failOpts,
     withHeadSha: true,
   });
+}
+
+const resultDocTitle = (key: string, issueTitle: string, version: number): string =>
+  version <= 1 ? `${key} 结果文档：${issueTitle}` : `${key} 结果文档（v${version}）：${issueTitle}`;
+
+async function generateResultDoc(c: Ctx): Promise<string> {
+  const { config, store, workspace } = c.d;
+  const wt = c.wt();
+  const at = c.at();
+  const checks = store.loadCi(c.run.key).checks;
+  const diff = await workspace.diff(at, config.baseRef);
+  const maxAttempts = Math.max(1, config.maxQaRetries + 1);
+  const turnOpts = {
+    role: "result_doc" as const,
+    worktree: wt,
+    timeoutMs: config.turnTimeoutMs,
+  };
+  let sid: string | undefined;
+  let currentSid: string | null = c.run.dev.resultDocSessionId ?? null;
+  let replacedSessions = [...c.run.replacedSessions];
+  let retryNote: string | undefined;
+  let last = "未产出有效结果文档。";
+  const openSession = async () => {
+    const created = await createWtSession(
+      c.h,
+      c.run.key,
+      c.issue.number,
+      "result_doc",
+      `[${c.run.key}] Result Doc`,
+    );
+    if (currentSid !== null && !replacedSessions.includes(currentSid)) {
+      replacedSessions = [...replacedSessions, currentSid];
+    }
+    currentSid = created.sessionId;
+    await c.save({
+      replacedSessions,
+      dev: { resultDocSessionId: created.sessionId },
+    });
+    return created.sessionId;
+  };
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) c.event("result_doc_retry", { round: c.run.round, attempt, reason: last });
+    let res: T.TurnResult;
+    const before = await c.h.snapshot(wt);
+    try {
+      if (sid === undefined) sid = await openSession();
+      const prompt = RD.resultDocBrief({
+        instructions: config.roles.result_doc.instructions,
+        issue: c.issue,
+        criteria: c.book.items,
+        checks,
+        diff,
+        ...(retryNote ? { retryNote } : {}),
+      });
+      res = await c.h.turn(c.run.key, sid, prompt, turnOpts).catch(async (err) => {
+        if (!(err instanceof T.SessionLost)) throw err;
+        sid = await openSession();
+        return c.h.turn(c.run.key, sid, prompt, turnOpts);
+      });
+    } catch (err) {
+      if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+      last = F.tail(err instanceof Error ? err.message : String(err));
+      retryNote = undefined;
+      sid = undefined;
+      continue;
+    }
+    c.event("result_doc_turn", { round: c.run.round, attempt, stop: res.stopReason });
+    if (before !== (await c.h.snapshot(wt)))
+      throw new F.Blocked("结果文档会话修改了工作区，自动化不信任这次结果文档。");
+    if (res.timedOut || res.stopReason !== "end_turn") {
+      last = res.timedOut
+        ? "结果文档会话单回合超时被取消。"
+        : `结果文档会话回合异常结束（${res.stopReason}）。`;
+      retryNote = undefined;
+      sid = undefined;
+      continue;
+    }
+    const parsed = RD.parseResultDoc(res.text);
+    if (!parsed) {
+      last = "回复缺少 `result-doc` 代码块。";
+      retryNote = last;
+      continue;
+    }
+    const checked = RD.validateResultDoc(parsed, {
+      issueDescription: c.issue.description,
+      criteria: c.book.items,
+      checks,
+    });
+    if (!checked.ok) {
+      last = checked.reasons.join("；");
+      retryNote = checked.reasons.map((r) => `- ${r}`).join("\n");
+      continue;
+    }
+    const secrets = findSecrets(parsed);
+    if (secrets.length > 0) {
+      c.event("secrets_found", { kinds: secrets.join(","), phase: "result_doc" });
+      throw new F.Blocked(`结果文档包含疑似凭据（${secrets.join("、")}），未发布。请检查后重试。`);
+    }
+    return parsed;
+  }
+  throw new F.Blocked(`结果文档生成失败（已尝试 ${maxAttempts} 次）：${last}`);
+}
+
+async function resultDoc(c: Ctx): Promise<void> {
+  const { config, tracker, store, workspace } = c.d;
+  const gitHead = await workspace.head(c.at());
+  const headSha = gitHead.ok ? gitHead.sha : null;
+  let doc: S.ResultDocState | null = c.run.dev.resultDoc ?? null;
+  const saveDoc = async (next: S.ResultDocState) => {
+    doc = next;
+    await c.save({ dev: { resultDoc: next } });
+  };
+  const needsGenerate =
+    doc === null ||
+    doc.stale === true ||
+    (headSha !== null && doc.headSha != null && doc.headSha !== headSha);
+  if (needsGenerate) {
+    const content = await generateResultDoc(c);
+    if (doc !== null && doc.docId !== null && content.trim() === doc.content.trim()) {
+      await saveDoc({ ...doc, headSha, stale: false });
+    } else if (doc !== null && doc.docId !== null && tracker.updateDocument) {
+      await saveDoc({
+        ...doc,
+        content,
+        version: (doc.version ?? 1) + 1,
+        headSha,
+        stale: false,
+        pendingUpdate: true,
+        previousDocId: null,
+      });
+    } else {
+      const version = doc?.docId != null ? (doc.version ?? 1) + 1 : (doc?.version ?? 1);
+      const title = resultDocTitle(c.run.key, c.issue.title, version);
+      await saveDoc({
+        title,
+        content,
+        docId: null,
+        docLinked: false,
+        version,
+        headSha,
+        stale: false,
+        pendingUpdate: false,
+        previousDocId: doc?.docId ?? null,
+      });
+    }
+  }
+  const current = c.h.need(doc ?? undefined);
+  if (current.docId !== null && current.pendingUpdate === true) {
+    if (!tracker.updateDocument) {
+      const version = (current.version ?? 1) + 1;
+      await saveDoc({
+        ...current,
+        title: resultDocTitle(c.run.key, c.issue.title, version),
+        docId: null,
+        docLinked: false,
+        version,
+        pendingUpdate: false,
+        previousDocId: current.docId,
+      });
+    } else {
+      try {
+        await tracker.updateDocument(current.docId, current.title, current.content);
+        await saveDoc({ ...current, pendingUpdate: false });
+        c.event("result_doc_updated", { docId: current.docId, version: current.version });
+      } catch (err) {
+        if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+        throw new F.Blocked(
+          `发布结果文档失败（更新文档出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+        );
+      }
+    }
+  }
+  const afterUpdate = c.h.need(doc ?? undefined);
+  if (afterUpdate.docId === null) {
+    try {
+      const docs = await tracker.listDocuments();
+      const folder = docs.find((d) => d.parentId === null && d.title === "结果文档");
+      const parentId = folder?.id ?? null;
+      let foundId: number | undefined;
+      let version = afterUpdate.version ?? 1;
+      let title = afterUpdate.title;
+      const candidates = docs.filter((d) => d.parentId === parentId && d.title === title);
+      for (const d of candidates) {
+        if ((await tracker.getDocumentContent(d.id)).trim() === afterUpdate.content.trim()) {
+          foundId = d.id;
+          break;
+        }
+      }
+      if (foundId === undefined && candidates.length > 0) {
+        const usedTitles = new Set(docs.filter((d) => d.parentId === parentId).map((d) => d.title));
+        while (usedTitles.has(title)) {
+          version += 1;
+          title = resultDocTitle(c.run.key, c.issue.title, version);
+        }
+      }
+      const docId =
+        foundId ?? (await tracker.createDocument(parentId, title, afterUpdate.content)).id;
+      await saveDoc({ ...afterUpdate, title, version, docId });
+      c.event(foundId !== undefined ? "result_doc_reused" : "result_doc_created", { docId });
+    } catch (err) {
+      if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+      throw new F.Blocked(
+        `发布结果文档失败（创建文档出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
+  }
+  const saved = c.h.need(doc ?? undefined);
+  const docId = c.h.need(saved.docId ?? undefined);
+  if (!saved.docLinked) {
+    try {
+      await tracker.linkDocument(c.issue, docId);
+      await saveDoc({ ...saved, docLinked: true });
+      c.event("result_doc_linked", { docId });
+    } catch (err) {
+      if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+      throw new F.Blocked(
+        `发布结果文档失败（关联文档到工单出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
+  }
+  const linked = c.h.need(doc ?? undefined);
+  if (linked.previousDocId != null && linked.previousDocId !== docId) {
+    if (tracker.unlinkDocument) {
+      try {
+        await tracker.unlinkDocument(c.issue, linked.previousDocId);
+        c.event("result_doc_unlinked", { docId: linked.previousDocId });
+      } catch (err) {
+        if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+        throw new F.Blocked(
+          `发布结果文档失败（取消关联旧文档出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+        );
+      }
+    }
+    await saveDoc({ ...linked, previousDocId: null });
+  }
+  const finalDoc = c.h.need(doc ?? undefined);
+  if (config.docsBase?.startsWith("https://")) {
+    const graph = store.loadGraph(c.run.key);
+    const node =
+      graph?.nodes.filter((n) => n.role === "qa" && n.status === "passed").at(-1) ??
+      graph?.nodes.filter((n) => n.status === "passed").at(-1);
+    const ref = `${config.docsBase}/${docId}`;
+    if (graph && node && !node.artifacts.some((a) => a.kind === "document" && a.ref === ref)) {
+      const artifacts = [
+        ...node.artifacts,
+        { kind: "document" as const, label: finalDoc.title, ref },
+      ];
+      store.saveGraph(patchNode(c.h, graph, node.id, { artifacts }, undefined));
+    }
+  }
+  await c.save({ phase: "delivering" });
 }
 
 export async function nextRound(
@@ -1480,6 +1741,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
       dev: { field: "dev", step: (p) => dev(mk(p), p.announce), announces: true },
       verify: { field: "verify", step: (p) => verify(mk(p)) },
       qa: { field: "qa", step: (p) => qa(mk(p)) },
+      result_doc: { field: "qa", step: (p) => resultDoc(mk(p)) },
       delivering: {
         field: "ci",
         step: (p) => deliver(host, asDev(p.run), p.issue, p.book, p.save),
@@ -1587,6 +1849,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     stillMine: (run) => TK.ticketStillMine(host, run),
     recheck: (run, byPerson) =>
       run.phase === "qa" ||
+      run.phase === "result_doc" ||
       run.phase === "delivering" ||
       (byPerson && (run.phase === "ci" || run.phase === "review"))
         ? "verify"
@@ -1644,19 +1907,32 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
           run: {
             ...cur,
             resumeFrom: "graph_plan",
-            dev: { ...cur.dev, bodyHash: hash, bodyChanged: true, activeNodeId: null },
+            dev: {
+              ...cur.dev,
+              bodyHash: hash,
+              bodyChanged: true,
+              activeNodeId: null,
+              resultDoc: cur.dev.resultDoc ? { ...cur.dev.resultDoc, stale: true } : null,
+            },
           },
           ...(same ? {} : { book: C.CriteriaBook.fromSpecs(pre.specs) }),
         };
       if (cur.dev.bodyHash == null && same)
         return { run: { ...cur, dev: { ...cur.dev, bodyHash: hash } } };
-      const noted = { ...cur.dev, bodyHash: hash, bodyChanged: true };
+      const noted = {
+        ...cur.dev,
+        bodyHash: hash,
+        bodyChanged: true,
+        resultDoc: cur.dev.resultDoc ? { ...cur.dev.resultDoc, stale: true } : null,
+      };
       if (same) return { run: { ...cur, dev: noted } };
       const f = cur.resumeFrom;
       const resumeFrom = f === null || f === "claimed" || f === "dev" ? f : "verify";
       return { run: { ...cur, resumeFrom, dev: noted }, book: C.CriteriaBook.fromSpecs(pre.specs) };
     },
-    afterRemoved: () => ({ dev: { reviewSessionId: null, prUrl: null, activeNodeId: null } }),
+    afterRemoved: () => ({
+      dev: { reviewSessionId: null, resultDocSessionId: null, prUrl: null, activeNodeId: null },
+    }),
     forget(key) {
       x.greenSeen.delete(key);
       for (const id of x.kept) if (id.startsWith(`${key}:`)) x.kept.delete(id);
@@ -1951,6 +2227,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     });
   const spec = run.dev.fullFlowDocs.length ? (await docTexts(c, ["Spec"]))?.spec : undefined;
   const artifactDocs = artifactDocsOf(run);
+  const resultDoc = run.dev.resultDoc?.stale ? undefined : run.dev.resultDoc?.content;
   const context = {
     kind: "ticket" as const,
     issue,
@@ -1960,6 +2237,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     ...(config.autoMerge ? {} : { held: true }),
     ...(spec ? { spec } : {}),
     ...(artifactDocs?.length ? { artifactDocs } : {}),
+    ...(resultDoc ? { resultDoc } : {}),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",

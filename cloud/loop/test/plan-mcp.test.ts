@@ -206,6 +206,7 @@ test("the tracker writes call their tools with the right arguments, through exec
       { id: 11, title: "CYC-121 调研", parentId: 10 },
     ]);
     expect(await t.createDocument(10, "CYC-445 t", "# report")).toEqual({ id: 41 });
+    expect(await t.createDocument(null, "CYC-445 root", "# root")).toEqual({ id: 41 });
     await t.linkDocument(research, 41);
     await t.setDescription(research, "## 结论\n\nsummary");
     expect(
@@ -220,6 +221,11 @@ test("the tracker writes call their tools with the right arguments, through exec
       {
         name: "create_document",
         arguments: { projectKey: "CYC", parentId: 10, title: "CYC-445 t", content: "# report" },
+        via: write,
+      },
+      {
+        name: "create_document",
+        arguments: { projectKey: "CYC", title: "CYC-445 root", content: "# root" },
         via: write,
       },
       {

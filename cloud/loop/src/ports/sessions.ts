@@ -84,7 +84,9 @@ type TurnHooks = {
 type Turn = TurnInput & TurnRuntime & TurnHooks;
 const READ_ONLY_MODES: Record<string, string> = { claude: "default", codex: "read-only" };
 const READ_ONLY_ROLES = new Set(
-  "qa review research research_qa triage shape shape_qa graph_planner operator".split(" "),
+  "qa result_doc review research research_qa triage shape shape_qa graph_planner operator".split(
+    " ",
+  ),
 );
 const NON_ACTIVITY_UPDATES: ReadonlySet<unknown> = new Set(
   "_cycle/queue_update replay_complete state_update user_message user_message_chunk notice".split(
@@ -390,9 +392,11 @@ export class DaemonSessions implements Sessions {
   async create(input: Parameters<Sessions["create"]>[0]) {
     await this.#connected();
     const { projectKey } = this.#hooks;
+    const originRole: Exclude<SessionRole, "result_doc"> =
+      input.role === "result_doc" ? "qa" : input.role;
     const origin = {
       kind: "loop" as const,
-      role: input.role,
+      role: originRole,
       ...(projectKey !== undefined ? { project: projectKey } : {}),
       ...(input.run !== undefined ? { run: input.run } : {}),
     };

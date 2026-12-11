@@ -108,6 +108,7 @@ const SESSION_KINDS = new Set(
 );
 const PHASE_SESSION: Record<string, P.LoopSessionKind> = {
   qa: "qa",
+  result_doc: "qa",
   review: "review",
   research_qa: "research_qa",
   research: "research",
@@ -289,6 +290,7 @@ const sessionsOf = (r: S.RunRecord): P.LoopSessionRef[] => {
       ? [
           ["dev", r.devSessionId],
           ["qa", r.qaSessionId],
+          ["qa", r.dev.resultDocSessionId ?? null],
           ["review", r.dev.reviewSessionId],
         ]
       : [
@@ -298,6 +300,8 @@ const sessionsOf = (r: S.RunRecord): P.LoopSessionRef[] => {
   return pairs.flatMap(([kind, id]) => (id === null ? [] : [{ kind, id }]));
 };
 const sessionOfPhase = (r: S.RunRecord, phase: string | null): P.LoopSessionRef | null => {
+  if (phase === "result_doc" && r.kind === "dev" && r.dev.resultDocSessionId)
+    return { kind: "qa", id: r.dev.resultDocSessionId };
   const all = sessionsOf(r);
   const kind = phase === null ? null : (PHASE_SESSION[phase] ?? "dev");
   return (kind === null ? null : all.find((s) => s.kind === kind)) ?? all[0] ?? null;
