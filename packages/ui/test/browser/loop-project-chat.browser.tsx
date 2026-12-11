@@ -8,6 +8,7 @@ import type {
   LoopTicketDetail,
 } from "../../src/api.ts";
 import { emptyConversation } from "../../src/model/index.ts";
+import { summary } from "../fake-bridge.ts";
 import { type FakeOptions, history, mountLoop } from "./mount.tsx";
 
 const TICKET_CHANGED = "_cycle/tickets/changed";
@@ -380,12 +381,15 @@ test("project chat input keeps focus on every typed character while history, a s
         } as unknown as SessionUpdate,
       ),
   });
-  const { user, emit } = mounted;
+  const { user, emit, calls } = mounted;
+  const opened = () =>
+    calls.filter(([name, , sid]) => name === "openSession" && sid === "pc-cyc").length;
 
   await user.click(await screen.findByRole("button", { name: "Project chat" }));
   const panel = await screen.findByRole("complementary", { name: "Project chat" });
   const input = await within(panel).findByRole("textbox", { name: "Message" });
   await within(panel).findByText("Earlier answer");
+  const openedBefore = opened();
   await user.click(input);
   expect(document.activeElement).toBe(input);
 
@@ -404,7 +408,15 @@ test("project chat input keeps focus on every typed character while history, a s
         suggestion: `Suggestion ${index}`,
       } as unknown as SessionUpdate,
     });
+    if (index === 3)
+      emit({
+        type: "sessions",
+        locationId: "local",
+        sessions: [summary("s1"), summary("pc-cyc")],
+      });
     expect(document.activeElement, `after update ${index}`).toBe(input);
   }
+  expect(opened()).toBe(openedBefore);
+  expect(within(panel).getByRole("textbox", { name: "Message" })).toBe(input);
   expect(input.textContent).toBe("hello world");
 });
