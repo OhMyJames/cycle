@@ -117,6 +117,7 @@ export const PHASE_NAMES: Record<string, string> = {
   dev: "开发",
   verify: "验证",
   qa: "独立审查",
+  result_doc: "结果文档",
   delivering: "交付",
   ci: "CI 检查",
   review: "PR 评审",

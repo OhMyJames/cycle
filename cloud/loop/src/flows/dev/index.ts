@@ -18,6 +18,7 @@ import type { Done } from "../../ports/workspace.ts";
 import * as PR from "../../pr.ts";
 import * as FF from "../../preflight.ts";
 import * as P from "../../prompts/index.ts";
+import * as RD from "../../result-doc.ts";
 import { sessionAgent } from "../../roles.ts";
 import { findSecrets } from "../../secrets.ts";
 import * as S from "../../store.ts";
@@ -1381,10 +1382,166 @@ async function qa(c: Ctx) {
   };
   await runGraphQa(c.h, DEV_QA, run, c.issue, wt, nodeCtx, buildPrompt, c.save, {
     to: "dev",
-    passPatch: { phase: "delivering", dev: { activeNodeId: null } },
+    passPatch: { phase: "result_doc", dev: { activeNodeId: null, resultDoc: null } },
     failOpts,
     withHeadSha: true,
   });
+}
+
+async function generateResultDoc(c: Ctx): Promise<string> {
+  const { config, store, workspace } = c.d;
+  const wt = c.wt();
+  const at = c.at();
+  const checks = store.loadCi(c.run.key).checks;
+  const diff = await workspace.diff(at, config.baseRef);
+  const maxAttempts = Math.max(1, config.maxQaRetries + 1);
+  const turnOpts = {
+    role: "result_doc" as const,
+    worktree: wt,
+    timeoutMs: config.turnTimeoutMs,
+  };
+  let sid: string | undefined;
+  let retryNote: string | undefined;
+  let last = "未产出有效结果文档。";
+  const openSession = async () => {
+    const created = await createWtSession(
+      c.h,
+      c.run.key,
+      c.issue.number,
+      "result_doc",
+      `[${c.run.key}] Result Doc`,
+    );
+    await c.save({ dev: { resultDocSessionId: created.sessionId } });
+    return created.sessionId;
+  };
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) c.event("result_doc_retry", { round: c.run.round, attempt, reason: last });
+    let res: T.TurnResult;
+    const before = await c.h.snapshot(wt);
+    try {
+      if (sid === undefined) sid = await openSession();
+      const prompt = RD.resultDocBrief({
+        instructions: config.roles.result_doc.instructions,
+        issue: c.issue,
+        criteria: c.book.items,
+        checks,
+        diff,
+        ...(retryNote ? { retryNote } : {}),
+      });
+      res = await c.h.turn(c.run.key, sid, prompt, turnOpts).catch(async (err) => {
+        if (!(err instanceof T.SessionLost)) throw err;
+        sid = await openSession();
+        return c.h.turn(c.run.key, sid, prompt, turnOpts);
+      });
+    } catch (err) {
+      if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+      last = F.tail(err instanceof Error ? err.message : String(err));
+      retryNote = undefined;
+      sid = undefined;
+      continue;
+    }
+    c.event("result_doc_turn", { round: c.run.round, attempt, stop: res.stopReason });
+    if (before !== (await c.h.snapshot(wt)))
+      throw new F.Blocked("结果文档会话修改了工作区，自动化不信任这次结果文档。");
+    if (res.timedOut || res.stopReason !== "end_turn") {
+      last = res.timedOut
+        ? "结果文档会话单回合超时被取消。"
+        : `结果文档会话回合异常结束（${res.stopReason}）。`;
+      retryNote = undefined;
+      sid = undefined;
+      continue;
+    }
+    const parsed = RD.parseResultDoc(res.text);
+    if (!parsed) {
+      last = "回复缺少 `result-doc` 代码块。";
+      retryNote = last;
+      continue;
+    }
+    const checked = RD.validateResultDoc(parsed, {
+      issueDescription: c.issue.description,
+      criteria: c.book.items,
+      checks,
+    });
+    if (!checked.ok) {
+      last = checked.reasons.join("；");
+      retryNote = checked.reasons.map((r) => `- ${r}`).join("\n");
+      continue;
+    }
+    const secrets = findSecrets(parsed);
+    if (secrets.length > 0) {
+      c.event("secrets_found", { kinds: secrets.join(","), phase: "result_doc" });
+      throw new F.Blocked(`结果文档包含疑似凭据（${secrets.join("、")}），未发布。请检查后重试。`);
+    }
+    return parsed;
+  }
+  throw new F.Blocked(`结果文档生成失败（已尝试 ${maxAttempts} 次）：${last}`);
+}
+
+async function resultDoc(c: Ctx): Promise<void> {
+  const { config, tracker, store } = c.d;
+  let doc: S.ResultDocState | null = c.run.dev.resultDoc ?? null;
+  const saveDoc = async (next: S.ResultDocState) => {
+    doc = next;
+    await c.save({ dev: { resultDoc: next } });
+  };
+  if (doc === null) {
+    const content = await generateResultDoc(c);
+    const title = `${c.run.key} 结果文档：${c.issue.title}`;
+    await saveDoc({ title, content, docId: null, docLinked: false });
+  }
+  const current = c.h.need(doc ?? undefined);
+  if (current.docId === null) {
+    try {
+      const docs = await tracker.listDocuments();
+      const folder = docs.find((d) => d.parentId === null && d.title === "结果文档");
+      const parentId = folder?.id ?? config.research?.folderId ?? config.design?.folderId ?? 0;
+      let foundId: number | undefined;
+      const candidates = docs.filter(
+        (d) => (d.parentId === parentId || d.parentId === null) && d.title === current.title,
+      );
+      for (const d of candidates) {
+        if ((await tracker.getDocumentContent(d.id)).trim() === current.content.trim()) {
+          foundId = d.id;
+          break;
+        }
+      }
+      const docId =
+        foundId ?? (await tracker.createDocument(parentId, current.title, current.content)).id;
+      await saveDoc({ ...current, docId });
+      c.event(foundId !== undefined ? "result_doc_reused" : "result_doc_created", { docId });
+    } catch (err) {
+      if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+      throw new F.Blocked(
+        `发布结果文档失败（创建文档出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
+  }
+  const saved = c.h.need(doc ?? undefined);
+  const docId = c.h.need(saved.docId ?? undefined);
+  if (!saved.docLinked) {
+    try {
+      await tracker.linkDocument(c.issue, docId);
+      await saveDoc({ ...saved, docLinked: true });
+      c.event("result_doc_linked", { docId });
+    } catch (err) {
+      if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+      throw new F.Blocked(
+        `发布结果文档失败（关联文档到工单出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
+  }
+  if (config.docsBase?.startsWith("https://")) {
+    const graph = store.loadGraph(c.run.key);
+    const node =
+      graph?.nodes.filter((n) => n.role === "qa" && n.status === "passed").at(-1) ??
+      graph?.nodes.filter((n) => n.status === "passed").at(-1);
+    const ref = `${config.docsBase}/${docId}`;
+    if (graph && node && !node.artifacts.some((a) => a.kind === "document" && a.ref === ref)) {
+      const artifacts = [...node.artifacts, { kind: "document" as const, label: saved.title, ref }];
+      store.saveGraph(patchNode(c.h, graph, node.id, { artifacts }, undefined));
+    }
+  }
+  await c.save({ phase: "delivering" });
 }
 
 export async function nextRound(
@@ -1480,6 +1637,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
       dev: { field: "dev", step: (p) => dev(mk(p), p.announce), announces: true },
       verify: { field: "verify", step: (p) => verify(mk(p)) },
       qa: { field: "qa", step: (p) => qa(mk(p)) },
+      result_doc: { field: "qa", step: (p) => resultDoc(mk(p)) },
       delivering: {
         field: "ci",
         step: (p) => deliver(host, asDev(p.run), p.issue, p.book, p.save),
@@ -1650,13 +1808,20 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         };
       if (cur.dev.bodyHash == null && same)
         return { run: { ...cur, dev: { ...cur.dev, bodyHash: hash } } };
-      const noted = { ...cur.dev, bodyHash: hash, bodyChanged: true };
+      const noted = {
+        ...cur.dev,
+        bodyHash: hash,
+        bodyChanged: true,
+        ...(cur.resumeFrom === "result_doc" ? { resultDoc: null } : {}),
+      };
       if (same) return { run: { ...cur, dev: noted } };
       const f = cur.resumeFrom;
       const resumeFrom = f === null || f === "claimed" || f === "dev" ? f : "verify";
       return { run: { ...cur, resumeFrom, dev: noted }, book: C.CriteriaBook.fromSpecs(pre.specs) };
     },
-    afterRemoved: () => ({ dev: { reviewSessionId: null, prUrl: null, activeNodeId: null } }),
+    afterRemoved: () => ({
+      dev: { reviewSessionId: null, resultDocSessionId: null, prUrl: null, activeNodeId: null },
+    }),
     forget(key) {
       x.greenSeen.delete(key);
       for (const id of x.kept) if (id.startsWith(`${key}:`)) x.kept.delete(id);

@@ -16,6 +16,7 @@ export const PHASES = [
   "dev",
   "verify",
   "qa",
+  "result_doc",
   "delivering",
   "ci",
   "review",
@@ -68,6 +69,15 @@ const ConflictSchema = z
   .nullable()
   .default(null);
 const DocVerSchema = z.object({ id: z.number().int(), title: str, version: z.number().int() });
+const ResultDocStateSchema = z
+  .object({
+    title: str,
+    content: str,
+    docId: z.number().int().nullable().default(null),
+    docLinked: z.boolean().default(false),
+  })
+  .nullable();
+export type ResultDocState = NonNullable<z.infer<typeof ResultDocStateSchema>>;
 export const DevStateSchema = z.object({
   ciRound: nat(),
   ciWait: CiWaitSchema,
@@ -78,6 +88,8 @@ export const DevStateSchema = z.object({
   reviewCommented: str.optional(),
   fullFlowDocs: z.array(DocVerSchema).default([]),
   artifactDocs: z.array(ArtifactDocSchema).optional(),
+  resultDoc: ResultDocStateSchema.optional(),
+  resultDocSessionId: str.nullable().optional(),
   activeNodeId: str.nullable().optional(),
   bodyHash: str.nullable().optional(),
   bodyChanged: z.boolean().optional(),

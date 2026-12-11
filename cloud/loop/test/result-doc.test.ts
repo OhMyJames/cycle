@@ -1,5 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Criterion } from "../src/criteria.ts";
+import { SqliteStore } from "../src/db/store.ts";
 import { decide } from "../src/policy.ts";
 import {
   extractHumanAcceptanceItems,
@@ -10,6 +14,23 @@ import {
   validateResultDoc,
 } from "../src/result-doc.ts";
 import { loadRoles } from "../src/roles.ts";
+import { devOf } from "../src/store.ts";
+import type { Issue } from "../src/types.ts";
+import { Pipeline } from "./exec-workspace.ts";
+import {
+  CHECKED,
+  config,
+  done,
+  FakeSessions,
+  FakeTracker,
+  issue,
+  makeExec,
+  PASS,
+  REVIEW_MERGE,
+  readyDescription,
+  type Script,
+  type World,
+} from "./helpers.ts";
 
 const ISSUE_BODY = `每张工单做完，在 QA 通过之后产出一份结果文档。
 
@@ -400,5 +421,294 @@ describe("validateResultDoc", () => {
       { role: "result_doc", worktree: "/tmp/wt" },
     );
     expect(decision.decision).toBe("deny");
+  });
+});
+
+const QA_FAIL = `${CHECKED}<verdict>{"pass":false,"findings":[{"severity":"major","where":"a.ts","problem":"broken","fix":"fix it"}]}</verdict>`;
+
+const READY_WITH_HUMAN = `${readyDescription}
+## 合并后由人验收(不进 Loop)
+
+- 真实跑一张工单，确认结果文档是大白话。
+- 检查文档已挂到工单上。
+`;
+
+const FLOW_RESULT_DOC = `## 做了什么
+
+给 dev 流程补上了 QA 通过后的结果文档阶段，会自动产出五节结果文档并挂到工单上。
+
+## 证据
+
+- \`bun test cloud/loop/test/a.test.ts\`：通过（exit 0）
+- \`bun run check\`：通过（exit 0）
+
+## 你怎么试
+
+1. 把一张带验收标准的工单移到 Todo 并打上 auto 标签。
+2. 等 QA 通过后，打开工单查看挂上去的结果文档。
+
+## 没把握的地方
+
+真实 itsaplan 文档接口的异常码只在单测里用桩模拟过。
+
+## 要你验收的条目
+
+- 真实跑一张工单，确认结果文档是大白话。
+- 检查文档已挂到工单上。
+- [建议] 确认文档标题在工单关联列表里足够好辨认。`;
+
+const FLOW_RESULT_DOC_REPLY = `\`\`\`result-doc\n${FLOW_RESULT_DOC}\n\`\`\``;
+
+describe("dev flow result_doc phase", () => {
+  let dir: string;
+  const openStores: SqliteStore[] = [];
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "result-doc-flow-"));
+  });
+
+  afterEach(async () => {
+    while (openStores.length > 0) openStores.pop()?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const setupFlow = (issues: Issue[], script: Script, over = {}) => {
+    const cfg = config({ stateDir: dir, ...over });
+    const tracker = new FakeTracker(issues);
+    const sessions = new FakeSessions(script);
+    const world: World = {
+      fail: new Set(),
+      calls: [],
+      dirty: false,
+      qaWrites: false,
+      headSha: "abc",
+      ciResponses: [],
+      ciLogs: {},
+      prState: "OPEN",
+      prMerge: [["MERGED", "UNKNOWN"]],
+      mergeTreeOutput: "",
+      ignoredDirs: "",
+    };
+    const clock = { now: () => new Date("2026-12-11T00:00:00Z") };
+    const store = SqliteStore.open(cfg.stateDir, () => clock.now());
+    store.db.run("PRAGMA synchronous = OFF");
+    openStores.push(store);
+    const pipeline = new Pipeline({
+      config: cfg,
+      tracker,
+      sessions,
+      exec: makeExec(world),
+      store,
+      clock,
+      log: () => {},
+      env: { PATH: "/bin", GH_TOKEN: "secret", AUTO_LOOP_PLAN_KEY: "k" },
+      sleep: async () => {},
+    });
+    return { pipeline, tracker, sessions, world, store };
+  };
+
+  test("QA pass produces, validates, links the result document, persists it, and attaches a graph artifact", async () => {
+    const s = setupFlow(
+      [issue({ description: READY_WITH_HUMAN, title: "支持结果文档" })],
+      {
+        dev: [done()],
+        qa: [done(PASS)],
+        result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+        review: [done(REVIEW_MERGE)],
+      },
+      { docsBase: "https://plan.example/docs" },
+    );
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+
+    expect(s.sessions.titles.some((t) => t.role === "result_doc")).toBe(true);
+    const docPrompt = s.sessions.prompts.find((p) => p.role === "result_doc")?.prompt ?? "";
+    expect(docPrompt).toContain("bun test cloud/loop/test/a.test.ts");
+    expect(docPrompt).toContain("真实跑一张工单，确认结果文档是大白话。");
+
+    expect(s.tracker.written).toHaveLength(1);
+    const written = s.tracker.written[0];
+    if (!written) throw new Error("expected written document");
+    expect(written.title).toContain("CYC-1");
+    expect(written.content).toBe(FLOW_RESULT_DOC);
+    expect(s.tracker.docLinks).toEqual([`CYC-1:${written.id}`]);
+
+    const run = s.store.load("CYC-1");
+    if (!run) throw new Error("expected run");
+    const dev = devOf(run);
+    expect(dev.resultDoc?.content).toBe(FLOW_RESULT_DOC);
+    expect(dev.resultDoc?.docId).toBe(written.id);
+    expect(dev.resultDoc?.docLinked).toBe(true);
+    expect(dev.resultDocSessionId).toBeTruthy();
+  });
+
+  test("attaches a document artifact to the passed graph node when docsBase starts with https://", async () => {
+    const bodyWithGraph = `${READY_WITH_HUMAN}
+
+## 执行图
+
+\`\`\`json
+[
+  { "id": "n1", "title": "实现改动", "goal": "完成改动", "dependsOn": [], "verify": ["bun run check"] }
+]
+\`\`\`
+`;
+    const s = setupFlow(
+      [issue({ description: bodyWithGraph, title: "带执行图的结果文档" })],
+      {
+        dev: [done()],
+        qa: [done(PASS)],
+        result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+        review: [done(REVIEW_MERGE)],
+      },
+      { docsBase: "https://plan.example/docs", graphFromIssueBody: true },
+    );
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+
+    const written = s.tracker.written[0];
+    const graph = s.store.loadGraph("CYC-1");
+    if (!written || !graph) throw new Error("expected written document and graph");
+    const docArtifacts = graph.nodes.flatMap((n) =>
+      n.artifacts.filter((a) => a.kind === "document"),
+    );
+    expect(docArtifacts).toEqual([
+      { kind: "document", label: written.title, ref: `https://plan.example/docs/${written.id}` },
+    ]);
+  });
+
+  test("QA fail produces no result document", async () => {
+    const s = setupFlow(
+      [issue({ description: READY_WITH_HUMAN })],
+      {
+        dev: [done(), done()],
+        qa: [done(QA_FAIL), done(QA_FAIL)],
+        result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+      },
+      { maxFixRounds: 1 },
+    );
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("blocked");
+    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(0);
+    expect(s.tracker.written).toHaveLength(0);
+    expect(s.tracker.docLinks).toHaveLength(0);
+    const run = s.store.load("CYC-1");
+    expect(run && (devOf(run).resultDoc ?? null)).toBeNull();
+  });
+
+  test("retries when result document fails validation, and blocks with a Chinese reason if all attempts fail", async () => {
+    const badReply = "```result-doc\n## 做了什么\n只写了一节\n```";
+    const sRetry = setupFlow(
+      [issue({ description: READY_WITH_HUMAN })],
+      {
+        dev: [done()],
+        qa: [done(PASS)],
+        result_doc: [done(badReply), done(FLOW_RESULT_DOC_REPLY)],
+        review: [done(REVIEW_MERGE)],
+      },
+      { maxQaRetries: 2 },
+    );
+    expect((await sRetry.pipeline.step()).status).toBe("delivered");
+    const docPrompts = sRetry.sessions.prompts.filter((p) => p.role === "result_doc");
+    expect(docPrompts).toHaveLength(2);
+    expect(docPrompts[1]?.prompt).toContain("Previous result document did not pass validation");
+    expect(sRetry.tracker.written).toHaveLength(1);
+
+    const sBlock = setupFlow(
+      [issue({ description: READY_WITH_HUMAN })],
+      {
+        dev: [done()],
+        qa: [done(PASS)],
+        result_doc: [done(badReply), done(badReply)],
+      },
+      { stateDir: join(dir, "block"), maxQaRetries: 1 },
+    );
+    const blocked = await sBlock.pipeline.step();
+    expect(blocked.status).toBe("blocked");
+    if (blocked.status === "blocked") {
+      expect(blocked.reason).toContain("结果文档");
+    }
+    expect(sBlock.tracker.written).toHaveLength(0);
+    expect(sBlock.tracker.docLinks).toHaveLength(0);
+    expect(sBlock.world.calls.some((c) => c.includes("gh pr create"))).toBe(false);
+  });
+
+  test("publish failure blocks with a Chinese reason and resume reuses already-created document without duplicating it", async () => {
+    const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "发布失败恢复" })], {
+      dev: [done()],
+      qa: [done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+      review: [done(REVIEW_MERGE)],
+    });
+
+    const origLink = s.tracker.linkDocument.bind(s.tracker);
+    s.tracker.linkDocument = async () => {
+      throw new Error("tracker link_document_issue 500");
+    };
+
+    const blocked = await s.pipeline.step();
+    expect(blocked.status).toBe("blocked");
+    if (blocked.status === "blocked") {
+      expect(blocked.reason).toContain("发布结果文档失败");
+      expect(blocked.reason).toContain("500");
+    }
+    expect(s.tracker.written).toHaveLength(1);
+    expect(s.tracker.docLinks).toHaveLength(0);
+    const saved = s.store.load("CYC-1");
+    const written = s.tracker.written[0];
+    if (!saved || !written) throw new Error("expected saved run and written doc");
+    expect(saved.resumeFrom).toBe("result_doc");
+    expect(devOf(saved).resultDoc?.docId).toBe(written.id);
+    expect(devOf(saved).resultDoc?.docLinked).toBe(false);
+    expect(s.world.calls.some((c) => c.includes("gh pr create"))).toBe(false);
+
+    s.tracker.linkDocument = origLink;
+    if (s.tracker.issues[0]) s.tracker.issues[0].columnId = 22;
+
+    const resumed = await s.pipeline.step();
+    expect(resumed.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(1);
+    expect(s.tracker.docLinks).toEqual([`CYC-1:${written.id}`]);
+    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(1);
+    expect(s.sessions.prompts.filter((p) => p.role === "qa")).toHaveLength(1);
+  });
+
+  test("createDocument failure blocks with a Chinese reason, and resume reuses a matching document already on tracker", async () => {
+    const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "创建失败恢复" })], {
+      dev: [done()],
+      qa: [done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+      review: [done(REVIEW_MERGE)],
+    });
+
+    const origCreate = s.tracker.createDocument.bind(s.tracker);
+    s.tracker.createDocument = async () => {
+      throw new Error("create_document 503");
+    };
+
+    const blocked = await s.pipeline.step();
+    expect(blocked.status).toBe("blocked");
+    if (blocked.status === "blocked") {
+      expect(blocked.reason).toContain("发布结果文档失败");
+      expect(blocked.reason).toContain("503");
+    }
+    expect(s.tracker.written).toHaveLength(0);
+
+    const savedRun = s.store.load("CYC-1");
+    const savedDoc = savedRun ? devOf(savedRun).resultDoc : null;
+    if (!savedDoc) throw new Error("expected persisted resultDoc");
+    s.tracker.documents.push({ id: 777, title: savedDoc.title, parentId: 0 });
+    s.tracker.docContent[777] = savedDoc.content;
+    s.tracker.createDocument = origCreate;
+    if (s.tracker.issues[0]) s.tracker.issues[0].columnId = 22;
+
+    const resumed = await s.pipeline.step();
+    expect(resumed.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(0);
+    expect(s.tracker.docLinks).toEqual(["CYC-1:777"]);
+    expect(s.store.eventsSync().some((e) => e.kind === "result_doc_reused")).toBe(true);
   });
 });
