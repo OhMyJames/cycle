@@ -222,12 +222,12 @@ export const fakeAgent = (
         const ask = (extra: object = {}) =>
           client.request(methods.client.session.requestPermission, {
             sessionId,
-            ...extra,
-            title: "Allow it?",
             options: [
               { optionId: "allow", name: "Allow", kind: "allow_once" },
               { optionId: "deny", name: "Deny", kind: "reject_once" },
             ],
+            ...extra,
+            title: "Allow it?",
           } as never);
         void (async () => {
           await say({ sessionUpdate: "user_message", messageId, content: params.prompt });

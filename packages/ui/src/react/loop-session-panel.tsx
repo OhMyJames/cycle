@@ -354,6 +354,9 @@ function GatewayLoopSessionPanel({
 }) {
   const store = useAppStore();
   const [state, setState] = useState<LoopGatewaySessionState>(initialLoopSessionState);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const inFlightAnswersRef = useRef(new Set<string>());
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
   const loadReq = useRef(0);
@@ -399,18 +402,27 @@ function GatewayLoopSessionPanel({
   const handleAnswer = useCallback(
     (requestId: string, decision: LoopPermissionDecision) => {
       const targetKey = activeKeyRef.current;
+      const answerKey = `${targetKey}:${requestId}`;
+      if (inFlightAnswersRef.current.has(answerKey)) return;
+      if (beginPermissionAnswer(stateRef.current, requestId, decision) === stateRef.current) return;
+      inFlightAnswersRef.current.add(answerKey);
       setState((prev) => beginPermissionAnswer(prev, requestId, decision));
-      void store.answerLoopPermission(projectKey, sessionId, requestId, decision).then((result) => {
-        if (activeKeyRef.current !== targetKey) return;
-        setState((prev) => applyPermissionAnswerResult(prev, requestId, decision, result));
-        if (
-          result.kind === "ok" ||
-          (result.kind === "failed" && result.reason === "already_answered")
-        ) {
-          void store.loadLoopNotices(projectKey);
-          load(false);
-        }
-      });
+      void store
+        .answerLoopPermission(projectKey, sessionId, requestId, decision)
+        .then((result) => {
+          if (activeKeyRef.current !== targetKey) return;
+          setState((prev) => applyPermissionAnswerResult(prev, requestId, decision, result));
+          if (
+            result.kind === "ok" ||
+            (result.kind === "failed" && result.reason === "already_answered")
+          ) {
+            void store.loadLoopNotices(projectKey);
+            load(false);
+          }
+        })
+        .finally(() => {
+          inFlightAnswersRef.current.delete(answerKey);
+        });
     },
     [store, projectKey, sessionId, load],
   );

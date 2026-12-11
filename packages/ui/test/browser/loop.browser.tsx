@@ -4874,3 +4874,114 @@ test("CYC-669: gateway LoopSessionPanel polls active sessions and keeps transcri
   expect(await within(panel).findByText("Completed after reconnect.")).toBeTruthy();
   expect(within(panel).queryByRole("alert")).toBeNull();
 });
+
+test("CYC-669: fast double click on Approve sends only one permission answer request", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  let answerCall = 0;
+  let releaseFirst: (() => void) | undefined;
+  const fake = fakeBridge({
+    connected: false,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({}) },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            key: "run-669-dblclick",
+            id: "CYC-669",
+            title: "Double click guard test",
+            kind: "dev",
+            state: "active",
+            phase: "dev",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-dbl-669",
+                label: "dev",
+                role: "dev",
+                status: "running",
+                sessionId: "sess-dbl-669",
+                startedAt: null,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+    loopSession: {
+      kind: "ok",
+      sessionId: "sess-dbl-669",
+      state: "waiting",
+      entries: [{ seq: 1, kind: "assistant", text: "Need approval." }],
+      truncated: false,
+      pendingPermissions: [
+        {
+          requestId: "perm-dbl",
+          title: "Run guarded command",
+          tool: "bash",
+          command: "bun test",
+          role: "dev",
+        },
+      ],
+    },
+    loopAnswerPermission: async (_projectKey, sessionId, requestId, decision) => {
+      answerCall += 1;
+      const callNum = answerCall;
+      if (callNum === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return { kind: "ok", sessionId, requestId, decision };
+      }
+      return {
+        kind: "failed",
+        reason: "already_answered",
+        message: "Duplicate request",
+      };
+    },
+  });
+
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Loop" }));
+  await openOverviewProject(user, "Cycle");
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Double click guard test");
+
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  const card = await within(panel).findByRole("region", { name: "Run guarded command" });
+  const approveBtn = within(card).getByRole("button", { name: "Approve" });
+  // Dispatch two synchronous clicks before React re-renders the disabled state.
+  approveBtn.click();
+  approveBtn.click();
+
+  await waitFor(() => expect(releaseFirst).toBeDefined());
+  releaseFirst?.();
+
+  expect(await within(card).findByText("Approved. The session will continue.")).toBeTruthy();
+  expect(
+    within(card).queryByText("This permission was already answered by someone else."),
+  ).toBeNull();
+  expect(fake.named("loopAnswerPermission")).toHaveLength(1);
+});

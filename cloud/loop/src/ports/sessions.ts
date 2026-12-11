@@ -136,26 +136,11 @@ const toPendingPermission = (requestId: string, left: Left): LP.LoopPendingPermi
 const decisionAnswer = (
   request: Rec,
   decision: LP.LoopPermissionDecision,
-): PermissionAnswer | undefined => {
-  const verdict = {
-    decision: decision === "approve" ? ("allow" as const) : ("deny" as const),
+): PermissionAnswer | undefined =>
+  answerFor(request, {
+    decision: decision === "approve" ? "allow" : "deny",
     reason: "human decision",
-  };
-  const direct = answerFor(request, verdict);
-  if (direct !== undefined) return direct;
-  if (decision === "approve") {
-    const opts = Array.isArray(request.options)
-      ? (request.options as Array<{ optionId?: unknown; kind?: unknown }>)
-      : [];
-    const fallback = opts.find(
-      (o) =>
-        typeof o.kind === "string" && o.kind.startsWith("allow") && typeof o.optionId === "string",
-    );
-    if (fallback && typeof fallback.optionId === "string")
-      return { outcome: "selected", optionId: fallback.optionId };
-  }
-  return undefined;
-};
+  });
 type TurnInput = Parameters<Sessions["turn"]>[2];
 type TurnRuntime = {
   text: string;
@@ -199,7 +184,11 @@ export class SharedDaemonClient {
   readonly #unclaimed = new Map<string, (answer: PermissionAnswer) => void>();
   readonly #closeListeners = new Set<() => void>();
   readonly #history = new Map<string, SessionBuffer>();
-  readonly #watched = new Set<string>();
+  readonly #turnWatched = new Map<string, string>();
+  readonly #replaying = new Map<
+    string,
+    Promise<{ status: "failed"; reason: LP.LoopSessionReadFailReason; message: string } | undefined>
+  >();
   #started = false;
   #closed = false;
   constructor(connect: () => Promise<Channel>, name = "auto-loop") {
@@ -209,7 +198,8 @@ export class SharedDaemonClient {
       events: {
         update: (sid, u, seq, at) => {
           this.#recordUpdate(sid, u as Rec, seq, at);
-          for (const sub of this.#subscribers) sub.update?.(sid, u as Rec, seq, at);
+          if (!this.#replaying.has(sid))
+            for (const sub of this.#subscribers) sub.update?.(sid, u as Rec, seq, at);
         },
         permission: async (sid, req, reqId) => {
           for (const sub of this.#subscribers)
@@ -229,7 +219,11 @@ export class SharedDaemonClient {
           for (const sub of this.#subscribers) sub.resolved?.(sid, reqId, outcome);
         },
         connection: (state) => {
-          if (state === "reconnecting" || state === "closed") this.#releaseUnclaimed();
+          if (state === "reconnecting" || state === "closed") {
+            this.#releaseUnclaimed();
+            for (const sid of [...this.#history.keys()])
+              if (!this.#turnWatched.has(sid)) this.#history.delete(sid);
+          }
           for (const sub of this.#subscribers) sub.connection?.(state);
         },
       },
@@ -255,10 +249,7 @@ export class SharedDaemonClient {
         }
       }
       victim ??= this.#history.keys().next().value;
-      if (victim !== undefined) {
-        this.#history.delete(victim);
-        this.#watched.delete(victim);
-      }
+      if (victim !== undefined) this.#history.delete(victim);
     }
     const buf: SessionBuffer = {
       entries: [],
@@ -373,11 +364,46 @@ export class SharedDaemonClient {
         });
     }
   }
-  markWatched(sessionId: string): void {
-    this.#watched.add(sessionId);
+  markWatched(sessionId: string, cwd = ""): void {
+    this.#turnWatched.set(sessionId, cwd);
   }
   sessionState(sessionId: string): LP.LoopSessionState | undefined {
     return this.#history.get(sessionId)?.state;
+  }
+  #replaySession(
+    sessionId: string,
+  ): Promise<
+    { status: "failed"; reason: LP.LoopSessionReadFailReason; message: string } | undefined
+  > {
+    const inflight = this.#replaying.get(sessionId);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const turnCwd = this.#turnWatched.get(sessionId);
+      this.#client.unwatch(sessionId);
+      try {
+        await this.#client.watch(sessionId, turnCwd ?? "");
+        return undefined;
+      } catch (err) {
+        if (isNotFoundError(err))
+          return {
+            status: "failed" as const,
+            reason: "session_not_found" as const,
+            message: "session not found",
+          };
+        if (isTransportError(err) || this.#client.state !== "connected")
+          return {
+            status: "failed" as const,
+            reason: "executor_offline" as const,
+            message: errMsg(err),
+          };
+        throw err;
+      } finally {
+        if (!this.#turnWatched.has(sessionId)) this.#client.unwatch(sessionId);
+        this.#replaying.delete(sessionId);
+      }
+    })();
+    this.#replaying.set(sessionId, task);
+    return task;
   }
   async readSessionHistory(
     sessionId: string,
@@ -393,19 +419,15 @@ export class SharedDaemonClient {
   > {
     if (this.#client.state !== "connected")
       return { status: "failed", reason: "executor_offline", message: "executor is offline" };
-    if (!this.#watched.has(sessionId)) {
-      try {
-        await this.#client.watch(sessionId, "");
-        this.#watched.add(sessionId);
-      } catch (err) {
-        if (isNotFoundError(err))
-          return { status: "failed", reason: "session_not_found", message: "session not found" };
-        if (isTransportError(err) || this.#client.state !== "connected")
-          return { status: "failed", reason: "executor_offline", message: errMsg(err) };
-        throw err;
-      }
+    if (!this.#history.has(sessionId)) {
+      const failed = await this.#replaySession(sessionId);
+      if (failed) return failed;
     }
     const buf = this.#history.get(sessionId);
+    if (buf) {
+      this.#history.delete(sessionId);
+      this.#history.set(sessionId, buf);
+    }
     const all = buf?.entries ?? [];
     const cap = Math.max(1, Math.min(limit, MAX_SESSION_ENTRIES));
     const entries = all.length > cap ? all.slice(all.length - cap) : [...all];
@@ -867,7 +889,7 @@ export class DaemonSessions implements Sessions {
         throw new SessionLost(String(e));
       });
       this.#watched.add(sessionId);
-      this.#shared.markWatched(sessionId);
+      this.#shared.markWatched(sessionId, context.worktree);
     }
     let [finished, timedOut, remainingMs, armedAt] = [
       false,

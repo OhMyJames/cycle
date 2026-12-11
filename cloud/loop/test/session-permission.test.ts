@@ -445,8 +445,118 @@ test("SharedDaemonClient preserves active session buffer over older ended sessio
   expect(readActive.status).toBe("ok");
   if (readActive.status !== "ok") throw new Error("expected ok");
   expect(readActive.entries.some((e) => e.text.includes("still running"))).toBe(true);
-  expect(shared.sessionState(endedIds[0] ?? "")).toBeUndefined();
+  const evictedId = endedIds[0] ?? "";
+  expect(shared.sessionState(evictedId)).toBeUndefined();
+
+  // Re-reading an evicted session must replay its history from the start instead of returning empty.
+  const rereadEvicted = await sessions.readSession(evictedId);
+  expect(rereadEvicted.status).toBe("ok");
+  if (rereadEvicted.status !== "ok") throw new Error("expected ok");
+  expect(rereadEvicted.state).toBe("ended");
+  expect(rereadEvicted.entries.some((e) => e.text.includes("msg-0"))).toBe(true);
+  expect(rereadEvicted.entries.some((e) => e.text.includes("done"))).toBe(true);
 
   releaseActive?.();
   await activeTurn;
 }, 20_000);
+
+test("approve rejects permission requests that only offer allow_always without allow_once", async () => {
+  let answerSeen: unknown;
+  let waitingSeen = false;
+  const { sessions, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ ask }) => {
+        answerSeen = await ask({
+          ...call("curl https://example.com/"),
+          options: [
+            { optionId: "always", name: "Allow always", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        return undefined;
+      },
+    }),
+    {
+      onWaiting: () => {
+        waitingSeen = true;
+      },
+    },
+  );
+
+  const turn = sessions.turn(sessionId, "run curl", context);
+  await waitFor(() => waitingSeen);
+
+  const read = await sessions.readSession(sessionId);
+  if (read.status !== "ok") throw new Error("expected ok");
+  const reqId = read.pendingPermissions[0]?.requestId;
+  if (!reqId) throw new Error("expected pending permission");
+
+  const approved = await sessions.answerPermission(sessionId, reqId, "approve");
+  expect(approved).toMatchObject({
+    status: "failed",
+    reason: "not_found",
+  });
+  expect(answerSeen).toBeUndefined();
+
+  // Denying the still-pending request succeeds and finishes the turn cleanly.
+  const denied = await sessions.answerPermission(sessionId, reqId, "deny");
+  expect(denied).toEqual({ status: "ok", sessionId, requestId: reqId, decision: "deny" });
+  const result = await turn;
+  expect(result.stopReason).toBe("end_turn");
+  expect(JSON.stringify(answerSeen)).toContain("deny");
+}, 10_000);
+
+test("read-only gateway session reads do not leave sessions watched across reconnects", async () => {
+  const { sessions, socket, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ say }) => {
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "Historical transcript." },
+        });
+        return undefined;
+      },
+    }),
+  );
+
+  await sessions.turn(sessionId, "hello history", context);
+
+  let connects = 0;
+  let firstChannel: Awaited<ReturnType<typeof connectUnix>> | undefined;
+  let resumedAfterReconnect = 0;
+  const readerShared = new SharedDaemonClient(async () => {
+    connects += 1;
+    const ch = await connectUnix(socket);
+    if (connects === 1) firstChannel = ch;
+    return ch;
+  });
+  const unsub = readerShared.subscribe({
+    update: (sid, u) => {
+      if (connects >= 2 && sid === sessionId && u.sessionUpdate === "replay_complete") {
+        resumedAfterReconnect += 1;
+      }
+    },
+  });
+  await readerShared.start();
+  cleanup.push(async () => {
+    unsub();
+    await readerShared.close();
+  });
+
+  const firstRead = await readerShared.readSessionHistory(sessionId);
+  expect(firstRead.status).toBe("ok");
+  if (firstRead.status !== "ok") throw new Error("expected ok");
+  expect(firstRead.entries.some((e) => e.text.includes("Historical transcript."))).toBe(true);
+
+  // Trigger a real reconnect and confirm the read-only session is not re-attached automatically.
+  firstChannel?.close();
+  await waitFor(() => connects >= 2 && readerShared.state === "connected");
+  expect(resumedAfterReconnect).toBe(0);
+
+  // Reading the session again after reconnect replays cleanly from the start.
+  const afterReconnect = await readerShared.readSessionHistory(sessionId);
+  expect(afterReconnect.status).toBe("ok");
+  if (afterReconnect.status !== "ok") throw new Error("expected ok");
+  expect(afterReconnect.entries.some((e) => e.text.includes("Historical transcript."))).toBe(true);
+}, 10_000);
