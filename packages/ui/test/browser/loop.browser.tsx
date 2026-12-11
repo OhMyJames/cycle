@@ -4873,6 +4873,10 @@ test("CYC-669: gateway LoopSessionPanel polls active sessions and keeps transcri
   );
   expect(await within(panel).findByText("Completed after reconnect.")).toBeTruthy();
   expect(within(panel).queryByRole("alert")).toBeNull();
+  const readCalls = fake.named("loopSession");
+  expect(readCalls[0]?.[3]).toBeUndefined();
+  expect(readCalls[1]?.[3]).toEqual({ background: true });
+  expect(readCalls[2]?.[3]).toBeUndefined();
 });
 
 test("CYC-669: fast double click on Approve sends only one permission answer request", async () => {

@@ -365,17 +365,19 @@ function GatewayLoopSessionPanel({
   activeKeyRef.current = activeKey;
 
   const load = useCallback(
-    (reset: boolean) => {
+    (reset: boolean, background = false) => {
       const req = ++loadReq.current;
       if (reset) setState(initialLoopSessionState());
       refreshingRef.current = true;
       setRefreshing(true);
-      void store.readLoopSession(projectKey, sessionId).then((answer) => {
-        if (loadReq.current !== req) return;
-        refreshingRef.current = false;
-        setRefreshing(false);
-        setState((prev) => applyLoopSessionAnswer(prev, answer));
-      });
+      void store
+        .readLoopSession(projectKey, sessionId, background ? { background: true } : undefined)
+        .then((answer) => {
+          if (loadReq.current !== req) return;
+          refreshingRef.current = false;
+          setRefreshing(false);
+          setState((prev) => applyLoopSessionAnswer(prev, answer));
+        });
     },
     [store, projectKey, sessionId],
   );
@@ -394,7 +396,7 @@ function GatewayLoopSessionPanel({
   useEffect(() => {
     if (!shouldPoll) return;
     const timer = setInterval(() => {
-      if (!refreshingRef.current) load(false);
+      if (!refreshingRef.current) load(false, true);
     }, LOOP_SESSION_POLL_MS);
     return () => clearInterval(timer);
   }, [shouldPoll, load]);
@@ -417,7 +419,7 @@ function GatewayLoopSessionPanel({
             (result.kind === "failed" && result.reason === "already_answered")
           ) {
             void store.loadLoopNotices(projectKey);
-            load(false);
+            load(false, true);
           }
         })
         .finally(() => {

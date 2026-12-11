@@ -117,6 +117,7 @@ type SessionBuffer = {
   toolIndex: Map<string, number>;
   truncated: boolean;
   state: LP.LoopSessionState;
+  lastSeq: number;
   nextSeq: number;
 };
 const requestTitleOf = (request: Rec): string => {
@@ -177,6 +178,7 @@ export type SharedClientEvents = {
   ) => Promise<PermissionAnswer>;
   resolved?: (sessionId: string, requestId: string | number, outcome: unknown) => void;
   connection?: (state: string) => void;
+  unwatched?: (sessionId: string) => void;
 };
 export class SharedDaemonClient {
   readonly #client: CycleClient;
@@ -184,7 +186,7 @@ export class SharedDaemonClient {
   readonly #unclaimed = new Map<string, (answer: PermissionAnswer) => void>();
   readonly #closeListeners = new Set<() => void>();
   readonly #history = new Map<string, SessionBuffer>();
-  readonly #turnWatched = new Map<string, string>();
+  readonly #activeTurns = new Map<string, string>();
   readonly #replaying = new Map<
     string,
     Promise<{ status: "failed"; reason: LP.LoopSessionReadFailReason; message: string } | undefined>
@@ -222,7 +224,7 @@ export class SharedDaemonClient {
           if (state === "reconnecting" || state === "closed") {
             this.#releaseUnclaimed();
             for (const sid of [...this.#history.keys()])
-              if (!this.#turnWatched.has(sid)) this.#history.delete(sid);
+              if (!this.#activeTurns.has(sid)) this.#history.delete(sid);
           }
           for (const sub of this.#subscribers) sub.connection?.(state);
         },
@@ -256,6 +258,7 @@ export class SharedDaemonClient {
       toolIndex: new Map(),
       truncated: false,
       state: "idle",
+      lastSeq: -1,
       nextSeq: 1,
     };
     this.#history.set(sid, buf);
@@ -272,8 +275,13 @@ export class SharedDaemonClient {
   }
   #recordUpdate(sid: string, update: Rec, seq?: number, at?: number): void {
     const kind = update.sessionUpdate;
-    if (typeof kind !== "string") return;
+    if (typeof kind !== "string" || kind === "replay_complete") return;
+    if (!this.#history.has(sid) && !this.#activeTurns.has(sid) && !this.#replaying.has(sid)) return;
     const buf = this.#bufferOf(sid);
+    if (typeof seq === "number" && seq >= 0) {
+      if (seq <= buf.lastSeq) return;
+      buf.lastSeq = seq;
+    }
     const iso = typeof at === "number" ? new Date(at).toISOString() : undefined;
     const entrySeq = typeof seq === "number" && seq >= 0 ? seq : buf.nextSeq++;
     if (entrySeq >= buf.nextSeq) buf.nextSeq = entrySeq + 1;
@@ -364,8 +372,15 @@ export class SharedDaemonClient {
         });
     }
   }
-  markWatched(sessionId: string, cwd = ""): void {
-    this.#turnWatched.set(sessionId, cwd);
+  beginTurn(sessionId: string, cwd = ""): void {
+    this.#activeTurns.set(sessionId, cwd);
+  }
+  endTurn(sessionId: string): void {
+    this.#activeTurns.delete(sessionId);
+  }
+  async waitForReplay(sessionId: string): Promise<void> {
+    const inflight = this.#replaying.get(sessionId);
+    if (inflight) await inflight.catch(() => {});
   }
   sessionState(sessionId: string): LP.LoopSessionState | undefined {
     return this.#history.get(sessionId)?.state;
@@ -378,7 +393,7 @@ export class SharedDaemonClient {
     const inflight = this.#replaying.get(sessionId);
     if (inflight) return inflight;
     const task = (async () => {
-      const turnCwd = this.#turnWatched.get(sessionId);
+      const turnCwd = this.#activeTurns.get(sessionId);
       this.#client.unwatch(sessionId);
       try {
         await this.#client.watch(sessionId, turnCwd ?? "");
@@ -398,7 +413,10 @@ export class SharedDaemonClient {
           };
         throw err;
       } finally {
-        if (!this.#turnWatched.has(sessionId)) this.#client.unwatch(sessionId);
+        if (!this.#activeTurns.has(sessionId)) {
+          this.#client.unwatch(sessionId);
+          for (const sub of this.#subscribers) sub.unwatched?.(sessionId);
+        }
         this.#replaying.delete(sessionId);
       }
     })();
@@ -481,6 +499,8 @@ export class SharedDaemonClient {
     for (const fn of this.#closeListeners) fn();
     this.#closeListeners.clear();
     this.#releaseUnclaimed();
+    this.#activeTurns.clear();
+    this.#history.clear();
     this.#subscribers.clear();
     await this.#client.close();
   }
@@ -545,6 +565,9 @@ export class DaemonSessions implements Sessions {
       connection: (state) => {
         if (state === "reconnecting" || state === "closed") this.#disconnects += 1;
         for (const fn of this.#stateListeners) fn(state);
+      },
+      unwatched: (sid) => {
+        this.#watched.delete(sid);
       },
     });
   }
@@ -884,12 +907,16 @@ export class DaemonSessions implements Sessions {
   }
   async turn(sessionId: string, prompt: string, context: TurnInput): Promise<TurnResult> {
     await this.#connected();
-    if (!this.#watched.has(sessionId)) {
-      await this.#client.watch(sessionId, context.worktree).catch((e) => {
-        throw new SessionLost(String(e));
-      });
-      this.#watched.add(sessionId);
-      this.#shared.markWatched(sessionId, context.worktree);
+    this.#shared.beginTurn(sessionId, context.worktree);
+    try {
+      await this.#shared.waitForReplay(sessionId);
+      if (!this.#watched.has(sessionId)) {
+        await this.#client.watch(sessionId, context.worktree);
+        this.#watched.add(sessionId);
+      }
+    } catch (e) {
+      this.#shared.endTurn(sessionId);
+      throw new SessionLost(String(e));
     }
     let [finished, timedOut, remainingMs, armedAt] = [
       false,
@@ -949,6 +976,7 @@ export class DaemonSessions implements Sessions {
     } finally {
       disarm();
       this.#turns.delete(sessionId);
+      this.#shared.endTurn(sessionId);
       this.#markEnded(sessionId);
       for (const [reqId, sid] of [...this.#waiterSession]) {
         if (sid === sessionId) {

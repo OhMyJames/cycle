@@ -560,3 +560,184 @@ test("read-only gateway session reads do not leave sessions watched across recon
   if (afterReconnect.status !== "ok") throw new Error("expected ok");
   expect(afterReconnect.entries.some((e) => e.text.includes("Historical transcript."))).toBe(true);
 }, 10_000);
+
+test("reading an ended session then resuming a new turn does not duplicate replayed history entries", async () => {
+  const { sessions, socket, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ prompt, say }) => {
+        const text = JSON.stringify(prompt);
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: text.includes("first") ? "m1" : "m2",
+          content: {
+            type: "text",
+            text: text.includes("first") ? "First turn reply." : "Second turn reply.",
+          },
+        });
+        return undefined;
+      },
+    }),
+  );
+
+  await sessions.turn(sessionId, "first prompt", context);
+
+  const shared2 = new SharedDaemonClient(() => connectUnix(socket));
+  await shared2.start();
+  const sessions2 = new DaemonSessions(shared2, () => {});
+  await sessions2.start();
+  cleanup.push(async () => {
+    await sessions2.close();
+    await shared2.close();
+  });
+
+  const beforeResume = await sessions2.readSession(sessionId);
+  expect(beforeResume.status).toBe("ok");
+  if (beforeResume.status !== "ok") throw new Error("expected ok");
+  expect(beforeResume.entries.filter((e) => e.text.includes("first prompt"))).toHaveLength(1);
+  expect(beforeResume.entries.filter((e) => e.text.includes("First turn reply."))).toHaveLength(1);
+
+  const resumed = await sessions2.turn(sessionId, "second prompt", context);
+  expect(resumed.stopReason).toBe("end_turn");
+  expect(resumed.text).toContain("Second turn reply.");
+
+  const afterResume = await sessions2.readSession(sessionId);
+  expect(afterResume.status).toBe("ok");
+  if (afterResume.status !== "ok") throw new Error("expected ok");
+  expect(
+    afterResume.entries.filter((e) => e.kind === "user" && e.text.includes("first prompt")),
+  ).toHaveLength(1);
+  expect(
+    afterResume.entries.filter(
+      (e) => e.kind === "assistant" && e.text.includes("First turn reply."),
+    ),
+  ).toHaveLength(1);
+  expect(
+    afterResume.entries.filter((e) => e.kind === "user" && e.text.includes("second prompt")),
+  ).toHaveLength(1);
+  expect(
+    afterResume.entries.filter(
+      (e) => e.kind === "assistant" && e.text.includes("Second turn reply."),
+    ),
+  ).toHaveLength(1);
+}, 10_000);
+
+test("reconnect drops ended turn buffers while keeping active turn buffers", async () => {
+  let releaseActive: (() => void) | undefined;
+  let activeStarted = false;
+  const fake = fakeAgent({
+    onPrompt: async ({ prompt, say }) => {
+      const text = JSON.stringify(prompt);
+      if (text.includes("hold-active")) {
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m-active",
+          content: { type: "text", text: "active output" },
+        });
+        activeStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseActive = resolve;
+        });
+        return undefined;
+      }
+      await say({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m-ended",
+        content: { type: "text", text: "ended output" },
+      });
+      return undefined;
+    },
+  });
+
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition] });
+  const socket = join(dir, "d-reconnect.sock");
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => void daemon.accept(stream),
+  });
+  let connects = 0;
+  let firstChannel: Awaited<ReturnType<typeof connectUnix>> | undefined;
+  const shared = new SharedDaemonClient(async () => {
+    connects += 1;
+    const ch = await connectUnix(socket);
+    if (connects === 1) firstChannel = ch;
+    return ch;
+  });
+  await shared.start();
+  const sessions = new DaemonSessions(shared, () => {});
+  await sessions.start();
+  cleanup.push(async () => {
+    releaseActive?.();
+    await sessions.close();
+    await shared.close();
+    server.close();
+    await daemon.close();
+  });
+
+  const { sessionId: endedId } = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "ended session",
+    cwd: "/tmp",
+  });
+  const { sessionId: activeId } = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "active session",
+    cwd: "/tmp",
+  });
+
+  await sessions.turn(endedId, "finish now", context);
+  const activeTurn = sessions.turn(activeId, "hold-active", context);
+  await waitFor(() => activeStarted);
+
+  expect(shared.sessionState(endedId)).toBe("ended");
+  expect(shared.sessionState(activeId)).toBe("active");
+
+  firstChannel?.close();
+  await waitFor(() => connects >= 2 && shared.state === "connected");
+
+  expect(shared.sessionState(endedId)).toBeUndefined();
+  expect(shared.sessionState(activeId)).toBe("active");
+
+  releaseActive?.();
+  await activeTurn;
+}, 10_000);
+
+test("concurrent gateway readSession replay does not unwatch or suppress updates for a starting turn", async () => {
+  const { sessions, socket, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ prompt, say }) => {
+        const text = JSON.stringify(prompt);
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: text.includes("first") ? "m1" : "m2",
+          content: {
+            type: "text",
+            text: text.includes("first") ? "Initial history." : "Concurrent turn output.",
+          },
+        });
+        return undefined;
+      },
+    }),
+  );
+
+  await sessions.turn(sessionId, "first prompt", context);
+
+  const shared2 = new SharedDaemonClient(() => connectUnix(socket));
+  await shared2.start();
+  const sessions2 = new DaemonSessions(shared2, () => {});
+  await sessions2.start();
+  cleanup.push(async () => {
+    await sessions2.close();
+    await shared2.close();
+  });
+
+  const [readRes, turnRes] = await Promise.all([
+    sessions2.readSession(sessionId),
+    sessions2.turn(sessionId, "concurrent prompt", context),
+  ]);
+
+  expect(readRes.status).toBe("ok");
+  expect(turnRes.stopReason).toBe("end_turn");
+  expect(turnRes.text).toContain("Concurrent turn output.");
+}, 10_000);

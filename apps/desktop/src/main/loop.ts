@@ -465,17 +465,22 @@ export const readLoopSession = async (
     typeof options === "object" && options !== null
       ? (options as { limit?: unknown }).limit
       : undefined;
+  const background =
+    typeof options === "object" &&
+    options !== null &&
+    (options as { background?: unknown }).background === true;
   const limit =
     typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 200
       ? rawLimit
       : undefined;
-  const done = tap<UI.LoopSessionAnswer>((r) =>
+  const done = tap<UI.LoopSessionAnswer>((r) => {
+    if (background) return;
     t("loop_session_read", {
       result: r.kind === "ok" ? "ok" : r.reason,
       pending_count: r.kind === "ok" ? r.pendingPermissions.length : 0,
       truncated: r.kind === "ok" ? r.truncated : false,
-    }),
-  );
+    });
+  });
   if (!l) return done(fail("no_server"));
   const c = await callLoop(l.gateway, LP.LOOP_SESSION_GET, {
     project: k,

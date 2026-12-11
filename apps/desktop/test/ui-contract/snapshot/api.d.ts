@@ -1168,6 +1168,7 @@ export type AppApi = {
     loopDismissNotices(projectKey: string, target: LoopDismissNoticesTarget): Promise<LoopDismissNoticesResult>;
     loopSession(projectKey: string, sessionId: string, options?: {
         limit?: number;
+        background?: boolean;
     }): Promise<LoopSessionAnswer>;
     loopAnswerPermission(projectKey: string, sessionId: string, requestId: string, decision: LoopPermissionDecision): Promise<LoopPermissionAnswerResult>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;

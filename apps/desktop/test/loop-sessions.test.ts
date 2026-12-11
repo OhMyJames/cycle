@@ -108,6 +108,56 @@ describe("desktop main-process Loop session read via gateway", () => {
     }
   });
 
+  test("does not track loop_session_read on background polls", async () => {
+    const server = await fakeLoop(() => ({
+      result: {
+        status: "ok",
+        sessionId: "sess-42",
+        state: "active",
+        entries: [{ seq: 1, kind: "assistant", text: "Working..." }],
+        truncated: false,
+        pendingPermissions: [],
+      },
+    }));
+
+    const tracked: [string, unknown][] = [];
+    const track: Track = (event, props) => {
+      tracked.push([event, props]);
+    };
+
+    try {
+      const polled = await readLoopSession(
+        { gateway: server.gateway },
+        "infra.CYC",
+        "sess-42",
+        { background: true },
+        track,
+      );
+      expect(polled.kind).toBe("ok");
+      expect(tracked).toEqual([]);
+      expect(server.asked).toEqual([
+        {
+          method: LP.LOOP_SESSION_GET,
+          params: { project: "infra.CYC", sessionId: "sess-42" },
+        },
+      ]);
+
+      const manual = await readLoopSession(
+        { gateway: server.gateway },
+        "infra.CYC",
+        "sess-42",
+        { background: false },
+        track,
+      );
+      expect(manual.kind).toBe("ok");
+      expect(tracked).toEqual([
+        ["loop_session_read", { result: "ok", pending_count: 0, truncated: false }],
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
   test("propagates gateway failure reasons and messages back to the renderer", async () => {
     for (const reason of ["executor_offline", "session_not_found", "forbidden"] as const) {
       const server = await fakeLoop(() => ({

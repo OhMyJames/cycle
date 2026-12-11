@@ -221,7 +221,7 @@ export const fakeBridge = (
       | ((
           projectKey: string,
           sessionId: string,
-          options?: { limit?: number },
+          options?: { limit?: number; background?: boolean },
         ) => LoopSessionAnswer | Promise<LoopSessionAnswer>);
     loopAnswerPermission?:
       | LoopPermissionAnswerResult
@@ -1038,7 +1038,7 @@ export const fakeBridge = (
       async (
         projectKey: string,
         sessionId: string,
-        opts?: { limit?: number },
+        opts?: { limit?: number; background?: boolean },
       ): Promise<LoopSessionAnswer> =>
         typeof options.loopSession === "function"
           ? options.loopSession(projectKey, sessionId, opts)

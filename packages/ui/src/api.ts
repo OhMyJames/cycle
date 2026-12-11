@@ -1181,7 +1181,7 @@ export type AppApi = {
   loopSession(
     projectKey: string,
     sessionId: string,
-    options?: { limit?: number },
+    options?: { limit?: number; background?: boolean },
   ): Promise<LoopSessionAnswer>;
   loopAnswerPermission(
     projectKey: string,
