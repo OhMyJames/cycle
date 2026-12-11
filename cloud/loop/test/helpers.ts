@@ -259,6 +259,7 @@ export class FakeTracker implements Tracker {
 export type Script = {
   dev: (TurnResult | Error)[];
   qa: (TurnResult | Error)[];
+  result_doc?: (TurnResult | Error)[];
   review?: (TurnResult | Error)[];
   research?: (TurnResult | Error)[];
   research_qa?: (TurnResult | Error)[];
@@ -292,6 +293,7 @@ export class FakeSessions implements Sessions {
   readonly script: {
     dev: (TurnResult | Error)[];
     qa: (TurnResult | Error)[];
+    result_doc: (TurnResult | Error)[];
     review: (TurnResult | Error)[];
     research: (TurnResult | Error)[];
     research_qa: (TurnResult | Error)[];
@@ -313,6 +315,7 @@ export class FakeSessions implements Sessions {
     this.script = {
       dev: [...script.dev],
       qa: [...script.qa],
+      result_doc: [...(script.result_doc ?? [])],
       review: script.review !== undefined ? [...script.review] : [done(REVIEW_MERGE)],
       research: [...(script.research ?? [])],
       research_qa: [...(script.research_qa ?? [])],
