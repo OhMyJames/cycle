@@ -645,6 +645,14 @@ export class DaemonSessions implements Sessions {
   waitingIn(sessionId: string): number {
     return this.#turns.get(sessionId)?.waiting ?? 0;
   }
+  hasSession(sessionId: string): boolean {
+    return (
+      this.#turns.has(sessionId) ||
+      this.#watched.has(sessionId) ||
+      this.#ended.has(sessionId) ||
+      this.#left.pendingFor(sessionId).length > 0
+    );
+  }
   pendingPermissions(sessionId: string): LP.LoopPendingPermission[] {
     return this.#left
       .pendingFor(sessionId)

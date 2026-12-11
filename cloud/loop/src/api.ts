@@ -56,6 +56,13 @@ export type ProjectApi = {
   cancelRun?: (key: string) => Promise<boolean>;
   runIfInactive?: <V>(key: string, fn: () => V | Promise<V>) => Promise<InactiveRes<V>>;
   ticketDocuments?: TicketDocumentsPort;
+  readSession?: (sessionId: string, opts?: { limit?: number }) => Promise<P.LoopSessionGetResult>;
+  answerPermission?: (
+    sessionId: string,
+    requestId: string,
+    decision: P.LoopPermissionDecision,
+  ) => Promise<P.LoopSessionPermissionAnswerResult>;
+  hasSession?: (sessionId: string) => boolean;
 };
 export type LoopAgentProbe = { id: string; name: string; available: boolean };
 export type LoopApi = {
