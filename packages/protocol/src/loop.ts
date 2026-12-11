@@ -38,6 +38,8 @@ export const LOOP_TICKET_DOCUMENTS_ATTACH = "loop/ticket/documents/attach";
 export const LOOP_TICKET_DOCUMENTS_DETACH = "loop/ticket/documents/detach";
 export const LOOP_DOCUMENT_TICKETS_LIST = "loop/document/tickets/list";
 export const LOOP_TICKET_DOCUMENTS_CREATE = "loop/ticket/documents/create";
+export const LOOP_SESSION_GET = "loop/session/get";
+export const LOOP_SESSION_PERMISSION_ANSWER = "loop/session/permission/answer";
 
 export const LoopForgeSchema = zEnum("github gitlab");
 export type LoopForge = z.infer<typeof LoopForgeSchema>;
@@ -722,3 +724,95 @@ export const LoopTicketDocumentErrorSchema = obj({
   message: S.optional(),
 });
 export type LoopTicketDocumentError = z.infer<typeof LoopTicketDocumentErrorSchema>;
+
+export const LoopSessionStateSchema = zEnum("active waiting idle ended");
+export type LoopSessionState = z.infer<typeof LoopSessionStateSchema>;
+
+export const LoopSessionEntryKindSchema = zEnum("user assistant thought tool notice");
+export type LoopSessionEntryKind = z.infer<typeof LoopSessionEntryKindSchema>;
+
+export const LoopSessionEntrySchema = obj({
+  seq: N0,
+  kind: LoopSessionEntryKindSchema,
+  text: S,
+  title: S.optional(),
+  toolKind: S.optional(),
+  status: S.optional(),
+  at: S1.optional(),
+});
+export type LoopSessionEntry = z.infer<typeof LoopSessionEntrySchema>;
+
+export const LoopPendingPermissionSchema = obj({
+  requestId: S1,
+  title: S,
+  tool: S1,
+  command: S.optional(),
+  role: S.optional(),
+});
+export type LoopPendingPermission = z.infer<typeof LoopPendingPermissionSchema>;
+
+export const LoopSessionGetParamsSchema = obj({
+  project: S1,
+  sessionId: S1,
+  limit: N1.max(200).default(100),
+});
+export type LoopSessionGetParams = z.input<typeof LoopSessionGetParamsSchema>;
+
+export const LoopSessionReadFailReasonSchema = zEnum(
+  "executor_offline session_not_found forbidden",
+);
+export type LoopSessionReadFailReason = z.infer<typeof LoopSessionReadFailReasonSchema>;
+
+export const LoopSessionGetResultSchema = z.discriminatedUnion("status", [
+  obj({
+    status: lit("ok"),
+    sessionId: S1,
+    state: LoopSessionStateSchema,
+    entries: arr(LoopSessionEntrySchema),
+    truncated: B,
+    pendingPermissions: arr(LoopPendingPermissionSchema),
+  }),
+  obj({
+    status: lit("failed"),
+    reason: LoopSessionReadFailReasonSchema,
+    message: S.max(500).optional(),
+  }),
+]);
+export type LoopSessionGetResult = z.infer<typeof LoopSessionGetResultSchema>;
+
+export const LoopPermissionDecisionSchema = zEnum("approve deny");
+export type LoopPermissionDecision = z.infer<typeof LoopPermissionDecisionSchema>;
+
+export const LoopSessionPermissionAnswerParamsSchema = obj({
+  project: S1,
+  sessionId: S1,
+  requestId: S1,
+  decision: LoopPermissionDecisionSchema,
+  actor: S1.max(100).optional(),
+  actorKind: LoopActorKindSchema.optional(),
+});
+export type LoopSessionPermissionAnswerParams = z.infer<
+  typeof LoopSessionPermissionAnswerParamsSchema
+>;
+
+export const LoopPermissionAnswerFailReasonSchema = zEnum(
+  "already_answered session_ended executor_offline not_found forbidden",
+);
+export type LoopPermissionAnswerFailReason = z.infer<typeof LoopPermissionAnswerFailReasonSchema>;
+
+export const LoopSessionPermissionAnswerResultSchema = z.discriminatedUnion("status", [
+  obj({
+    status: lit("ok"),
+    sessionId: S1,
+    requestId: S1,
+    decision: LoopPermissionDecisionSchema,
+  }),
+  obj({
+    status: lit("failed"),
+    reason: LoopPermissionAnswerFailReasonSchema,
+    message: S.max(500).optional(),
+  }),
+]);
+export type LoopSessionPermissionAnswerResult = z.infer<
+  typeof LoopSessionPermissionAnswerResultSchema
+>;

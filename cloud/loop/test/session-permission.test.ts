@@ -1,0 +1,383 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CycleClient, connectUnix } from "@cycle/client";
+import { Daemon, listenUnix } from "@cycle/daemon";
+import {
+  LoopSessionGetResultSchema,
+  LoopSessionPermissionAnswerResultSchema,
+} from "@cycle/protocol/loop";
+import { fakeAgent } from "../../../apps/daemon/test/fake-agent.ts";
+import { PermissionNotices } from "../src/permission-notice.ts";
+import {
+  DaemonSessions,
+  LeftRequests,
+  type RecordEvent,
+  SharedDaemonClient,
+} from "../src/ports/sessions.ts";
+
+let dir: string;
+let cleanup: (() => void | Promise<void>)[] = [];
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "al-session-perm-"));
+});
+
+afterEach(async () => {
+  for (const clean of cleanup.reverse()) await clean();
+  cleanup = [];
+  await rm(dir, { recursive: true, force: true });
+});
+
+const call = (command: string) => ({
+  title: `Run ${command}`,
+  subject: {
+    type: "tool_call",
+    toolCall: { toolCallId: "t1", title: `Run ${command}`, kind: "execute", rawInput: { command } },
+  },
+});
+
+const waitFor = async (pred: () => boolean, timeoutMs = 5_000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
+  if (!pred()) throw new Error("timed out waiting for condition");
+};
+
+const setup = async (
+  fake: ReturnType<typeof fakeAgent>,
+  opts: {
+    record?: RecordEvent;
+    onWaiting?: (sessionId: string, title: string) => void;
+    onPermissionResolved?: (sessionId: string) => void;
+  } = {},
+) => {
+  const daemon = await Daemon.start({ dataDir: dir, agents: [fake.definition] });
+  let daemonOpen = true;
+  const socket = join(dir, "d.sock");
+  const server = await listenUnix({
+    path: socket,
+    onConnection: ({ stream }) => void daemon.accept(stream),
+  });
+  const shared = new SharedDaemonClient(() => connectUnix(socket));
+  await shared.start();
+  const sessions = new DaemonSessions(
+    shared,
+    opts.onWaiting ?? (() => {}),
+    opts.record,
+    opts.onPermissionResolved,
+    "infra.CYC",
+  );
+  await sessions.start();
+  cleanup.push(async () => {
+    await sessions.close();
+    await shared.close();
+    server.close();
+    if (daemonOpen) await daemon.close();
+  });
+  const { sessionId } = await sessions.create({
+    role: "dev",
+    agent: "fake",
+    title: "loop dev",
+    cwd: "/tmp",
+  });
+  return {
+    daemon,
+    socket,
+    shared,
+    sessions,
+    sessionId,
+    stopDaemon: async () => {
+      daemonOpen = false;
+      server.close();
+      await daemon.close();
+    },
+  };
+};
+
+const context = { run: "CYC-669", role: "dev" as const, worktree: "/tmp", timeoutMs: 10_000 };
+
+test("LeftRequests lists pending requests per session and tracks settled ids", () => {
+  const left = new LeftRequests();
+  const entry = {
+    sessionId: "s-1",
+    run: "CYC-669",
+    request: {
+      ...call("curl https://example.com/"),
+      options: [
+        { optionId: "allow", kind: "allow_once", name: "Allow once" },
+        { optionId: "reject", kind: "reject_once", name: "Reject once" },
+      ],
+    },
+    data: { role: "dev", tool: "execute", command: "curl" },
+  };
+  left.leave("req-1", entry);
+  expect(left.pendingFor("s-1")).toEqual([{ requestId: "req-1", left: entry }]);
+  expect(left.pendingFor("s-2")).toEqual([]);
+  expect(left.hasSettled("req-1")).toBe(false);
+
+  const settled = left.settle("req-1", { outcome: "selected", optionId: "allow" });
+  expect(settled).toEqual({ left: entry, answer: "allow" });
+  expect(left.pendingFor("s-1")).toEqual([]);
+  expect(left.hasSettled("req-1")).toBe(true);
+});
+
+test("readSession exposes content and pending permission, approve continues session once only and clears notice timer", async () => {
+  let answerSeen: unknown;
+  let noticeFired = false;
+  const notices = new PermissionNotices({
+    delayMs: () => 50,
+    now: () => new Date(),
+    fire: async () => {
+      noticeFired = true;
+    },
+  });
+  cleanup.push(() => notices.close());
+
+  const events: Array<{ run: string; kind: string; data: Record<string, unknown> }> = [];
+  let waitingSeen = false;
+  const { sessions, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ say, ask }) => {
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "Need permission to run curl." },
+        });
+        answerSeen = await ask(call("curl https://example.com/"));
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m2",
+          content: { type: "text", text: "Continuing after approval." },
+        });
+        return undefined;
+      },
+    }),
+    {
+      record: (run, kind, data) => void events.push({ run, kind, data }),
+      onWaiting: (sid, title) => {
+        waitingSeen = true;
+        notices.waiting(sid, title);
+      },
+      onPermissionResolved: (sid) => notices.answered(sid),
+    },
+  );
+
+  const turn = sessions.turn(sessionId, "fetch status", context);
+  await waitFor(() => waitingSeen);
+
+  const read = await sessions.readSession(sessionId);
+  const parsedRead = LoopSessionGetResultSchema.parse(read);
+  expect(parsedRead.status).toBe("ok");
+  if (parsedRead.status !== "ok") throw new Error("expected ok");
+  expect(parsedRead.state).toBe("waiting");
+  expect(parsedRead.entries.some((e) => e.text.includes("Need permission to run curl."))).toBe(
+    true,
+  );
+  expect(parsedRead.pendingPermissions).toHaveLength(1);
+  const perm = parsedRead.pendingPermissions[0];
+  if (!perm) throw new Error("expected pending permission");
+  expect(perm.tool).toBe("execute");
+  expect(perm.command).toBe("curl");
+  expect(perm.title).toBe("Allow it?");
+
+  const answered = await sessions.answerPermission(sessionId, perm.requestId, "approve");
+  expect(LoopSessionPermissionAnswerResultSchema.parse(answered)).toEqual({
+    status: "ok",
+    sessionId,
+    requestId: perm.requestId,
+    decision: "approve",
+  });
+
+  // Duplicate answer must fail explicitly with already_answered.
+  const duplicate = await sessions.answerPermission(sessionId, perm.requestId, "approve");
+  expect(LoopSessionPermissionAnswerResultSchema.parse(duplicate)).toEqual({
+    status: "failed",
+    reason: "already_answered",
+    message: expect.any(String),
+  });
+
+  const turnResult = await turn;
+  expect(turnResult.stopReason).toBe("end_turn");
+  expect(turnResult.text).toContain("Continuing after approval.");
+  expect(JSON.stringify(answerSeen)).toContain("allow");
+
+  // Wait past the notice delay to confirm the timer was cleared.
+  await new Promise((r) => setTimeout(r, 80));
+  expect(noticeFired).toBe(false);
+  expect(events.filter((e) => e.kind === "permission_answered")).toHaveLength(1);
+}, 10_000);
+
+test("deny answers pending permission with rejection and continues session", async () => {
+  let answerSeen: unknown;
+  let waitingSeen = false;
+  const { sessions, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ say, ask }) => {
+        answerSeen = await ask(call("curl https://example.com/"));
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "Handled denial cleanly." },
+        });
+        return undefined;
+      },
+    }),
+    {
+      onWaiting: () => {
+        waitingSeen = true;
+      },
+    },
+  );
+
+  const turn = sessions.turn(sessionId, "try curl", context);
+  await waitFor(() => waitingSeen);
+
+  const read = await sessions.readSession(sessionId);
+  if (read.status !== "ok") throw new Error("expected ok");
+  const reqId = read.pendingPermissions[0]?.requestId;
+  if (!reqId) throw new Error("expected pending permission");
+
+  const denied = await sessions.answerPermission(sessionId, reqId, "deny");
+  expect(denied).toEqual({
+    status: "ok",
+    sessionId,
+    requestId: reqId,
+    decision: "deny",
+  });
+
+  const turnResult = await turn;
+  expect(turnResult.stopReason).toBe("end_turn");
+  expect(turnResult.text).toContain("Handled denial cleanly.");
+  expect(JSON.stringify(answerSeen)).toContain("deny");
+
+  const again = await sessions.answerPermission(sessionId, reqId, "approve");
+  expect(again).toMatchObject({ status: "failed", reason: "already_answered" });
+}, 10_000);
+
+test("ended session returns session_ended when answering and replays bounded history via executor channel", async () => {
+  const { sessions, shared, sessionId } = await setup(
+    fakeAgent({
+      onPrompt: async ({ say }) => {
+        await say({
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m1",
+          content: { type: "text", text: "First response." },
+        });
+        return undefined;
+      },
+    }),
+  );
+
+  await sessions.turn(sessionId, "hello", context);
+
+  // Answering a permission on an ended session returns explicit session_ended failure.
+  const ans = await sessions.answerPermission(sessionId, "stale-req", "approve");
+  expect(ans).toMatchObject({ status: "failed", reason: "session_ended" });
+
+  // A fresh DaemonSessions sharing the executor channel can still read the ended session via replay.
+  const reader = new DaemonSessions(shared, () => {});
+  await reader.start();
+  cleanup.push(() => reader.close());
+
+  const replayed = await reader.readSession(sessionId, { limit: 1 });
+  expect(replayed.status).toBe("ok");
+  if (replayed.status !== "ok") throw new Error("expected ok");
+  expect(replayed.state).toBe("ended");
+  expect(replayed.pendingPermissions).toEqual([]);
+  expect(replayed.entries).toHaveLength(1);
+  expect(replayed.entries[0]?.text).toContain("First response.");
+  expect(replayed.truncated).toBe(true);
+}, 10_000);
+
+test("offline executor returns explicit executor_offline failure for read and answer", async () => {
+  let waitingSeen = false;
+  const { sessions, sessionId, stopDaemon } = await setup(
+    fakeAgent({
+      onPrompt: async ({ ask }) => {
+        await ask(call("curl https://example.com/"));
+        return undefined;
+      },
+    }),
+    {
+      onWaiting: () => {
+        waitingSeen = true;
+      },
+    },
+  );
+
+  const turn = sessions.turn(sessionId, "go", context);
+  await waitFor(() => waitingSeen);
+
+  const before = await sessions.readSession(sessionId);
+  if (before.status !== "ok") throw new Error("expected ok");
+  const reqId = before.pendingPermissions[0]?.requestId;
+  if (!reqId) throw new Error("expected pending permission");
+
+  await stopDaemon();
+  await waitFor(() => sessions.connected === false);
+
+  const readOffline = await sessions.readSession(sessionId);
+  expect(readOffline).toMatchObject({ status: "failed", reason: "executor_offline" });
+
+  const ansOffline = await sessions.answerPermission(sessionId, reqId, "approve");
+  expect(ansOffline).toMatchObject({ status: "failed", reason: "executor_offline" });
+
+  // Prevent unhandled rejection from the abandoned turn after daemon shutdown.
+  void turn.catch(() => {});
+}, 10_000);
+
+test("external client answering permission marks it already_answered for Loop", async () => {
+  let waitingSeen = false;
+  const { sessions, sessionId, socket } = await setup(
+    fakeAgent({
+      onPrompt: async ({ ask }) => {
+        await ask(call("curl https://example.com/"));
+        return undefined;
+      },
+    }),
+    {
+      onWaiting: () => {
+        waitingSeen = true;
+      },
+    },
+  );
+
+  const turn = sessions.turn(sessionId, "go", context);
+  await waitFor(() => waitingSeen);
+
+  const before = await sessions.readSession(sessionId);
+  if (before.status !== "ok") throw new Error("expected ok");
+  const reqId = before.pendingPermissions[0]?.requestId;
+  if (!reqId) throw new Error("expected pending permission");
+
+  const external = new CycleClient({
+    name: "external-desktop",
+    connect: () => connectUnix(socket),
+    events: {
+      permission: async (_sid, req) => {
+        const opts = req.options as Array<{ optionId: string; kind: string }>;
+        const allow = opts.find((o) => o.kind === "allow_once");
+        return { outcome: "selected", optionId: allow?.optionId ?? "" };
+      },
+    },
+  });
+  await external.start();
+  cleanup.push(() => external.close());
+  await external.watch(sessionId, "/tmp");
+
+  await turn;
+
+  const after = await sessions.answerPermission(sessionId, reqId, "approve");
+  expect(after).toMatchObject({ status: "failed", reason: "already_answered" });
+}, 10_000);
+
+test("unknown session or request returns explicit not_found / session_not_found failure", async () => {
+  const { sessions } = await setup(fakeAgent({ onPrompt: async () => undefined }));
+
+  const missingRead = await sessions.readSession("does-not-exist");
+  expect(missingRead).toMatchObject({ status: "failed", reason: "session_not_found" });
+
+  const missingAnswer = await sessions.answerPermission("does-not-exist", "req-x", "approve");
+  expect(missingAnswer).toMatchObject({ status: "failed", reason: "not_found" });
+}, 10_000);

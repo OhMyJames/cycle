@@ -44,6 +44,8 @@ import {
 import {
   LOOP_DOCUMENT_TICKETS_LIST,
   LOOP_GRAPH_VALIDATE,
+  LOOP_SESSION_GET,
+  LOOP_SESSION_PERMISSION_ANSWER,
   LOOP_TICKET_AGENT_SET,
   LOOP_TICKET_DOCUMENTS_ATTACH,
   LOOP_TICKET_DOCUMENTS_CREATE,
@@ -68,7 +70,17 @@ import {
   LoopGraphNodeSpecSchema,
   LoopGraphValidateParamsSchema,
   LoopGraphValidateResultSchema,
+  LoopPendingPermissionSchema,
+  LoopPermissionAnswerFailReasonSchema,
+  LoopPermissionDecisionSchema,
   LoopRunDetailSchema,
+  LoopSessionEntrySchema,
+  LoopSessionGetParamsSchema,
+  LoopSessionGetResultSchema,
+  LoopSessionPermissionAnswerParamsSchema,
+  LoopSessionPermissionAnswerResultSchema,
+  LoopSessionReadFailReasonSchema,
+  LoopSessionStateSchema,
   LoopTicketAgentSetParamsSchema,
   LoopTicketAgentSetResultSchema,
   LoopTicketChangeRecordSchema,
@@ -1587,4 +1599,105 @@ test("loop/graph/validate schemas validate params and results", () => {
     LoopGraphValidateResultSchema.safeParse({ ok: false, reasons: ["cycle detected"] }).success,
   ).toBe(true);
   expect(LoopGraphValidateResultSchema.safeParse({ ok: false, reasons: [] }).success).toBe(false);
+});
+
+test("loop/session/get and loop/session/permission/answer schemas validate params and results", () => {
+  expect(LOOP_SESSION_GET).toBe("loop/session/get");
+  expect(LOOP_SESSION_PERMISSION_ANSWER).toBe("loop/session/permission/answer");
+
+  const parsedGet = LoopSessionGetParamsSchema.parse({ project: "infra.CYC", sessionId: "s-1" });
+  expect(parsedGet).toEqual({ project: "infra.CYC", sessionId: "s-1", limit: 100 });
+  expect(
+    LoopSessionGetParamsSchema.safeParse({ project: "infra.CYC", sessionId: "s-1", limit: 201 })
+      .success,
+  ).toBe(false);
+  expect(LoopSessionGetParamsSchema.safeParse({ project: "", sessionId: "s-1" }).success).toBe(
+    false,
+  );
+  expect(
+    LoopSessionGetParamsSchema.safeParse({ project: "infra.CYC", sessionId: "" }).success,
+  ).toBe(false);
+
+  for (const state of ["active", "waiting", "idle", "ended"])
+    expect(LoopSessionStateSchema.safeParse(state).success).toBe(true);
+  expect(LoopSessionStateSchema.safeParse("unknown").success).toBe(false);
+
+  const entry = LoopSessionEntrySchema.parse({
+    seq: 1,
+    kind: "assistant",
+    text: "Working on it",
+    at: "2026-12-11T00:00:00.000Z",
+  });
+  const pending = LoopPendingPermissionSchema.parse({
+    requestId: "req-1",
+    title: "Run curl https://example.com/",
+    tool: "execute",
+    command: "curl",
+    role: "dev",
+  });
+
+  expect(
+    LoopSessionGetResultSchema.safeParse({
+      status: "ok",
+      sessionId: "s-1",
+      state: "waiting",
+      entries: [entry],
+      truncated: false,
+      pendingPermissions: [pending],
+    }).success,
+  ).toBe(true);
+
+  for (const reason of ["executor_offline", "session_not_found", "forbidden"]) {
+    expect(LoopSessionReadFailReasonSchema.safeParse(reason).success).toBe(true);
+    expect(LoopSessionGetResultSchema.safeParse({ status: "failed", reason }).success).toBe(true);
+  }
+  expect(LoopSessionGetResultSchema.safeParse({ status: "failed", reason: "other" }).success).toBe(
+    false,
+  );
+
+  for (const decision of ["approve", "deny"]) {
+    expect(LoopPermissionDecisionSchema.safeParse(decision).success).toBe(true);
+    expect(
+      LoopSessionPermissionAnswerParamsSchema.safeParse({
+        project: "infra.CYC",
+        sessionId: "s-1",
+        requestId: "req-1",
+        decision,
+      }).success,
+    ).toBe(true);
+  }
+  expect(
+    LoopSessionPermissionAnswerParamsSchema.safeParse({
+      project: "infra.CYC",
+      sessionId: "s-1",
+      requestId: "req-1",
+      decision: "allow",
+    }).success,
+  ).toBe(false);
+
+  expect(
+    LoopSessionPermissionAnswerResultSchema.safeParse({
+      status: "ok",
+      sessionId: "s-1",
+      requestId: "req-1",
+      decision: "approve",
+    }).success,
+  ).toBe(true);
+
+  for (const reason of [
+    "already_answered",
+    "session_ended",
+    "executor_offline",
+    "not_found",
+    "forbidden",
+  ]) {
+    expect(LoopPermissionAnswerFailReasonSchema.safeParse(reason).success).toBe(true);
+    expect(
+      LoopSessionPermissionAnswerResultSchema.safeParse({ status: "failed", reason }).success,
+    ).toBe(true);
+  }
+  expect(
+    LoopSessionPermissionAnswerResultSchema.safeParse({ status: "failed", reason: "bogus" })
+      .success,
+  ).toBe(false);
 });

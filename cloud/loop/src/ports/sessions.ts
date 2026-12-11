@@ -1,6 +1,7 @@
 import { type Channel, CycleClient, type PermissionAnswer } from "@cycle/client";
 import type * as Proto from "@cycle/protocol";
 import { CycleErrorCode } from "@cycle/protocol";
+import type * as LP from "@cycle/protocol/loop";
 import {
   answeredAs,
   answerFor,
@@ -14,6 +15,12 @@ import { errMsg } from "./forge.ts";
 
 type Rec = Record<string, unknown>;
 const CANCELLED: PermissionAnswer = { outcome: "cancelled" };
+const RESOURCE_NOT_FOUND = -32002;
+const MAX_SESSION_ENTRIES = 200;
+const MAX_ENTRY_TEXT_CHARS = 16_000;
+const MAX_TRACKED_SESSIONS = 100;
+const MAX_SETTLED_REQUESTS = 500;
+const DEFAULT_READ_LIMIT = 100;
 export type WorktreeClient = {
   readonly capabilities: Rec;
   worktreeVerify(params: Proto.WorktreeVerifyParams): Promise<Proto.WorktreeVerifyResult>;
@@ -41,7 +48,26 @@ export type RecordEvent = (
 type Left = { sessionId: string; run: string; request: Rec; data: Record<string, string> };
 export class LeftRequests {
   readonly #byId = new Map<string, Left>();
-  leave = (requestId: string, left: Left) => void this.#byId.set(requestId, left);
+  readonly #settled = new Set<string>();
+  leave = (requestId: string, left: Left) => {
+    this.#settled.delete(requestId);
+    this.#byId.set(requestId, left);
+  };
+  get = (requestId: string): Left | undefined => this.#byId.get(requestId);
+  pendingFor(sessionId: string): Array<{ requestId: string; left: Left }> {
+    const out: Array<{ requestId: string; left: Left }> = [];
+    for (const [requestId, left] of this.#byId)
+      if (left.sessionId === sessionId) out.push({ requestId, left });
+    return out;
+  }
+  hasSettled = (requestId: string): boolean => this.#settled.has(requestId);
+  markSettled(requestId: string): void {
+    this.#settled.add(requestId);
+    if (this.#settled.size > MAX_SETTLED_REQUESTS) {
+      const oldest = this.#settled.values().next().value;
+      if (oldest !== undefined) this.#settled.delete(oldest);
+    }
+  }
   settle(
     requestId: string,
     outcome: unknown,
@@ -50,6 +76,7 @@ export class LeftRequests {
     if (!left) return undefined;
     this.#byId.delete(requestId);
     const answer = answeredAs(left.request, outcome);
+    if (answer !== undefined) this.markSettled(requestId);
     return answer === undefined ? undefined : { left, answer };
   }
   turnStarts(sessionId: string): void {
@@ -66,7 +93,68 @@ const promptText = (prompt: unknown): string =>
         )
         .join("")
     : "";
+const contentText = (content: unknown): string => {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return promptText(content);
+  if (
+    typeof content === "object" &&
+    content !== null &&
+    (content as { type?: unknown }).type === "text" &&
+    typeof (content as { text?: unknown }).text === "string"
+  )
+    return (content as { text: string }).text;
+  return "";
+};
+const boundText = (text: string): string =>
+  text.length > MAX_ENTRY_TEXT_CHARS ? `${text.slice(0, MAX_ENTRY_TEXT_CHARS - 1)}…` : text;
 const isTransportError = (e: unknown) => typeof (e as { code?: unknown } | null)?.code !== "number";
+const isNotFoundError = (e: unknown) =>
+  typeof e === "object" && e !== null && (e as { code?: unknown }).code === RESOURCE_NOT_FOUND;
+
+type SessionBuffer = {
+  entries: LP.LoopSessionEntry[];
+  toolIndex: Map<string, number>;
+  truncated: boolean;
+  state: LP.LoopSessionState;
+  nextSeq: number;
+};
+const requestTitleOf = (request: Rec): string => {
+  if (typeof request.title === "string" && request.title !== "") return request.title;
+  const call =
+    (request.subject as { toolCall?: { title?: unknown } } | undefined)?.toolCall ??
+    (request.toolCall as { title?: unknown } | undefined);
+  return typeof call?.title === "string" ? call.title : "";
+};
+const toPendingPermission = (requestId: string, left: Left): LP.LoopPendingPermission => ({
+  requestId,
+  title: requestTitleOf(left.request),
+  tool: left.data.tool || kindOf(left.request),
+  ...(left.data.command !== undefined ? { command: left.data.command } : {}),
+  ...(left.data.role !== undefined ? { role: left.data.role } : {}),
+});
+const decisionAnswer = (
+  request: Rec,
+  decision: LP.LoopPermissionDecision,
+): PermissionAnswer | undefined => {
+  const verdict = {
+    decision: decision === "approve" ? ("allow" as const) : ("deny" as const),
+    reason: "human decision",
+  };
+  const direct = answerFor(request, verdict);
+  if (direct !== undefined) return direct;
+  if (decision === "approve") {
+    const opts = Array.isArray(request.options)
+      ? (request.options as Array<{ optionId?: unknown; kind?: unknown }>)
+      : [];
+    const fallback = opts.find(
+      (o) =>
+        typeof o.kind === "string" && o.kind.startsWith("allow") && typeof o.optionId === "string",
+    );
+    if (fallback && typeof fallback.optionId === "string")
+      return { outcome: "selected", optionId: fallback.optionId };
+  }
+  return undefined;
+};
 type TurnInput = Parameters<Sessions["turn"]>[2];
 type TurnRuntime = {
   text: string;
@@ -94,7 +182,7 @@ const NON_ACTIVITY_UPDATES: ReadonlySet<unknown> = new Set(
 export const readOnlyMode = (role: SessionRole, agent: string): string | undefined =>
   READ_ONLY_ROLES.has(role) ? READ_ONLY_MODES[agent] : undefined;
 export type SharedClientEvents = {
-  update?: (sessionId: string, update: Rec) => void;
+  update?: (sessionId: string, update: Rec, seq?: number, at?: number) => void;
   ownsSession?: (sessionId: string) => boolean;
   permission?: (
     sessionId: string,
@@ -109,6 +197,8 @@ export class SharedDaemonClient {
   readonly #subscribers = new Set<SharedClientEvents>();
   readonly #unclaimed = new Map<string, (answer: PermissionAnswer) => void>();
   readonly #closeListeners = new Set<() => void>();
+  readonly #history = new Map<string, SessionBuffer>();
+  readonly #watched = new Set<string>();
   #started = false;
   #closed = false;
   constructor(connect: () => Promise<Channel>, name = "auto-loop") {
@@ -116,8 +206,9 @@ export class SharedDaemonClient {
       name,
       connect,
       events: {
-        update: (sid, u) => {
-          for (const sub of this.#subscribers) sub.update?.(sid, u as Rec);
+        update: (sid, u, seq, at) => {
+          this.#recordUpdate(sid, u as Rec, seq, at);
+          for (const sub of this.#subscribers) sub.update?.(sid, u as Rec, seq, at);
         },
         permission: async (sid, req, reqId) => {
           for (const sub of this.#subscribers)
@@ -146,6 +237,163 @@ export class SharedDaemonClient {
   #releaseUnclaimed(): void {
     for (const resolve of [...this.#unclaimed.values()]) resolve(CANCELLED);
     this.#unclaimed.clear();
+  }
+  #bufferOf(sid: string): SessionBuffer {
+    let buf = this.#history.get(sid);
+    if (!buf) {
+      if (this.#history.size >= MAX_TRACKED_SESSIONS) {
+        const oldest = this.#history.keys().next().value;
+        if (oldest !== undefined) {
+          this.#history.delete(oldest);
+          this.#watched.delete(oldest);
+        }
+      }
+      buf = { entries: [], toolIndex: new Map(), truncated: false, state: "idle", nextSeq: 1 };
+      this.#history.set(sid, buf);
+    }
+    return buf;
+  }
+  #trimBuffer(buf: SessionBuffer): void {
+    if (buf.entries.length <= MAX_SESSION_ENTRIES) return;
+    const drop = buf.entries.length - MAX_SESSION_ENTRIES;
+    buf.entries.splice(0, drop);
+    buf.truncated = true;
+    const nextIndex = new Map<string, number>();
+    for (const [id, idx] of buf.toolIndex) if (idx >= drop) nextIndex.set(id, idx - drop);
+    buf.toolIndex = nextIndex;
+  }
+  #recordUpdate(sid: string, update: Rec, seq?: number, at?: number): void {
+    const kind = update.sessionUpdate;
+    if (typeof kind !== "string") return;
+    const buf = this.#bufferOf(sid);
+    const iso = typeof at === "number" ? new Date(at).toISOString() : undefined;
+    const entrySeq = typeof seq === "number" && seq >= 0 ? seq : buf.nextSeq++;
+    if (entrySeq >= buf.nextSeq) buf.nextSeq = entrySeq + 1;
+    const pushEntry = (entry: LP.LoopSessionEntry) => {
+      buf.entries.push(entry);
+      this.#trimBuffer(buf);
+    };
+    if (kind === "state_update") {
+      if (update.state === "running" || update.state === "busy") buf.state = "active";
+      else if (update.state === "idle")
+        buf.state = typeof update.stopReason === "string" ? "ended" : "idle";
+      return;
+    }
+    if (kind === "user_message" || kind === "user_message_chunk") {
+      const text = contentText(update.content);
+      if (!text) return;
+      const last = buf.entries[buf.entries.length - 1];
+      if (kind === "user_message_chunk" && last?.kind === "user") {
+        last.text = boundText(last.text + text);
+        return;
+      }
+      pushEntry({
+        seq: entrySeq,
+        kind: "user",
+        text: boundText(text),
+        ...(iso ? { at: iso } : {}),
+      });
+      return;
+    }
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      const text = contentText(update.content);
+      if (!text) return;
+      const entryKind = kind === "agent_message_chunk" ? "assistant" : "thought";
+      const last = buf.entries[buf.entries.length - 1];
+      if (last?.kind === entryKind) {
+        last.text = boundText(last.text + text);
+        return;
+      }
+      pushEntry({
+        seq: entrySeq,
+        kind: entryKind,
+        text: boundText(text),
+        ...(iso ? { at: iso } : {}),
+      });
+      return;
+    }
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      const toolId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+      const title = typeof update.title === "string" ? update.title : undefined;
+      const toolKind = typeof update.kind === "string" ? update.kind : undefined;
+      const status = typeof update.status === "string" ? update.status : undefined;
+      const text = contentText(update.content);
+      const existingIdx = toolId !== undefined ? buf.toolIndex.get(toolId) : undefined;
+      const existing = existingIdx !== undefined ? buf.entries[existingIdx] : undefined;
+      if (existing) {
+        if (title !== undefined) existing.title = title;
+        if (toolKind !== undefined) existing.toolKind = toolKind;
+        if (status !== undefined) existing.status = status;
+        if (text) existing.text = boundText(text);
+        return;
+      }
+      const entry: LP.LoopSessionEntry = {
+        seq: entrySeq,
+        kind: "tool",
+        text: boundText(text || title || ""),
+        ...(title !== undefined ? { title } : {}),
+        ...(toolKind !== undefined ? { toolKind } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(iso ? { at: iso } : {}),
+      };
+      pushEntry(entry);
+      if (toolId !== undefined) buf.toolIndex.set(toolId, buf.entries.length - 1);
+      return;
+    }
+    if (kind === "notice") {
+      const text =
+        typeof update.text === "string"
+          ? update.text
+          : typeof update.message === "string"
+            ? update.message
+            : "";
+      if (text)
+        pushEntry({
+          seq: entrySeq,
+          kind: "notice",
+          text: boundText(text),
+          ...(iso ? { at: iso } : {}),
+        });
+    }
+  }
+  markWatched(sessionId: string): void {
+    this.#watched.add(sessionId);
+  }
+  sessionState(sessionId: string): LP.LoopSessionState | undefined {
+    return this.#history.get(sessionId)?.state;
+  }
+  async readSessionHistory(
+    sessionId: string,
+    limit = DEFAULT_READ_LIMIT,
+  ): Promise<
+    | {
+        status: "ok";
+        state: LP.LoopSessionState;
+        entries: LP.LoopSessionEntry[];
+        truncated: boolean;
+      }
+    | { status: "failed"; reason: LP.LoopSessionReadFailReason; message: string }
+  > {
+    if (this.#client.state !== "connected")
+      return { status: "failed", reason: "executor_offline", message: "executor is offline" };
+    if (!this.#watched.has(sessionId)) {
+      try {
+        await this.#client.watch(sessionId, "");
+        this.#watched.add(sessionId);
+      } catch (err) {
+        if (isNotFoundError(err))
+          return { status: "failed", reason: "session_not_found", message: "session not found" };
+        if (isTransportError(err) || this.#client.state !== "connected")
+          return { status: "failed", reason: "executor_offline", message: errMsg(err) };
+        throw err;
+      }
+    }
+    const buf = this.#history.get(sessionId);
+    const all = buf?.entries ?? [];
+    const cap = Math.max(1, Math.min(limit, MAX_SESSION_ENTRIES));
+    const entries = all.length > cap ? all.slice(all.length - cap) : [...all];
+    const truncated = Boolean(buf?.truncated) || all.length > cap;
+    return { status: "ok", state: buf?.state ?? "ended", entries, truncated };
   }
   get client(): CycleClient {
     return this.#client;
@@ -217,7 +465,9 @@ export class DaemonSessions implements Sessions {
   readonly #watched = new Set<string>();
   readonly #stateListeners = new Set<(state: string) => void>();
   readonly #waiters = new Map<string, (answer: PermissionAnswer) => void>();
+  readonly #waiterSession = new Map<string, string>();
   readonly #left = new LeftRequests();
+  readonly #ended = new Set<string>();
   readonly #cancelledBySupervisor = new Set<string>();
   #disconnects = 0;
   #queue: Promise<void> = Promise.resolve();
@@ -240,13 +490,16 @@ export class DaemonSessions implements Sessions {
       ownsSession: (sid) => this.#ownsShared || this.#turns.has(sid),
       permission: (sid, req, reqId) => this.#permission(sid, req, reqId),
       resolved: (sid, reqId, outcome) => {
-        const settled = this.#left.settle(String(reqId), outcome);
+        const key = String(reqId);
+        const settled = this.#left.settle(key, outcome);
         if (settled)
           this.#emit(settled.left.run, "permission_answered", {
             ...settled.left.data,
             answer: settled.answer,
           });
-        this.#waiters.get(String(reqId))?.(CANCELLED);
+        const waiter = this.#waiters.get(key);
+        this.#waiterSession.delete(key);
+        waiter?.(CANCELLED);
         const turn = this.#turns.get(sid);
         if (turn && turn.waiting === 0) this.#hooks.onPermissionResolved?.(sid);
       },
@@ -255,6 +508,9 @@ export class DaemonSessions implements Sessions {
         for (const fn of this.#stateListeners) fn(state);
       },
     });
+  }
+  get connected(): boolean {
+    return this.#client.state === "connected";
   }
   async start(): Promise<void> {
     if (this.#ownsShared) await this.#client.start();
@@ -351,8 +607,10 @@ export class DaemonSessions implements Sessions {
     const wait = (counted: boolean) =>
       new Promise<PermissionAnswer>((resolve) => {
         bump(counted, 1);
+        this.#waiterSession.set(key, sessionId);
         this.#waiters.set(key, (a) => {
           this.#waiters.delete(key);
+          this.#waiterSession.delete(key);
           bump(counted, -1);
           resolve(a);
         });
@@ -386,6 +644,86 @@ export class DaemonSessions implements Sessions {
   }
   waitingIn(sessionId: string): number {
     return this.#turns.get(sessionId)?.waiting ?? 0;
+  }
+  pendingPermissions(sessionId: string): LP.LoopPendingPermission[] {
+    return this.#left
+      .pendingFor(sessionId)
+      .filter(({ requestId }) => this.#waiters.has(requestId))
+      .map(({ requestId, left }) => toPendingPermission(requestId, left));
+  }
+  async readSession(
+    sessionId: string,
+    opts: { limit?: number } = {},
+  ): Promise<LP.LoopSessionGetResult> {
+    const history = await this.#shared.readSessionHistory(sessionId, opts.limit);
+    if (history.status === "failed") return history;
+    const pendingPermissions = this.pendingPermissions(sessionId);
+    const state: LP.LoopSessionState =
+      pendingPermissions.length > 0
+        ? "waiting"
+        : this.#turns.has(sessionId)
+          ? "active"
+          : this.#ended.has(sessionId)
+            ? "ended"
+            : history.state === "idle"
+              ? "ended"
+              : history.state;
+    return {
+      status: "ok",
+      sessionId,
+      state,
+      entries: history.entries,
+      truncated: history.truncated,
+      pendingPermissions,
+    };
+  }
+  async answerPermission(
+    sessionId: string,
+    requestId: string,
+    decision: LP.LoopPermissionDecision,
+  ): Promise<LP.LoopSessionPermissionAnswerResult> {
+    if (this.#client.state !== "connected")
+      return { status: "failed", reason: "executor_offline", message: "executor is offline" };
+    if (this.#left.hasSettled(requestId))
+      return {
+        status: "failed",
+        reason: "already_answered",
+        message: "permission request was already answered",
+      };
+    const waiter = this.#waiters.get(requestId);
+    const left = this.#left.get(requestId);
+    if (!waiter || !left || left.sessionId !== sessionId) {
+      const ended =
+        this.#ended.has(sessionId) ||
+        (!this.#turns.has(sessionId) &&
+          (this.#watched.has(sessionId) || this.#shared.sessionState(sessionId) === "ended"));
+      if (ended)
+        return { status: "failed", reason: "session_ended", message: "session has already ended" };
+      return { status: "failed", reason: "not_found", message: "pending permission not found" };
+    }
+    const answer = decisionAnswer(left.request, decision);
+    if (answer === undefined)
+      return {
+        status: "failed",
+        reason: "not_found",
+        message: "no matching option for permission decision",
+      };
+    // Claim the waiter atomically before settling so concurrent duplicate answers fail.
+    this.#waiters.delete(requestId);
+    this.#waiterSession.delete(requestId);
+    const settled = this.#left.settle(requestId, answer);
+    if (settled) {
+      this.#emit(settled.left.run, "permission_answered", {
+        ...settled.left.data,
+        answer: settled.answer,
+      });
+    } else {
+      this.#left.markSettled(requestId);
+    }
+    waiter(answer);
+    const turn = this.#turns.get(sessionId);
+    if (turn && turn.waiting === 0) this.#hooks.onPermissionResolved?.(sessionId);
+    return { status: "ok", sessionId, requestId, decision };
   }
   async create(input: Parameters<Sessions["create"]>[0]) {
     await this.#connected();
@@ -495,6 +833,7 @@ export class DaemonSessions implements Sessions {
         throw new SessionLost(String(e));
       });
       this.#watched.add(sessionId);
+      this.#shared.markWatched(sessionId);
     }
     let [finished, timedOut, remainingMs, armedAt] = [
       false,
@@ -536,6 +875,7 @@ export class DaemonSessions implements Sessions {
       onWaitingChange: () => (turn.waiting > 0 ? disarm() : arm()),
       finish,
     };
+    this.#ended.delete(sessionId);
     this.#left.turnStarts(sessionId);
     this.#turns.set(sessionId, turn);
     arm();
@@ -553,6 +893,15 @@ export class DaemonSessions implements Sessions {
     } finally {
       disarm();
       this.#turns.delete(sessionId);
+      this.#ended.add(sessionId);
+      for (const [reqId, sid] of [...this.#waiterSession]) {
+        if (sid === sessionId) {
+          const w = this.#waiters.get(reqId);
+          this.#waiters.delete(reqId);
+          this.#waiterSession.delete(reqId);
+          w?.(CANCELLED);
+        }
+      }
       this.#cancelledBySupervisor.delete(sessionId);
     }
   }
