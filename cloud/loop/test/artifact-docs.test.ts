@@ -6,10 +6,22 @@ import type * as P from "@cycle/protocol/loop";
 import {
   ARTIFACT_DOCS_MAX_BYTES,
   ARTIFACT_DOCS_UPDATED_EVENT,
+  type ArtifactDoc,
   loadTicketArtifactDocs,
 } from "../src/artifact-docs.ts";
 import { SqliteStore } from "../src/db/store.ts";
+import { buildGraph, type TaskGraph, type TaskNode } from "../src/graph.ts";
 import type { TicketDocumentsPort } from "../src/ports/documents.ts";
+import {
+  devBrief,
+  handoffBrief,
+  nodeDevBrief,
+  nodeHandoffBrief,
+  qaBrief,
+  reviewBrief,
+  reviewContextBrief,
+} from "../src/prompts/index.ts";
+import { loadRoles } from "../src/roles.ts";
 import { devOf } from "../src/store.ts";
 import type { Issue } from "../src/types.ts";
 import { type DepsInput as Deps, Pipeline } from "./exec-workspace.ts";
@@ -471,4 +483,182 @@ test("full-flow labelled ticket keeps using itsaplan four docs and does not call
   const run = await s.store.load("CYC-1");
   expect(run && devOf(run).fullFlowDocs).toHaveLength(4);
   expect(run && devOf(run).artifactDocs).toBeUndefined();
+  for (const role of ["dev", "qa", "review"] as const) {
+    const prompt = s.sessions.prompts.find((p) => p.role === role)?.prompt ?? "";
+    expect(prompt).not.toContain("Read-only background documents");
+  }
+});
+
+test("pinned artifact docs enter Dev, QA, and Review prompts as read-only pinned background with title and version", async () => {
+  const docsPort = new FakeTicketDocuments();
+  docsPort.setPins("infra.CYC-1", [
+    {
+      pin: makePin({
+        documentId: "doc-intent",
+        path: "docs/intent.md",
+        pinnedVersion: 2,
+        latestVersion: 2,
+      }),
+      content: "# 意图\n\n让 Loop 读 artifacts。",
+    },
+    {
+      pin: makePin({
+        documentId: "doc-notes",
+        path: "notes/extra.md",
+        pinnedVersion: 5,
+        latestVersion: 5,
+      }),
+      content: "# 补充说明\n\n```ts\nconst x = 1;\n```",
+    },
+  ]);
+  const s = await setup({
+    issues: [issue({ description: readyDescription })],
+    ticketDocuments: docsPort,
+    projectKey: "infra.CYC",
+  });
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("delivered");
+
+  for (const role of ["dev", "qa", "review"] as const) {
+    const prompt = s.sessions.prompts.find((p) => p.role === role)?.prompt ?? "";
+    expect(prompt).toContain("Read-only background documents");
+    expect(prompt).toContain("pinned versions");
+    expect(prompt).toContain("do not look up the document library yourself");
+    expect(prompt).toContain("docs/intent.md (v2)");
+    expect(prompt).toContain("# 意图\n\n让 Loop 读 artifacts。");
+    expect(prompt).toContain("notes/extra.md (v5)");
+    expect(prompt).toContain("````markdown");
+    expect(prompt).toContain("const x = 1;");
+  }
+});
+
+const makeNodeAndGraph = (i: Issue): { node: TaskNode; graph: TaskGraph } => {
+  const graph = buildGraph(
+    i.key,
+    "issue_body",
+    [
+      {
+        id: "n1",
+        title: "实现功能",
+        goal: "implement it",
+        dependsOn: [],
+        filesHint: [],
+        verify: ["bun run check"],
+      },
+    ],
+    "2026-11-25T00:00:00.000Z",
+  );
+  return { node: graph.nodes[0] as TaskNode, graph };
+};
+
+test("prompts without artifact docs are byte-identical to baseline", async () => {
+  const docsPort = new FakeTicketDocuments();
+  const withPort = await setup({
+    issues: [issue({ description: readyDescription })],
+    ticketDocuments: docsPort,
+    projectKey: "infra.CYC",
+  });
+  const withoutPort = await setup({
+    issues: [issue({ description: readyDescription })],
+    projectKey: "infra.CYC",
+  });
+  expect((await withPort.pipeline.step()).status).toBe("delivered");
+  expect((await withoutPort.pipeline.step()).status).toBe("delivered");
+
+  for (const role of ["dev", "qa", "review"] as const) {
+    const p1 = withPort.sessions.prompts.find((p) => p.role === role)?.prompt;
+    const p2 = withoutPort.sessions.prompts.find((p) => p.role === role)?.prompt;
+    expect(p1).toBeDefined();
+    expect(p1).toBe(p2);
+    expect(p1).not.toContain("Read-only background documents");
+  }
+
+  const ROLE = loadRoles();
+  const i = issue({ description: readyDescription });
+  const { node, graph } = makeNodeAndGraph(i);
+
+  expect(devBrief(ROLE.dev.instructions, i, [], undefined, [])).toBe(
+    devBrief(ROLE.dev.instructions, i, []),
+  );
+  expect(handoffBrief(ROLE.dev.instructions, i, [], "prog", "log", null, undefined, [])).toBe(
+    handoffBrief(ROLE.dev.instructions, i, [], "prog", "log", null),
+  );
+  expect(nodeDevBrief(ROLE.dev.instructions, i, graph, node, "log", undefined, [])).toBe(
+    nodeDevBrief(ROLE.dev.instructions, i, graph, node, "log"),
+  );
+  expect(nodeHandoffBrief(ROLE.dev.instructions, i, graph, node, "log", undefined, [])).toBe(
+    nodeHandoffBrief(ROLE.dev.instructions, i, graph, node, "log"),
+  );
+  expect(
+    qaBrief(
+      ROLE.qa.instructions,
+      i,
+      [],
+      "diff",
+      "checks",
+      [],
+      undefined,
+      undefined,
+      undefined,
+      [],
+      [],
+    ),
+  ).toBe(qaBrief(ROLE.qa.instructions, i, [], "diff", "checks"));
+  expect(
+    reviewBrief(
+      ROLE.review.instructions,
+      i,
+      "pr",
+      [],
+      "diff",
+      [],
+      undefined,
+      [],
+      [],
+      false,
+      undefined,
+      [],
+    ),
+  ).toBe(reviewBrief(ROLE.review.instructions, i, "pr", [], "diff", []));
+  expect(
+    reviewContextBrief(
+      ROLE.review.instructions,
+      { kind: "ticket", issue: i, criteria: [], resolvedFiles: [], artifactDocs: [] },
+      "pr",
+      "diff",
+      [],
+    ),
+  ).toBe(
+    reviewContextBrief(
+      ROLE.review.instructions,
+      { kind: "ticket", issue: i, criteria: [], resolvedFiles: [] },
+      "pr",
+      "diff",
+      [],
+    ),
+  );
+});
+
+test("handoff and node dev prompts carry artifact docs without truncating docs under 200KB", () => {
+  const ROLE = loadRoles();
+  const i = issue({ description: readyDescription });
+  const longTail = "TAIL-MARKER-END";
+  const bigDoc: ArtifactDoc = {
+    documentId: "doc-big",
+    title: "docs/large-spec.md",
+    version: 3,
+    content: `${"a".repeat(120_000)}\n${longTail}`,
+  };
+  const { node, graph } = makeNodeAndGraph(i);
+
+  for (const brief of [
+    handoffBrief(ROLE.dev.instructions, i, [], "prog", "log", null, undefined, [bigDoc]),
+    nodeDevBrief(ROLE.dev.instructions, i, graph, node, "log", undefined, [bigDoc]),
+    nodeHandoffBrief(ROLE.dev.instructions, i, graph, node, "log", undefined, [bigDoc]),
+  ]) {
+    expect(brief).toContain("Read-only background documents");
+    expect(brief).toContain("docs/large-spec.md (v3)");
+    expect(brief).toContain(longTail);
+    expect(brief).not.toContain("[cut:");
+  }
 });

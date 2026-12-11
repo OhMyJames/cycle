@@ -1,5 +1,6 @@
 export * from "../parse/blocks.ts";
 
+import type { ArtifactDoc } from "../artifact-docs.ts";
 import type { Criterion } from "../criteria.ts";
 import * as G from "../graph.ts";
 import * as P from "../planning.ts";
@@ -54,6 +55,7 @@ const QUESTION_RULE =
 const DEV_PROGRESS_RULE = `${QUESTION_RULE}\n\n${PROGRESS_RULE}`;
 export type DevDocs = { design: string; plan: string };
 export type FullFlowTexts = DevDocs & { spec: string };
+export type PromptArtifactDoc = Pick<ArtifactDoc, "title" | "version" | "content">;
 type NodeDocs = { spec?: string; design?: string };
 const DEV_DOCS_RULE =
   '- This is a 完整流程 work item: build it by the Design and the Plan above, in the order the Plan gives. If you must depart from the Plan (a step done differently, skipped, added or reordered), say what and why in the progress block, under "done" for that turn. A departure with no reason written there is a defect.';
@@ -63,9 +65,22 @@ const devDocs = (d?: DevDocs) =>
     : "";
 const nodeDocs = (d?: NodeDocs, c = false) =>
   `${d?.spec ? `\nAdopted Spec:\n${docBlock("Spec", d.spec)}\n` : ""}${d?.design ? `\nAdopted Design${c ? " (contracts you must follow)" : ""}:\n${docBlock("Design", d.design)}\n` : ""}`;
+const artifactDocsSection = (docs?: readonly PromptArtifactDoc[]) => {
+  if (!docs || docs.length === 0) return "";
+  const items = docs
+    .map((d) => `### ${d.title} (v${d.version})\n${fenced("markdown", d.content.trim())}`)
+    .join("\n\n");
+  return `\nRead-only background documents (pinned versions from when this work item was scheduled; use only these pinned versions and do not look up the document library yourself):\n\n${items}\n`;
+};
 
-export const devBrief = (inst: string, issue: Issue, criteria: Criterion[], docs?: DevDocs) =>
-  `${inst}\n\n${issueHeader(issue)}\n${devDocs(docs)}\nThe loop will check these criteria itself by running the commands; saying they pass does not make them pass:\n${criteriaTable(criteria, false)}\n\nHow to work:\n- Make the change and the tests it needs. Run \`bun run check\` before you finish.\n- If the work item cannot be done as written, say so in the progress block under "next" and stop; do not guess.${docs ? `\n${DEV_DOCS_RULE}` : ""}\n\n${DEV_PROGRESS_RULE}`;
+export const devBrief = (
+  inst: string,
+  issue: Issue,
+  criteria: Criterion[],
+  docs?: DevDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
+) =>
+  `${inst}\n\n${issueHeader(issue)}\n${devDocs(docs)}${artifactDocsSection(artifactDocs)}\nThe loop will check these criteria itself by running the commands; saying they pass does not make them pass:\n${criteriaTable(criteria, false)}\n\nHow to work:\n- Make the change and the tests it needs. Run \`bun run check\` before you finish.\n- If the work item cannot be done as written, say so in the progress block under "next" and stop; do not guess.${docs ? `\n${DEV_DOCS_RULE}` : ""}\n\n${DEV_PROGRESS_RULE}`;
 export const fixBrief = (round: number, findings: string) =>
   `The checks did not pass (fix round ${round}). Fix what is listed, run \`bun run check\`, commit, and report.\n\n${findings}\n\n${DEV_PROGRESS_RULE}`;
 export const bodyChangedNotice = (issue: Issue, criteria: Criterion[]) =>
@@ -82,10 +97,11 @@ export const handoffBrief = (
   gitLog: string,
   findings?: string | null,
   docs?: DevDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const prog = progress.trim() === "" ? "(nothing)" : progress.trim().slice(docs ? -20000 : -6000);
   const f = findings?.trim() ? `\n\nLatest findings to fix:\n${findings.trim()}` : "";
-  return `${inst}\n\nYou take over work item ${issue.key}: ${issue.title}. The developer before you could not be continued: the worktree already holds their commits.\n\nThe work item:\n---\n${issue.description}\n---\n${devDocs(docs)}${docs ? `${DEV_DOCS_RULE}\n` : ""}\nCriteria and where they stand:\n${criteriaTable(criteria, true)}\n\nWhat the developer reported so far:\n${prog}\n\nCommits so far:\n${gitLog.trim() || "(none)"}${f}\n\nFinish what is left, run \`bun run check\`, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
+  return `${inst}\n\nYou take over work item ${issue.key}: ${issue.title}. The developer before you could not be continued: the worktree already holds their commits.\n\nThe work item:\n---\n${issue.description}\n---\n${devDocs(docs)}${docs ? `${DEV_DOCS_RULE}\n` : ""}${artifactDocsSection(artifactDocs)}\nCriteria and where they stand:\n${criteriaTable(criteria, true)}\n\nWhat the developer reported so far:\n${prog}\n\nCommits so far:\n${gitLog.trim() || "(none)"}${f}\n\nFinish what is left, run \`bun run check\`, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
 };
 
 export const nodeReportBlock = (n: G.TaskNode) => {
@@ -119,8 +135,9 @@ export const nodeDevBrief = (
   node: G.TaskNode,
   gitLog: string,
   docs?: NodeDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) =>
-  `${inst}\n\nYou execute Task Node \`${node.id}\` (${node.title}) for Level-1 work item ${issue.key}: ${issue.title}. The worktree is shared by all of ${issue.key}'s nodes. Stay focused on THIS node's goal—do not implement unrelated downstream nodes, and inspect upstream commits on this branch directly rather than guessing.\n\nLevel-1 work item:\n---\n${issue.description}\n---\n${nodeDocs(docs, true)}\n${nodeSection(graph, node, gitLog)}\n\nHow to work:\n- Implement this node's goal and its tests cleanly on top of the current branch HEAD.\n- Run this node's verification commands before finishing.\n- The loop delivers once every node and whole-item QA pass.\n- If a contract in Design or an upstream commit conflicts with this node so a person must decide, use <question>...</question> and stop.\n\n${DEV_PROGRESS_RULE}`;
+  `${inst}\n\nYou execute Task Node \`${node.id}\` (${node.title}) for Level-1 work item ${issue.key}: ${issue.title}. The worktree is shared by all of ${issue.key}'s nodes. Stay focused on THIS node's goal—do not implement unrelated downstream nodes, and inspect upstream commits on this branch directly rather than guessing.\n\nLevel-1 work item:\n---\n${issue.description}\n---\n${nodeDocs(docs, true)}${artifactDocsSection(artifactDocs)}\n${nodeSection(graph, node, gitLog)}\n\nHow to work:\n- Implement this node's goal and its tests cleanly on top of the current branch HEAD.\n- Run this node's verification commands before finishing.\n- The loop delivers once every node and whole-item QA pass.\n- If a contract in Design or an upstream commit conflicts with this node so a person must decide, use <question>...</question> and stop.\n\n${DEV_PROGRESS_RULE}`;
 export const nodeFixBrief = (node: G.TaskNode, round: number, error: string) => {
   const cmds = `Node verification commands:\n${node.verify.map((c) => `- \`${c}\``).join("\n")}`;
   return error.startsWith(WHOLE_VERIFY_MARKER)
@@ -134,8 +151,9 @@ export const nodeHandoffBrief = (
   node: G.TaskNode,
   gitLog: string,
   docs?: NodeDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) =>
-  `${inst}\n\nYou take over Task Node \`${node.id}\` (${node.title}) for ${issue.key}: ${issue.title}. The previous session for this node could not be continued: the shared worktree already holds prior commits.\n\n${nodeSection(graph, node, gitLog)}\n${nodeDocs(docs)}${node.lastError ? `\nLatest verification error for this node:\n${node.lastError}\n` : ""}\nFinish this node, run its verification commands, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
+  `${inst}\n\nYou take over Task Node \`${node.id}\` (${node.title}) for ${issue.key}: ${issue.title}. The previous session for this node could not be continued: the shared worktree already holds prior commits.\n\n${nodeSection(graph, node, gitLog)}\n${nodeDocs(docs)}${artifactDocsSection(artifactDocs)}${node.lastError ? `\nLatest verification error for this node:\n${node.lastError}\n` : ""}\nFinish this node, run its verification commands, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
 
 export const qaBrief = (
   inst: string,
@@ -148,6 +166,7 @@ export const qaBrief = (
   graph?: G.TaskGraph,
   previousReport?: string,
   unexpectedFiles: readonly string[] = [],
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const rNodes = (graph?.nodes ?? []).filter((n) => n.role === "research" && n.report !== null);
   const reports = rNodes.length
@@ -165,7 +184,7 @@ export const qaBrief = (
   const conflicts = conflictFiles.length
     ? `The branch merged the base after a merge conflict, which the developer resolved by hand in these files. Look at them with care: the resolution must keep the intent of both sides.\n${bullets(conflictFiles)}\n\n`
     : "";
-  return `${inst}\n\n${issueHeader(issue)}${full}${gBlock}\n${reports}${prev}The loop ran these checks, and these are their results:\n${checks}\n\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n\n${conflicts}${G.formatUnexpectedFilesNotice(unexpectedFiles)}The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):\n${diffBlock(diff)}\n\n${verdictFooter("file or area")}`;
+  return `${inst}\n\n${issueHeader(issue)}${full}${artifactDocsSection(artifactDocs)}${gBlock}\n${reports}${prev}The loop ran these checks, and these are their results:\n${checks}\n\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n\n${conflicts}${G.formatUnexpectedFilesNotice(unexpectedFiles)}The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):\n${diffBlock(diff)}\n\n${verdictFooter("file or area")}`;
 };
 
 type ReviewSpec = {
@@ -194,6 +213,7 @@ type TicketReviewCtx = {
   unexpectedFiles?: readonly string[];
   held?: boolean;
   spec?: string;
+  artifactDocs?: readonly PromptArtifactDoc[];
 };
 export type ReviewContext = TicketReviewCtx | { kind: "pr"; title: string; body: string };
 
@@ -209,6 +229,7 @@ export const reviewBrief = (
   unexpectedFiles: readonly string[] = [],
   held = false,
   spec?: string,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const res = resolvedFiles.length
     ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n`
@@ -221,7 +242,7 @@ export const reviewBrief = (
     inst,
     prUrl,
     who: ` (${issue.key}: ${issue.title})`,
-    work: `The work item:\n---\n${issue.description}\n---${spec ? `\n\nThis is a 完整流程 work item. A person adopted this Spec; judge the change against it, not only the description:\n${docBlock("Spec", spec)}` : ""}`,
+    work: `The work item:\n---\n${issue.description}\n---${spec ? `\n\nThis is a 完整流程 work item. A person adopted this Spec; judge the change against it, not only the description:\n${docBlock("Spec", spec)}` : ""}${artifactDocs?.length ? `\n${artifactDocsSection(artifactDocs).trimEnd()}` : ""}`,
     decisions: held
       ? TICKET_DECISIONS.replace(
           "the loop enables GitHub auto-merge (squash).",
@@ -255,6 +276,7 @@ export const reviewContextBrief = (
         ctx.unexpectedFiles,
         ctx.held === true,
         ctx.spec,
+        ctx.artifactDocs,
       )
     : renderReview({
         inst,

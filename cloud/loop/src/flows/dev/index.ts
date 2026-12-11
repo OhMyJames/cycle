@@ -164,6 +164,9 @@ const makeCtx = (
 });
 type Ctx = ReturnType<typeof makeCtx>;
 
+const artifactDocsOf = (run: DevRun) =>
+  run.dev.fullFlowDocs.length ? undefined : run.dev.artifactDocs;
+
 async function docTexts<K extends "Spec" | "Design" | "Plan">(c: Ctx, ns: readonly K[]) {
   try {
     const docs = c.run.dev.fullFlowDocs;
@@ -542,6 +545,7 @@ async function dev(c: Ctx, byPerson: boolean) {
   const wt = c.wt();
   const at = c.at();
   const instructions = config.roles.dev.instructions;
+  const artifactDocs = artifactDocsOf(run);
   if (run.dev.conflict?.state !== "dev" && run.dev.activeNodeId != null) {
     let { nodeId, graph, node } = loadActiveNode(c);
     if (node.role === "research" || node.role === "design") return readOnlyNode(c, graph, node);
@@ -557,7 +561,7 @@ async function dev(c: Ctx, byPerson: boolean) {
         ? P.nodeFixBrief(node, node.rounds, node.lastError)
         : byPerson
           ? P.continueBrief(issue, true)
-          : P.nodeDevBrief(instructions, issue, graph, node, gitLog, fullDocs);
+          : P.nodeDevBrief(instructions, issue, graph, node, gitLog, fullDocs, artifactDocs);
     const onLost = async (newSid: string) => {
       graph = c.patch(graph, nodeId, { sessionId: newSid });
       node = graph.nodes.find((n) => n.id === nodeId) as TaskNode;
@@ -568,7 +572,7 @@ async function dev(c: Ctx, byPerson: boolean) {
           tx.event(run.key, "dev_session", { replaced: true, nodeId });
         },
       );
-      return P.nodeHandoffBrief(instructions, issue, graph, node, gitLog, fullDocs);
+      return P.nodeHandoffBrief(instructions, issue, graph, node, gitLog, fullDocs, artifactDocs);
     };
     const meta = { nodeId: node.id, nodeRound: node.rounds };
     const turn = await executeDevTurn(c, {
@@ -629,7 +633,7 @@ async function dev(c: Ctx, byPerson: boolean) {
       ? P.fixBrief(run.round, run.findings)
       : progress !== "" || byPerson
         ? P.continueBrief(issue, byPerson)
-        : P.devBrief(instructions, issue, book.items, devDocs));
+        : P.devBrief(instructions, issue, book.items, devDocs, artifactDocs));
   const oldSid = c.h.need(run.devSessionId ?? undefined);
   const onLost = async (newSid: string) => {
     const gitLog = await workspace.log(at, config.baseRef);
@@ -644,6 +648,7 @@ async function dev(c: Ctx, byPerson: boolean) {
       gitLog,
       run.findings,
       await docTexts(c, ["Design", "Plan"]),
+      artifactDocs,
     );
   };
   const turn = await executeDevTurn(c, {
@@ -1366,6 +1371,7 @@ async function qa(c: Ctx) {
       graph,
       earlier ?? undefined,
       unexpected,
+      artifactDocsOf(run),
     );
   };
   const failOpts = {
@@ -1936,6 +1942,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
       ...extra,
     });
   const spec = run.dev.fullFlowDocs.length ? (await docTexts(c, ["Spec"]))?.spec : undefined;
+  const artifactDocs = artifactDocsOf(run);
   const context = {
     kind: "ticket" as const,
     issue,
@@ -1944,6 +1951,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     ...(unexpectedFiles.length ? { unexpectedFiles } : {}),
     ...(config.autoMerge ? {} : { held: true }),
     ...(spec ? { spec } : {}),
+    ...(artifactDocs?.length ? { artifactDocs } : {}),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",
