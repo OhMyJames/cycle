@@ -5,7 +5,7 @@ import { DEFAULT_MAX_DOCUMENT_BYTES } from "./config.ts";
 import { buildDocumentObjectKey, type ObjectStore } from "./documents-objects.ts";
 import { buildProjectScope, type DocumentScope } from "./documents-scope.ts";
 import { errMsg, forbidden, json, readBoundedJson } from "./http.ts";
-import type { GatewayStore } from "./store/types.ts";
+import type { DocumentRecord, DocumentVersionRecord, GatewayStore } from "./store/types.ts";
 
 const MAX_PATH_LENGTH = 1024;
 const MAX_TICKET_KEY_LENGTH = 128;
@@ -26,6 +26,8 @@ const DOC_TICKETS_RE = /^\/v1\/projects\/([^/]+)\/documents\/([^/]+)\/tickets$/;
 const TICKET_DOCS_RE = /^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)\/documents$/;
 const TICKET_DOC_PINS_RE = /^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)\/documents\/pins$/;
 const TICKET_DOC_ITEM_RE = /^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)\/documents\/([^/]+)$/;
+const TICKET_DOC_CONTENT_RE =
+  /^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)\/documents\/([^/]+)\/content$/;
 
 const TEXT_APPLICATION_TYPES = new Set([
   "application/json",
@@ -232,6 +234,20 @@ function decodeWritePayload(
   return { ok: true, bytes, sha256, contentType };
 }
 
+export function encodeDocumentBytes(
+  bytes: Uint8Array,
+  contentType: string,
+): { encoding: "utf8" | "base64"; content: string } {
+  if (isTextContentType(contentType)) {
+    try {
+      return { encoding: "utf8", content: fatalUtf8Decoder.decode(bytes) };
+    } catch {
+      return { encoding: "base64", content: Buffer.from(bytes).toString("base64") };
+    }
+  }
+  return { encoding: "base64", content: Buffer.from(bytes).toString("base64") };
+}
+
 function encodeContentForRead(
   bytes: Uint8Array,
   contentType: string,
@@ -250,14 +266,7 @@ function encodeContentForRead(
   if (requestedEncoding !== null) {
     return { ok: false, response: badRequest("encoding must be 'utf8' or 'base64'") };
   }
-  if (isTextContentType(contentType)) {
-    try {
-      return { ok: true, encoding: "utf8", content: fatalUtf8Decoder.decode(bytes) };
-    } catch {
-      return { ok: true, encoding: "base64", content: Buffer.from(bytes).toString("base64") };
-    }
-  }
-  return { ok: true, encoding: "base64", content: Buffer.from(bytes).toString("base64") };
+  return { ok: true, ...encodeDocumentBytes(bytes, contentType) };
 }
 
 type RouteMatch =
@@ -267,7 +276,8 @@ type RouteMatch =
   | { kind: "doc_tickets"; projectKey: string; documentId: string }
   | { kind: "ticket_docs"; projectKey: string; ticketKey: string }
   | { kind: "ticket_doc_pins"; projectKey: string; ticketKey: string }
-  | { kind: "ticket_doc_item"; projectKey: string; ticketKey: string; documentId: string };
+  | { kind: "ticket_doc_item"; projectKey: string; ticketKey: string; documentId: string }
+  | { kind: "ticket_doc_content"; projectKey: string; ticketKey: string; documentId: string };
 
 function matchRoute(path: string): RouteMatch | "invalid_param" | null {
   const col = COLLECTION_RE.exec(path);
@@ -320,6 +330,15 @@ function matchRoute(path: string): RouteMatch | "invalid_param" | null {
     const documentId = decodeParam(ticketDocItem[3] ?? "");
     return projectKey && ticketKey && documentId
       ? { kind: "ticket_doc_item", projectKey, ticketKey, documentId }
+      : "invalid_param";
+  }
+  const ticketDocContent = TICKET_DOC_CONTENT_RE.exec(path);
+  if (ticketDocContent) {
+    const projectKey = decodeParam(ticketDocContent[1] ?? "");
+    const ticketKey = decodeParam(ticketDocContent[2] ?? "");
+    const documentId = decodeParam(ticketDocContent[3] ?? "");
+    return projectKey && ticketKey && documentId
+      ? { kind: "ticket_doc_content", projectKey, ticketKey, documentId }
       : "invalid_param";
   }
   return null;
@@ -434,6 +453,36 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     return createAndStoreDocument(scope, projectKey, pathCheck.path, parsed.data);
   }
 
+  async function readVersionContent(
+    req: Request,
+    document: DocumentRecord,
+    version: DocumentVersionRecord,
+  ): Promise<
+    { ok: true; encoding: "utf8" | "base64"; content: string } | { ok: false; response: Response }
+  > {
+    const key = buildDocumentObjectKey(document.projectKey, document.id, version.version);
+    let bytes: Uint8Array | null;
+    try {
+      bytes = await objectStore.get(key);
+    } catch (err) {
+      return { ok: false, response: objectStoreUnavailable("get", err) };
+    }
+    if (bytes === null) {
+      return {
+        ok: false,
+        response: json(503, {
+          error: "object_store_unavailable",
+          message: "document content missing from object store",
+        }),
+      };
+    }
+    return encodeContentForRead(
+      bytes,
+      version.contentType,
+      new URL(req.url).searchParams.get("encoding"),
+    );
+  }
+
   async function handleRead(
     req: Request,
     scope: DocumentScope,
@@ -455,24 +504,7 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     });
     if (!found) return notFound();
 
-    const key = buildDocumentObjectKey(
-      found.document.projectKey,
-      found.document.id,
-      found.version.version,
-    );
-    let bytes: Uint8Array | null;
-    try {
-      bytes = await objectStore.get(key);
-    } catch (err) {
-      return objectStoreUnavailable("get", err);
-    }
-    if (bytes === null) {
-      return json(503, {
-        error: "object_store_unavailable",
-        message: "document content missing from object store",
-      });
-    }
-    const encoded = encodeContentForRead(bytes, found.version.contentType, params.get("encoding"));
+    const encoded = await readVersionContent(req, found.document, found.version);
     if (!encoded.ok) return encoded.response;
     return json(200, {
       document: found.document,
@@ -691,6 +723,52 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
     return released.ok ? json(200, { released: released.released }) : notFound();
   }
 
+  async function handleReadTicketDocumentContent(
+    req: Request,
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+  ) {
+    const checked = validateTicketKey(ticketKey);
+    if (!checked.ok) return badRequest(checked.message);
+    const rawVersion = new URL(req.url).searchParams.get("version");
+    let versionNum: number | undefined;
+    if (rawVersion !== null) {
+      if (!POSITIVE_INT_RE.test(rawVersion)) {
+        return badRequest("version must be a positive integer");
+      }
+      versionNum = Number(rawVersion);
+    }
+    const found = store.getTicketPinnedDocumentVersion(
+      scope,
+      projectKey,
+      checked.ticketKey,
+      documentId,
+      versionNum,
+    );
+    if (!found.ok) {
+      if (found.reason === "version_not_found") {
+        return json(404, {
+          error: "version_not_found",
+          documentId: found.documentId,
+          version: found.version,
+          message: `pinned version ${found.version} not found for document ${found.documentId}`,
+        });
+      }
+      return notFound();
+    }
+    const encoded = await readVersionContent(req, found.document, found.version);
+    if (!encoded.ok) return encoded.response;
+    return json(200, {
+      pin: found.pin,
+      document: found.document,
+      version: found.version,
+      encoding: encoded.encoding,
+      content: encoded.content,
+    });
+  }
+
   return {
     async handle(req, path) {
       const route = matchRoute(path);
@@ -746,6 +824,18 @@ export function createDocumentsApi(deps: DocumentsApiDeps): DocumentsApi {
           return handleReleaseTicketDocumentPins(scope, route.projectKey, route.ticketKey);
         }
         return badMethod("GET, POST, DELETE");
+      }
+      if (route.kind === "ticket_doc_content") {
+        if (req.method === "GET") {
+          return handleReadTicketDocumentContent(
+            req,
+            scope,
+            route.projectKey,
+            route.ticketKey,
+            route.documentId,
+          );
+        }
+        return badMethod("GET");
       }
       if (req.method === "DELETE") {
         return handleDetachTicketDocument(

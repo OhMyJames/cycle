@@ -160,10 +160,16 @@ export async function createGatewayApp(deps: AppDeps) {
   const hbOpt = hb !== undefined ? { heartbeatMs: hb } : {};
   const executorHub = LE.createExecutorHub({ store, auth, ...nowOpt, ...hbOpt });
   const sc = executorHub.sharedClient;
-  const lOpts = { dataDir: config.dataDir, store, sharedClient: sc, ...deps.loopOptions };
+  const docsOpt = documentsObjectStore ? { documentsObjectStore } : {};
+  const lOpts = {
+    dataDir: config.dataDir,
+    store,
+    sharedClient: sc,
+    ...docsOpt,
+    ...deps.loopOptions,
+  };
   const uncfg = LC.createUnconfiguredLoopControlPlane;
   const loop = config.loopEnabled ? await LC.createLoopControlPlane(lOpts) : uncfg();
-  const docsOpt = documentsObjectStore ? { documentsObjectStore } : {};
   const fetch = createGatewayHandler({ ...deps, ...docsOpt, auth, loop, executorHub });
   const close = async () => {
     loop.stop();

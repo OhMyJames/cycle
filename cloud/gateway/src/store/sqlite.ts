@@ -755,4 +755,43 @@ export class SqliteGatewayStore {
     );
     return { ok: true, released };
   }
+  getTicketPinnedDocumentVersion(
+    scope: DocumentScope,
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+    version?: number,
+  ): T.GetTicketPinnedDocumentVersionResult {
+    if (!isVisibleInScope(scope, { projectKey }) || !this.getProject(projectKey)) {
+      return { ok: false, reason: "not_found" };
+    }
+    type PinRow = Omit<T.TicketDocumentPinRecord, "updatedAfterPin">;
+    const pinRow = this.#get<PinRow>(
+      `SELECT ${DTP_SELECT} FROM document_ticket_pins p JOIN documents d ON d.id=p.document_id AND d.project_key=p.project_key WHERE p.project_key=? AND p.ticket_key=? AND p.document_id=?`,
+      projectKey,
+      ticketKey,
+      documentId,
+    );
+    if (!pinRow) return { ok: false, reason: "not_found" };
+    const targetVersion = version ?? pinRow.pinnedVersion;
+    if (targetVersion !== pinRow.pinnedVersion) {
+      return { ok: false, reason: "version_not_found", documentId, version: targetVersion };
+    }
+    const document = this.getDocument(scope, documentId, projectKey);
+    if (!document) return { ok: false, reason: "not_found" };
+    const ver = this.#get<T.DocumentVersionRecord>(
+      `SELECT ${VC} FROM document_versions WHERE document_id=? AND version=?`,
+      document.id,
+      targetVersion,
+    );
+    if (!ver) {
+      return { ok: false, reason: "version_not_found", documentId, version: targetVersion };
+    }
+    return {
+      ok: true,
+      pin: { ...pinRow, updatedAfterPin: pinRow.latestVersion > pinRow.pinnedVersion },
+      document,
+      version: ver,
+    };
+  }
 }

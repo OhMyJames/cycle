@@ -234,6 +234,48 @@ class FakeTicketDocumentsPort implements TicketDocumentsPort {
     this.pins.delete(k);
     return prev;
   }
+
+  async readTicketDocumentContent(
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+    version?: number,
+  ) {
+    const pins = await this.listTicketDocumentPins(projectKey, ticketKey);
+    const pin = pins.find((p) => p.documentId === documentId);
+    if (!pin) throw new Error("not_found");
+    const target = version ?? pin.pinnedVersion;
+    if (target !== pin.pinnedVersion) {
+      throw new Error(`pinned version ${target} not found for document ${documentId}`);
+    }
+    const docs = this.docs.get(this.#key(projectKey, ticketKey)) ?? [];
+    const doc = docs.find((d) => d.id === documentId);
+    if (!doc) throw new Error("not_found");
+    return {
+      pin,
+      document: {
+        id: doc.id,
+        projectKey: doc.projectKey,
+        path: doc.path,
+        createdBy: doc.createdBy,
+        createdAt: doc.createdAt,
+        latestVersion: doc.latestVersion,
+      },
+      version: {
+        documentId: doc.id,
+        version: target,
+        size: 0,
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        contentType: "text/markdown",
+        createdBy: doc.createdBy,
+        sessionId: null,
+        createdAt: doc.createdAt,
+        via: "api",
+      },
+      encoding: "utf8" as const,
+      content: "",
+    };
+  }
 }
 
 let seq = 0;

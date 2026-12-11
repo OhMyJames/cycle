@@ -657,6 +657,14 @@ export const LoopTicketDocumentPinsReleaseResultSchema = obj({
 export type LoopTicketDocumentPinsReleaseResult = z.infer<
   typeof LoopTicketDocumentPinsReleaseResultSchema
 >;
+export const LoopTicketDocumentContentResultSchema = obj({
+  pin: LoopTicketDocumentPinSchema,
+  document: LoopDocumentRecordSchema,
+  version: LoopDocumentVersionRecordSchema,
+  encoding: zEnum("utf8 base64"),
+  content: S,
+});
+export type LoopTicketDocumentContentResult = z.infer<typeof LoopTicketDocumentContentResultSchema>;
 
 export const LoopTicketDocumentsListParamsSchema = obj(fields("project key", S1));
 export type LoopTicketDocumentsListParams = z.infer<typeof LoopTicketDocumentsListParamsSchema>;

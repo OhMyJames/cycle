@@ -10,6 +10,12 @@ export type TicketDocumentsPort = {
     pinnedBy?: string,
   ): Promise<P.LoopTicketDocumentPin[]>;
   releaseTicketDocumentPins(projectKey: string, ticketKey: string): Promise<number>;
+  readTicketDocumentContent(
+    projectKey: string,
+    ticketKey: string,
+    documentId: string,
+    version?: number,
+  ): Promise<P.LoopTicketDocumentContentResult>;
 };
 
 export type GatewayTicketDocumentsOptions = {
@@ -78,6 +84,17 @@ export function createGatewayTicketDocuments(
         `/v1/projects/${enc(projectKey)}/tickets/${enc(ticketKey)}/documents/pins`,
       );
       return P.LoopTicketDocumentPinsReleaseResultSchema.parse(data).released;
+    },
+    async readTicketDocumentContent(projectKey, ticketKey, documentId, version) {
+      if (version !== undefined && (!Number.isInteger(version) || version < 1)) {
+        throw new Error("version must be a positive integer");
+      }
+      const query = version !== undefined ? `?version=${version}` : "";
+      const data = await request(
+        "GET",
+        `/v1/projects/${enc(projectKey)}/tickets/${enc(ticketKey)}/documents/${enc(documentId)}/content${query}`,
+      );
+      return P.LoopTicketDocumentContentResultSchema.parse(data);
     },
   };
 }

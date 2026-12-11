@@ -5,6 +5,8 @@ import { join } from "node:path";
 import * as L from "@cycle/loop";
 import * as LP from "@cycle/protocol/loop";
 import { type Authenticator, requireAuth } from "./auth.ts";
+import { encodeDocumentBytes } from "./documents.ts";
+import { buildDocumentObjectKey, type ObjectStore } from "./documents-objects.ts";
 import type { DocumentScope } from "./documents-scope.ts";
 import * as H from "./http.ts";
 import { scrub } from "./models/compat.ts";
@@ -39,7 +41,12 @@ export const injectVerifiedActor = (m: string, p: unknown, u: Pick<User, "name" 
     : p;
 export type DegradedProject = { projectKey: string; reason: string; at: string };
 type RpcFn = (req: Request, path: string, auth: Authenticator) => Promise<Response | null>;
-type OptCore = { dataDir: string; store: GatewayStore; sharedClient?: L.SharedDaemonClient };
+type OptCore = {
+  dataDir: string;
+  store: GatewayStore;
+  sharedClient?: L.SharedDaemonClient;
+  documentsObjectStore?: ObjectStore;
+};
 type OptHooks = { version?: string; now?: () => Date; log?: (l: string) => void; retryMs?: number };
 export type LoopControlPlaneOptions = OptCore &
   OptHooks & { startWorkers?: boolean; setUpProject?: typeof L.setUpProject };
@@ -209,6 +216,46 @@ export async function createLoopControlPlane(
       const res = store.releaseTicketDocumentPins(loopDocScope, projectKey, ticketKey);
       if (!res.ok) throw new Error(`project ${projectKey} not found`);
       return res.released;
+    },
+    async readTicketDocumentContent(projectKey, ticketKey, documentId, version) {
+      if (version !== undefined && (!Number.isInteger(version) || version < 1)) {
+        throw new Error("version must be a positive integer");
+      }
+      if (!o.documentsObjectStore) {
+        throw new Error("document object store is not configured");
+      }
+      const found = store.getTicketPinnedDocumentVersion(
+        loopDocScope,
+        projectKey,
+        ticketKey,
+        documentId,
+        version,
+      );
+      if (!found.ok) {
+        if (found.reason === "version_not_found") {
+          throw new Error(
+            `pinned version ${found.version} not found for document ${found.documentId}`,
+          );
+        }
+        throw new Error(`pinned document ${documentId} not found for ${ticketKey}`);
+      }
+      const key = buildDocumentObjectKey(
+        found.document.projectKey,
+        found.document.id,
+        found.version.version,
+      );
+      const bytes = await o.documentsObjectStore.get(key);
+      if (bytes === null) {
+        throw new Error("document content missing from object store");
+      }
+      const encoded = encodeDocumentBytes(bytes, found.version.contentType);
+      return {
+        pin: found.pin,
+        document: found.document,
+        version: found.version,
+        encoding: encoded.encoding,
+        content: encoded.content,
+      };
     },
   };
   const loopApi: L.LoopApi = {
