@@ -10,6 +10,7 @@ import { Pipeline } from "./pipeline.ts";
 import { DEFAULT_TIMEOUT_MS, PlanTracker } from "./plan-mcp.ts";
 import { devShapes } from "./policy.ts";
 import { daemonWorkspace } from "./ports/daemon-workspace.ts";
+import type { TicketDocumentsPort } from "./ports/documents.ts";
 import { errMsg } from "./ports/forge.ts";
 import { type DeliveryRepo, initDeliveryRepo } from "./ports/git.ts";
 import { githubForge } from "./ports/github.ts";
@@ -33,6 +34,7 @@ export type SetUpOptions = SetUpFlags &
   SetUpRuntime & {
     loopDir?: string;
     sharedClient?: SharedDaemonClient;
+    ticketDocuments?: TicketDocumentsPort;
     readTuning: () => Promise<Cfg.Tuning>;
   };
 type PipeView = Pick<Pipeline, "watch" | "intervalSeconds"> & {
@@ -329,7 +331,11 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     ...(auth ? { auth } : {}),
     onFloorHit,
   });
-  const pipeCfg = { ...config, repoSlug: repoSlug !== "repository" ? repoSlug : null };
+  const pipeCfg = {
+    ...config,
+    projectKey: name,
+    repoSlug: repoSlug !== "repository" ? repoSlug : null,
+  };
   const pipeline = new Pipeline({
     config: pipeCfg,
     tracker,
@@ -344,6 +350,7 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     stopped: o.stopped,
     tuning,
     planInIntake: o.once === true,
+    ...(o.ticketDocuments ? { ticketDocuments: o.ticketDocuments } : {}),
   });
   const workers = effectiveWorkers({
     once: o.once === true,

@@ -1,5 +1,6 @@
 export * from "../parse/blocks.ts";
 
+import type { ArtifactDoc } from "../artifact-docs.ts";
 import type { Criterion } from "../criteria.ts";
 import * as G from "../graph.ts";
 import * as P from "../planning.ts";
@@ -54,6 +55,7 @@ const QUESTION_RULE =
 const DEV_PROGRESS_RULE = `${QUESTION_RULE}\n\n${PROGRESS_RULE}`;
 export type DevDocs = { design: string; plan: string };
 export type FullFlowTexts = DevDocs & { spec: string };
+export type PromptArtifactDoc = Pick<ArtifactDoc, "title" | "version" | "content">;
 type NodeDocs = { spec?: string; design?: string };
 const DEV_DOCS_RULE =
   '- This is a 完整流程 work item: build it by the Design and the Plan above, in the order the Plan gives. If you must depart from the Plan (a step done differently, skipped, added or reordered), say what and why in the progress block, under "done" for that turn. A departure with no reason written there is a defect.';
@@ -63,9 +65,22 @@ const devDocs = (d?: DevDocs) =>
     : "";
 const nodeDocs = (d?: NodeDocs, c = false) =>
   `${d?.spec ? `\nAdopted Spec:\n${docBlock("Spec", d.spec)}\n` : ""}${d?.design ? `\nAdopted Design${c ? " (contracts you must follow)" : ""}:\n${docBlock("Design", d.design)}\n` : ""}`;
+const artifactDocsSection = (docs?: readonly PromptArtifactDoc[]) => {
+  if (!docs || docs.length === 0) return "";
+  const items = docs
+    .map((d) => `### ${d.title} (v${d.version})\n${fenced("markdown", d.content.trim())}`)
+    .join("\n\n");
+  return `\nRead-only background documents (pinned versions from when this work item was scheduled; use only these pinned versions and do not look up the document library yourself):\n\n${items}\n`;
+};
 
-export const devBrief = (inst: string, issue: Issue, criteria: Criterion[], docs?: DevDocs) =>
-  `${inst}\n\n${issueHeader(issue)}\n${devDocs(docs)}\nThe loop will check these criteria itself by running the commands; saying they pass does not make them pass:\n${criteriaTable(criteria, false)}\n\nHow to work:\n- Make the change and the tests it needs. Run \`bun run check\` before you finish.\n- If the work item cannot be done as written, say so in the progress block under "next" and stop; do not guess.${docs ? `\n${DEV_DOCS_RULE}` : ""}\n\n${DEV_PROGRESS_RULE}`;
+export const devBrief = (
+  inst: string,
+  issue: Issue,
+  criteria: Criterion[],
+  docs?: DevDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
+) =>
+  `${inst}\n\n${issueHeader(issue)}\n${devDocs(docs)}${artifactDocsSection(artifactDocs)}\nThe loop will check these criteria itself by running the commands; saying they pass does not make them pass:\n${criteriaTable(criteria, false)}\n\nHow to work:\n- Make the change and the tests it needs. Run \`bun run check\` before you finish.\n- If the work item cannot be done as written, say so in the progress block under "next" and stop; do not guess.${docs ? `\n${DEV_DOCS_RULE}` : ""}\n\n${DEV_PROGRESS_RULE}`;
 export const fixBrief = (round: number, findings: string) =>
   `The checks did not pass (fix round ${round}). Fix what is listed, run \`bun run check\`, commit, and report.\n\n${findings}\n\n${DEV_PROGRESS_RULE}`;
 export const bodyChangedNotice = (issue: Issue, criteria: Criterion[]) =>
@@ -82,10 +97,11 @@ export const handoffBrief = (
   gitLog: string,
   findings?: string | null,
   docs?: DevDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const prog = progress.trim() === "" ? "(nothing)" : progress.trim().slice(docs ? -20000 : -6000);
   const f = findings?.trim() ? `\n\nLatest findings to fix:\n${findings.trim()}` : "";
-  return `${inst}\n\nYou take over work item ${issue.key}: ${issue.title}. The developer before you could not be continued: the worktree already holds their commits.\n\nThe work item:\n---\n${issue.description}\n---\n${devDocs(docs)}${docs ? `${DEV_DOCS_RULE}\n` : ""}\nCriteria and where they stand:\n${criteriaTable(criteria, true)}\n\nWhat the developer reported so far:\n${prog}\n\nCommits so far:\n${gitLog.trim() || "(none)"}${f}\n\nFinish what is left, run \`bun run check\`, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
+  return `${inst}\n\nYou take over work item ${issue.key}: ${issue.title}. The developer before you could not be continued: the worktree already holds their commits.\n\nThe work item:\n---\n${issue.description}\n---\n${devDocs(docs)}${docs ? `${DEV_DOCS_RULE}\n` : ""}${artifactDocsSection(artifactDocs)}\nCriteria and where they stand:\n${criteriaTable(criteria, true)}\n\nWhat the developer reported so far:\n${prog}\n\nCommits so far:\n${gitLog.trim() || "(none)"}${f}\n\nFinish what is left, run \`bun run check\`, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
 };
 
 export const nodeReportBlock = (n: G.TaskNode) => {
@@ -119,8 +135,9 @@ export const nodeDevBrief = (
   node: G.TaskNode,
   gitLog: string,
   docs?: NodeDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) =>
-  `${inst}\n\nYou execute Task Node \`${node.id}\` (${node.title}) for Level-1 work item ${issue.key}: ${issue.title}. The worktree is shared by all of ${issue.key}'s nodes. Stay focused on THIS node's goal—do not implement unrelated downstream nodes, and inspect upstream commits on this branch directly rather than guessing.\n\nLevel-1 work item:\n---\n${issue.description}\n---\n${nodeDocs(docs, true)}\n${nodeSection(graph, node, gitLog)}\n\nHow to work:\n- Implement this node's goal and its tests cleanly on top of the current branch HEAD.\n- Run this node's verification commands before finishing.\n- The loop delivers once every node and whole-item QA pass.\n- If a contract in Design or an upstream commit conflicts with this node so a person must decide, use <question>...</question> and stop.\n\n${DEV_PROGRESS_RULE}`;
+  `${inst}\n\nYou execute Task Node \`${node.id}\` (${node.title}) for Level-1 work item ${issue.key}: ${issue.title}. The worktree is shared by all of ${issue.key}'s nodes. Stay focused on THIS node's goal—do not implement unrelated downstream nodes, and inspect upstream commits on this branch directly rather than guessing.\n\nLevel-1 work item:\n---\n${issue.description}\n---\n${nodeDocs(docs, true)}${artifactDocsSection(artifactDocs)}\n${nodeSection(graph, node, gitLog)}\n\nHow to work:\n- Implement this node's goal and its tests cleanly on top of the current branch HEAD.\n- Run this node's verification commands before finishing.\n- The loop delivers once every node and whole-item QA pass.\n- If a contract in Design or an upstream commit conflicts with this node so a person must decide, use <question>...</question> and stop.\n\n${DEV_PROGRESS_RULE}`;
 export const nodeFixBrief = (node: G.TaskNode, round: number, error: string) => {
   const cmds = `Node verification commands:\n${node.verify.map((c) => `- \`${c}\``).join("\n")}`;
   return error.startsWith(WHOLE_VERIFY_MARKER)
@@ -134,8 +151,9 @@ export const nodeHandoffBrief = (
   node: G.TaskNode,
   gitLog: string,
   docs?: NodeDocs,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) =>
-  `${inst}\n\nYou take over Task Node \`${node.id}\` (${node.title}) for ${issue.key}: ${issue.title}. The previous session for this node could not be continued: the shared worktree already holds prior commits.\n\n${nodeSection(graph, node, gitLog)}\n${nodeDocs(docs)}${node.lastError ? `\nLatest verification error for this node:\n${node.lastError}\n` : ""}\nFinish this node, run its verification commands, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
+  `${inst}\n\nYou take over Task Node \`${node.id}\` (${node.title}) for ${issue.key}: ${issue.title}. The previous session for this node could not be continued: the shared worktree already holds prior commits.\n\n${nodeSection(graph, node, gitLog)}\n${nodeDocs(docs)}${artifactDocsSection(artifactDocs)}${node.lastError ? `\nLatest verification error for this node:\n${node.lastError}\n` : ""}\nFinish this node, run its verification commands, commit (do not push), and report.\n\n${DEV_PROGRESS_RULE}`;
 
 export const qaBrief = (
   inst: string,
@@ -148,6 +166,7 @@ export const qaBrief = (
   graph?: G.TaskGraph,
   previousReport?: string,
   unexpectedFiles: readonly string[] = [],
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const rNodes = (graph?.nodes ?? []).filter((n) => n.role === "research" && n.report !== null);
   const reports = rNodes.length
@@ -165,7 +184,7 @@ export const qaBrief = (
   const conflicts = conflictFiles.length
     ? `The branch merged the base after a merge conflict, which the developer resolved by hand in these files. Look at them with care: the resolution must keep the intent of both sides.\n${bullets(conflictFiles)}\n\n`
     : "";
-  return `${inst}\n\n${issueHeader(issue)}${full}${gBlock}\n${reports}${prev}The loop ran these checks, and these are their results:\n${checks}\n\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n\n${conflicts}${G.formatUnexpectedFilesNotice(unexpectedFiles)}The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):\n${diffBlock(diff)}\n\n${verdictFooter("file or area")}`;
+  return `${inst}\n\n${issueHeader(issue)}${full}${artifactDocsSection(artifactDocs)}${gBlock}\n${reports}${prev}The loop ran these checks, and these are their results:\n${checks}\n\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n\n${conflicts}${G.formatUnexpectedFilesNotice(unexpectedFiles)}The change (git diff against the base${diff.length > MAX_DIFF ? ", cut short" : ""}):\n${diffBlock(diff)}\n\n${verdictFooter("file or area")}`;
 };
 
 type ReviewSpec = {
@@ -194,6 +213,7 @@ type TicketReviewCtx = {
   unexpectedFiles?: readonly string[];
   held?: boolean;
   spec?: string;
+  artifactDocs?: readonly PromptArtifactDoc[];
 };
 export type ReviewContext = TicketReviewCtx | { kind: "pr"; title: string; body: string };
 
@@ -209,6 +229,7 @@ export const reviewBrief = (
   unexpectedFiles: readonly string[] = [],
   held = false,
   spec?: string,
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const res = resolvedFiles.length
     ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n`
@@ -221,7 +242,7 @@ export const reviewBrief = (
     inst,
     prUrl,
     who: ` (${issue.key}: ${issue.title})`,
-    work: `The work item:\n---\n${issue.description}\n---${spec ? `\n\nThis is a 完整流程 work item. A person adopted this Spec; judge the change against it, not only the description:\n${docBlock("Spec", spec)}` : ""}`,
+    work: `The work item:\n---\n${issue.description}\n---${spec ? `\n\nThis is a 完整流程 work item. A person adopted this Spec; judge the change against it, not only the description:\n${docBlock("Spec", spec)}` : ""}${artifactDocs?.length ? `\n${artifactDocsSection(artifactDocs).trimEnd()}` : ""}`,
     decisions: held
       ? TICKET_DECISIONS.replace(
           "the loop enables GitHub auto-merge (squash).",
@@ -255,6 +276,7 @@ export const reviewContextBrief = (
         ctx.unexpectedFiles,
         ctx.held === true,
         ctx.spec,
+        ctx.artifactDocs,
       )
     : renderReview({
         inst,
@@ -271,8 +293,14 @@ export const reviewContextBrief = (
 export const RESEARCH_OUTPUT = (maxFollowups: number) =>
   `End your last reply with these blocks, and nothing after them. The loop reads only your last reply, and publishes what is in the blocks: the report as a document, the summary into the work item's 「结论」 section, each follow-up as a new work item in Backlog for a person to approve.\n<summary>\nOne paragraph for a person: the answer, in at most ${O.MAX_SUMMARY} characters.\n</summary>\n<report>\nThe full report in Markdown, one section per question headed 「## 问题 N」 (N as numbered above), each answer with its evidence.\n</report>\n<followup type="Feature" title="...">\nThe follow-up work item's description, in Markdown.\n</followup>\nWrite zero to ${maxFollowups} <followup> blocks, each once; type is "Feature" or "Bug". Write each follow-up in Chinese, like the work items of this project: the title says the action and what it acts on (「Loop 清理已取消工单留下的 worktree」), with no type prefix and no work item number, and the description opens with two or three sentences for a person (what, why, what done looks like) before its sections. The report must be at most ${O.MAX_REPORT} characters, each follow-up at most ${O.MAX_FOLLOWUP_BODY}.`;
 type ResearchBounds = { readRoots: string[]; maxFollowups: number; maxCriteria: number };
-export const researchBrief = (inst: string, i: Issue, qs: string[], b: ResearchBounds) =>
-  `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\nYou may read the current directory (a git worktree of the base branch, made for this work item) and these directories:\n${bullets(b.readRoots, "")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n\nThe questions to answer:\n${numbered(qs)}\n\n${followupDraftRules(b.maxCriteria, "research")}\n- The title is an action and its object (as in "Loop: record a person's answer that arrives after its turn ended").\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
+export const researchBrief = (
+  inst: string,
+  i: Issue,
+  qs: string[],
+  b: ResearchBounds,
+  artifactDocs?: readonly PromptArtifactDoc[],
+) =>
+  `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\nYou may read the current directory (a git worktree of the base branch, made for this work item) and these directories:\n${bullets(b.readRoots, "")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nThe questions to answer:\n${numbered(qs)}\n\n${followupDraftRules(b.maxCriteria, "research")}\n- The title is an action and its object (as in "Loop: record a person's answer that arrives after its turn ended").\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
 export const researchFixBrief = (round: number, findings: string, maxFollowups: number) =>
   `Your reply did not pass the checks (fix round ${round}). Fix what is listed. Stay read-only.\n\n${findings}\n\nGive the complete blocks again, not only what changed: the loop reads only your last reply.\n\n${RESEARCH_OUTPUT(maxFollowups)}`;
 export const researchContinueBrief = (i: Issue, byPerson: boolean, maxFollowups: number) =>
@@ -283,31 +311,42 @@ export const researchQaBrief = (
   qs: string[],
   out: O.ResearchOutput,
   roots: string[],
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const drafts = out.followups.length
     ? out.followups
         .map((f, idx) => `### Follow-up ${idx + 1}: ${f.type ?? "?"} — ${f.title}\n\n${f.body}`)
         .join("\n\n")
     : "(none)";
-  return `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\n${readOnlyBounds(roots)}\n\nThe work item:\n---\n${i.description}\n---\n\nThe questions:\n${numbered(qs)}\n\nThe summary:\n${out.summary ?? "(none)"}\n\nThe report:\n${out.report ?? "(none)"}\n\nThe follow-up drafts:\n${drafts}\n\n${verdictFooter("question, section or follow-up")}`;
+  return `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\n${readOnlyBounds(roots)}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nThe questions:\n${numbered(qs)}\n\nThe summary:\n${out.summary ?? "(none)"}\n\nThe report:\n${out.report ?? "(none)"}\n\nThe follow-up drafts:\n${drafts}\n\n${verdictFooter("question, section or follow-up")}`;
 };
 
 const NODE_OUTPUT = `End your last reply with these blocks, and nothing after them. The loop reads only your last reply and keeps what is in the blocks on the execution graph node; the Dev nodes that depend on this one are given the report.\n<summary>\nOne paragraph: the answer, in at most ${O.MAX_SUMMARY} characters.\n</summary>\n<report>\nThe full report in Markdown, with the answer under the heading 「## 问题 1」, and its evidence.\n</report>\nDo not write <followup> blocks: nothing is drafted from a research node of a graph.`;
 const EVIDENCE_RULES =
   "- Back every conclusion with evidence: a file path and line number, or a command and what it printed.\n- What needs a person, needs the network, or was refused, write as 「未验证」 with the reason. Do not guess.\n- Never quote a secret. Name an environment variable or a key by its name alone";
 type ResearchNodeRef = { id: string; title: string; goal: string; filesHint: string[] };
-export const nodeResearchBrief = (i: Issue, n: ResearchNodeRef, b: { readRoots: string[] }) => {
+export const nodeResearchBrief = (
+  i: Issue,
+  n: ResearchNodeRef,
+  b: { readRoots: string[] },
+  artifactDocs?: readonly PromptArtifactDoc[],
+) => {
   const hints = n.filesHint.length
     ? `\nWhere to look first:\n${n.filesHint.map((f) => `- \`${f}\``).join("\n")}\n`
     : "";
-  return `You are the researcher executing read-only Task Node \`${n.id}\` (${n.title}) for Level-1 work item ${i.key}: ${i.title}.\n\n${RO_GUARD}\n\nWork in the current directory: it is the shared git worktree for ${i.key}. You may also read these directories:\n${bullets(b.readRoots, "- (none)")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n\nYour node's goal, the question to answer:\n${n.goal}\n${hints}\nHow to work:\n${EVIDENCE_RULES}.\n\n${NODE_OUTPUT}`;
+  return `You are the researcher executing read-only Task Node \`${n.id}\` (${n.title}) for Level-1 work item ${i.key}: ${i.title}.\n\n${RO_GUARD}\n\nWork in the current directory: it is the shared git worktree for ${i.key}. You may also read these directories:\n${bullets(b.readRoots, "- (none)")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nYour node's goal, the question to answer:\n${n.goal}\n${hints}\nHow to work:\n${EVIDENCE_RULES}.\n\n${NODE_OUTPUT}`;
 };
 export const nodeResearchFixBrief = (n: { id: string; title: string }, r: number, f: string) =>
   `Your reply for node \`${n.id}\` (${n.title}) did not pass the checks (fix round ${r}). Fix what is listed. Stay read-only.\n\n${f}\n\nGive the complete blocks again, not only what changed: the loop reads only your last reply.\n\n${NODE_OUTPUT}`;
 export const researchReworkNote = (report: string, findings: string) =>
   `An earlier report on this work item was sent back by independent review. You are a new session: you did not write it. Here it is:\n---\n${report || "(none)"}\n---\n\nWhat was found:\n${findings}\n\nAnswer the questions again and fix what was found; do not repeat the same faults. Give the complete blocks.`;
-export const designBrief = (i: Issue, qs: string[], b: ResearchBounds) =>
-  `You are the designer for work item ${i.key}: ${i.title}.\n\n${readOnlyBounds(b.readRoots)}\n\nThe work item:\n---\n${i.description}\n---\n\nThe questions to answer:\n${numbered(qs)}\n\nHow to work:\n- Stay within the work item's 「背景与约束」; read the code and documents the design touches before you compare.\n${EVIDENCE_RULES}, never as \`NAME=value\`.\n\nThe report must hold, besides one section per question (「## 问题 N」, each answered one by one):\n- 「## 备选方案对比」: at least two real alternatives, each with what it is, what it costs and what it risks, compared on the work item's constraints.\n- 「## 推荐」: which alternative to take, and why; what you would not do.\nThe design is a recommendation for a person to read: do not change anything yourself.\n\n${followupDraftRules(b.maxCriteria, "design")}\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
+export const designBrief = (
+  i: Issue,
+  qs: string[],
+  b: ResearchBounds,
+  artifactDocs?: readonly PromptArtifactDoc[],
+) =>
+  `You are the designer for work item ${i.key}: ${i.title}.\n\n${readOnlyBounds(b.readRoots)}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nThe questions to answer:\n${numbered(qs)}\n\nHow to work:\n- Stay within the work item's 「背景与约束」; read the code and documents the design touches before you compare.\n${EVIDENCE_RULES}, never as \`NAME=value\`.\n\nThe report must hold, besides one section per question (「## 问题 N」, each answered one by one):\n- 「## 备选方案对比」: at least two real alternatives, each with what it is, what it costs and what it risks, compared on the work item's constraints.\n- 「## 推荐」: which alternative to take, and why; what you would not do.\nThe design is a recommendation for a person to read: do not change anything yourself.\n\n${followupDraftRules(b.maxCriteria, "design")}\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
 
 export type CandidateSummary = {
   key: string;

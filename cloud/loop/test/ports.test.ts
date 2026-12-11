@@ -8,6 +8,7 @@ import { SqliteStore } from "../src/db/store.ts";
 import { Blocked, type FlowHost } from "../src/engine/flow.ts";
 import { GIT_SAFE, gitDeliverAuthArgs } from "../src/env.ts";
 import { type DevRun, deliver } from "../src/flows/dev/index.ts";
+import { createGatewayTicketDocuments } from "../src/ports/documents.ts";
 import { githubForge, isCleanStatusError } from "../src/ports/github.ts";
 import { runCommand } from "../src/runner.ts";
 import { DevStateSchema } from "../src/store.ts";
@@ -553,4 +554,95 @@ test("editPr returns raw GitHub API error and deliver surfaces it in Blocked", a
   } finally {
     store.close();
   }
+});
+
+test("createGatewayTicketDocuments reads pinned document content and surfaces gateway errors", async () => {
+  const calls: { method: string; url: string; auth: string | null }[] = [];
+  const sampleResult = {
+    pin: {
+      projectKey: "infra.CYC",
+      ticketKey: "CYC-657",
+      documentId: "doc-1",
+      path: "docs/spec.md",
+      pinnedVersion: 2,
+      latestVersion: 3,
+      updatedAfterPin: true,
+      pinnedBy: "u1",
+      pinnedAt: "2026-12-10T10:00:00.000Z",
+    },
+    document: {
+      id: "doc-1",
+      projectKey: "infra.CYC",
+      path: "docs/spec.md",
+      createdBy: "u1",
+      createdAt: "2026-12-10T09:00:00.000Z",
+      latestVersion: 3,
+    },
+    version: {
+      documentId: "doc-1",
+      version: 2,
+      size: 10,
+      sha256: "abc123",
+      contentType: "text/markdown",
+      createdBy: "u1",
+      sessionId: null,
+      createdAt: "2026-12-10T09:30:00.000Z",
+      via: "api",
+    },
+    encoding: "utf8" as const,
+    content: "# Spec v2\n",
+  };
+  let nextResponse: Response | null = null;
+  const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    calls.push({ method, url, auth: headers.get("authorization") });
+    if (nextResponse) {
+      const res = nextResponse;
+      nextResponse = null;
+      return res;
+    }
+    return new Response(JSON.stringify(sampleResult), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const port = createGatewayTicketDocuments({
+    baseUrl: "https://gw.example.com/",
+    token: "tok-read",
+    fetch: fakeFetch,
+  });
+
+  expect(await port.readTicketDocumentContent("infra.CYC", "CYC-657", "doc-1", 2)).toEqual(
+    sampleResult,
+  );
+  expect(await port.readTicketDocumentContent("infra.CYC", "CYC-657", "doc-1")).toEqual(
+    sampleResult,
+  );
+  expect(calls).toEqual([
+    {
+      method: "GET",
+      url: "https://gw.example.com/v1/projects/infra.CYC/tickets/CYC-657/documents/doc-1/content?version=2",
+      auth: "Bearer tok-read",
+    },
+    {
+      method: "GET",
+      url: "https://gw.example.com/v1/projects/infra.CYC/tickets/CYC-657/documents/doc-1/content",
+      auth: "Bearer tok-read",
+    },
+  ]);
+
+  await expect(port.readTicketDocumentContent("infra.CYC", "CYC-657", "doc-1", 0)).rejects.toThrow(
+    "version must be a positive integer",
+  );
+
+  nextResponse = new Response(
+    JSON.stringify({
+      error: "version_not_found",
+      message: "pinned version 9 not found for document doc-1",
+    }),
+    { status: 404 },
+  );
+  await expect(port.readTicketDocumentContent("infra.CYC", "CYC-657", "doc-1", 9)).rejects.toThrow(
+    "pinned version 9 not found for document doc-1",
+  );
 });

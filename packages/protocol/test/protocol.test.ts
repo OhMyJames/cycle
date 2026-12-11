@@ -73,6 +73,7 @@ import {
   LoopTicketAgentSetResultSchema,
   LoopTicketChangeRecordSchema,
   LoopTicketDetailSchema,
+  LoopTicketDocumentContentResultSchema,
   LoopTicketDocumentErrorSchema,
   LoopTicketDocumentPinInputSchema,
   LoopTicketDocumentPinSchema,
@@ -1430,6 +1431,36 @@ test("ticket document pin schemas, approve readiness reasons, and docUpdatedAfte
   expect(LoopTicketDocumentPinsListResultSchema.parse({ pins: [pin] })).toEqual({ pins: [pin] });
   expect(LoopTicketDocumentPinsReleaseResultSchema.parse({ released: 2 })).toEqual({ released: 2 });
   expect(LoopTicketDocumentPinsReleaseResultSchema.safeParse({ released: -1 }).success).toBe(false);
+
+  const pinnedContent = {
+    pin,
+    document: {
+      id: "doc-1",
+      projectKey: "infra.CYC",
+      path: "docs/spec.md",
+      createdBy: "u-1",
+      createdAt: "2026-12-10T00:00:00.000Z",
+      latestVersion: 3,
+    },
+    version: {
+      documentId: "doc-1",
+      version: 2,
+      size: 9,
+      sha256: "abc",
+      contentType: "text/markdown",
+      createdBy: "u-1",
+      sessionId: null,
+      createdAt: "2026-12-10T00:04:00.000Z",
+      via: "api",
+    },
+    encoding: "utf8" as const,
+    content: "# Spec v2",
+  };
+  expect(LoopTicketDocumentContentResultSchema.parse(pinnedContent)).toEqual(pinnedContent);
+  expect(
+    LoopTicketDocumentContentResultSchema.safeParse({ ...pinnedContent, encoding: "ascii" })
+      .success,
+  ).toBe(false);
 
   expect(LoopApproveReadinessReasonSchema.parse("missing_priority")).toBe("missing_priority");
   expect(LoopApproveReadinessReasonSchema.parse("missing_criteria")).toBe("missing_criteria");

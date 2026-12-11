@@ -1,4 +1,5 @@
 import type { LoopCardEligibility, LoopEligibilityReasonCode } from "@cycle/protocol/loop";
+import type { ArtifactDoc } from "./artifact-docs.ts";
 import * as C from "./criteria.ts";
 import { ALLOWED_COMMANDS, allowedCommands } from "./criteria.ts";
 import { parsePlanGraph, type TaskNodeSpec } from "./graph.ts";
@@ -22,17 +23,26 @@ export type PreflightCode =
   | "too_many_criteria"
   | "invalid_verify"
   | "conclusion_written";
+export type ArtifactDocUpdatedNote = { note: string; count: number; docs: string };
 type DevPreflight = {
   ok: true;
   kind: "dev";
   specs: C.CriterionSpec[];
   docs?: DocVersion[];
+  artifactDocs?: ArtifactDoc[];
+  artifactDocUpdated?: ArtifactDocUpdatedNote;
   graphSpecs?: TaskNodeSpec[];
   graphSource?: "issue_body";
 };
 export type Preflight =
   | DevPreflight
-  | { ok: true; kind: "research" | "design"; questions: string[] }
+  | {
+      ok: true;
+      kind: "research" | "design";
+      questions: string[];
+      artifactDocs?: ArtifactDoc[];
+      artifactDocUpdated?: ArtifactDocUpdatedNote;
+    }
   | { ok: false; reasons: string[]; codes?: PreflightCode[] };
 export type PreflightConfig = Pick<Config, "maxCriteria" | "featureTypeId" | "bugTypeId"> &
   Partial<Pick<Config, "research" | "design" | "verification" | "graphFromIssueBody">>;

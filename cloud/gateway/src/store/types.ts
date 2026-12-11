@@ -151,4 +151,13 @@ export type PinTicketDocumentsResult =
 export type ReleaseTicketDocumentPinsResult =
   | { ok: true; released: number }
   | { ok: false; reason: "not_found" };
+export type GetTicketPinnedDocumentVersionResult =
+  | {
+      ok: true;
+      pin: TicketDocumentPinRecord;
+      document: DocumentRecord;
+      version: DocumentVersionRecord;
+    }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "version_not_found"; documentId: string; version: number };
 export type GatewayStore = SqliteGatewayStore;

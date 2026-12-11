@@ -227,6 +227,7 @@ export type Config = AgentOverrides &
     planning: PlanningConfig | null;
     prReview: { maxReviewsPerPr: number } | null;
     operator: { blockedThreshold: number; inspectIntervalMinutes: number };
+    projectKey: string | null;
     repoSlug: string | null;
     verification: Verification | null;
     autoMerge: boolean;
@@ -257,6 +258,7 @@ export const defaultConfig = (partial: ConfigSeed): Config => ({
   planning: null,
   prReview: null,
   operator: { blockedThreshold: 3, inspectIntervalMinutes: 60 },
+  projectKey: null,
   repoSlug: null,
   verification: null,
   autoMerge: true,

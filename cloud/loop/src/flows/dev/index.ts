@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ARTIFACT_DOCS_UPDATED_EVENT } from "../../artifact-docs.ts";
 import * as C from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
 import * as F from "../../engine/flow.ts";
@@ -162,6 +163,9 @@ const makeCtx = (
     G.updateGraphNode(g, id, p, nowOf(h), cur),
 });
 type Ctx = ReturnType<typeof makeCtx>;
+
+const artifactDocsOf = (run: DevRun) =>
+  run.dev.fullFlowDocs.length ? undefined : run.dev.artifactDocs;
 
 async function docTexts<K extends "Spec" | "Design" | "Plan">(c: Ctx, ns: readonly K[]) {
   try {
@@ -541,6 +545,7 @@ async function dev(c: Ctx, byPerson: boolean) {
   const wt = c.wt();
   const at = c.at();
   const instructions = config.roles.dev.instructions;
+  const artifactDocs = artifactDocsOf(run);
   if (run.dev.conflict?.state !== "dev" && run.dev.activeNodeId != null) {
     let { nodeId, graph, node } = loadActiveNode(c);
     if (node.role === "research" || node.role === "design") return readOnlyNode(c, graph, node);
@@ -556,7 +561,7 @@ async function dev(c: Ctx, byPerson: boolean) {
         ? P.nodeFixBrief(node, node.rounds, node.lastError)
         : byPerson
           ? P.continueBrief(issue, true)
-          : P.nodeDevBrief(instructions, issue, graph, node, gitLog, fullDocs);
+          : P.nodeDevBrief(instructions, issue, graph, node, gitLog, fullDocs, artifactDocs);
     const onLost = async (newSid: string) => {
       graph = c.patch(graph, nodeId, { sessionId: newSid });
       node = graph.nodes.find((n) => n.id === nodeId) as TaskNode;
@@ -567,7 +572,7 @@ async function dev(c: Ctx, byPerson: boolean) {
           tx.event(run.key, "dev_session", { replaced: true, nodeId });
         },
       );
-      return P.nodeHandoffBrief(instructions, issue, graph, node, gitLog, fullDocs);
+      return P.nodeHandoffBrief(instructions, issue, graph, node, gitLog, fullDocs, artifactDocs);
     };
     const meta = { nodeId: node.id, nodeRound: node.rounds };
     const turn = await executeDevTurn(c, {
@@ -628,7 +633,7 @@ async function dev(c: Ctx, byPerson: boolean) {
       ? P.fixBrief(run.round, run.findings)
       : progress !== "" || byPerson
         ? P.continueBrief(issue, byPerson)
-        : P.devBrief(instructions, issue, book.items, devDocs));
+        : P.devBrief(instructions, issue, book.items, devDocs, artifactDocs));
   const oldSid = c.h.need(run.devSessionId ?? undefined);
   const onLost = async (newSid: string) => {
     const gitLog = await workspace.log(at, config.baseRef);
@@ -643,6 +648,7 @@ async function dev(c: Ctx, byPerson: boolean) {
       gitLog,
       run.findings,
       await docTexts(c, ["Design", "Plan"]),
+      artifactDocs,
     );
   };
   const turn = await executeDevTurn(c, {
@@ -719,7 +725,7 @@ async function readOnlyNode(c: Ctx, startGraph: TaskGraph, startNode: TaskNode) 
   const prompt =
     node.lastError !== null
       ? P.nodeResearchFixBrief(node, node.rounds, node.lastError)
-      : P.nodeResearchBrief(c.issue, node, { readRoots });
+      : P.nodeResearchBrief(c.issue, node, { readRoots }, artifactDocsOf(c.run));
   const tamperedMsg = `调研节点 \`${node.id}\` 的会话修改了工作区（提交或文件状态变了），自动化不信任这次调研结果。`;
   const meta = { nodeId: node.id, nodeRound: node.rounds };
   const res = await runReadOnlyTurn(c.h, {
@@ -1365,6 +1371,7 @@ async function qa(c: Ctx) {
       graph,
       earlier ?? undefined,
       unexpected,
+      artifactDocsOf(run),
     );
   };
   const failOpts = {
@@ -1508,17 +1515,23 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         : undefined;
       const dev = S.DevStateSchema.parse({
         fullFlowDocs: accepted.docs ?? [],
+        ...(accepted.artifactDocs?.length ? { artifactDocs: accepted.artifactDocs } : {}),
         bodyHash: bodyHashOf(issue),
       });
       const claimed = {
         criteria: accepted.specs.length,
         ...(accepted.docs ? { fullFlow: true } : {}),
+        ...(accepted.artifactDocs?.length ? { artifactDocs: accepted.artifactDocs.length } : {}),
         ...(graph ? { graphNodes: graph.nodes.length } : {}),
       };
+      const events = accepted.artifactDocUpdated
+        ? [{ kind: ARTIFACT_DOCS_UPDATED_EVENT, data: accepted.artifactDocUpdated }]
+        : undefined;
       return {
         specs: accepted.specs,
         state: { kind: "dev", dev },
         claimed,
+        ...(events ? { events } : {}),
         ...(graph ? { graph } : {}),
       };
     },
@@ -1581,6 +1594,14 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     async beforePhase({ run, issue, save, rebase }) {
       const c = makeCtx(host, asDev(run), issue, emptyBook, save);
       if (c.run.dev.fullFlowDocs.length) await checkDocs(c, rebase);
+      else if (c.run.dev.artifactDocs?.length) {
+        const updated = await TK.checkArtifactDocUpdates(host, c.issue.key, c.run.dev.artifactDocs);
+        if (updated) {
+          await c.save({ dev: { artifactDocs: updated.nextDocs } }, (tx) => {
+            tx.event(c.run.key, ARTIFACT_DOCS_UPDATED_EVENT, updated.eventData);
+          });
+        }
+      }
       return c.run.dev.prUrl !== null ? guardPr(c) : undefined;
     },
     async putBack(run) {
@@ -1929,6 +1950,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
       ...extra,
     });
   const spec = run.dev.fullFlowDocs.length ? (await docTexts(c, ["Spec"]))?.spec : undefined;
+  const artifactDocs = artifactDocsOf(run);
   const context = {
     kind: "ticket" as const,
     issue,
@@ -1937,6 +1959,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     ...(unexpectedFiles.length ? { unexpectedFiles } : {}),
     ...(config.autoMerge ? {} : { held: true }),
     ...(spec ? { spec } : {}),
+    ...(artifactDocs?.length ? { artifactDocs } : {}),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",

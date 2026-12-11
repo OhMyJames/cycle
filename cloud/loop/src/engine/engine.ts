@@ -313,6 +313,7 @@ export class Engine {
           payload: { to: "inProgress", from: "todo" },
         });
         tx.event(issue.key, "claimed", opening.claimed);
+        for (const ev of opening.events ?? []) tx.event(issue.key, ev.kind, ev.data);
       });
       await this.#flush(issue.id);
     } catch (e) {
