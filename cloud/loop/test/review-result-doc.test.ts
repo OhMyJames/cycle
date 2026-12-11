@@ -158,7 +158,7 @@ test("reviewer role profile documents the result document verification rule", ()
   expect(REVIEWER).toContain("escalate");
 });
 
-test("reviewTask passes the stored run result document into the review prompt", async () => {
+test("reviewTask uses context.resultDoc and does not fall back to a potentially stale stored run resultDoc", async () => {
   const t = await setup({ review: [done(REVIEW_MERGE)] });
   try {
     t.store.save(
@@ -190,8 +190,8 @@ test("reviewTask passes the stored run result document into the review prompt", 
     expect(res.kind === "concluded" && res.conclusion.decision).toBe("merge");
     expect(t.sessions.prompts).toHaveLength(1);
     const prompt = t.sessions.prompts[0]?.prompt ?? "";
-    expect(prompt).toContain(SAMPLE_RESULT_DOC);
-    expect(prompt).toContain("disagrees with what was changed");
+    expect(prompt).not.toContain("Result document (full text):");
+    expect(prompt).not.toContain(SAMPLE_RESULT_DOC);
   } finally {
     await rm(t.dir, { recursive: true, force: true });
   }

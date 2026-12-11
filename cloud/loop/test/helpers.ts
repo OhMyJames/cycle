@@ -204,7 +204,7 @@ export class FakeTracker implements Tracker {
   }
   documents: DocumentEntry[] = [{ id: 10, title: "调研", parentId: null }];
   /** Every document written, with its content. */
-  written: { id: number; parentId: number; title: string; content: string }[] = [];
+  written: { id: number; parentId: number | null; title: string; content: string }[] = [];
   /** `KEY:docId` per link. */
   docLinks: string[] = [];
   /** `KEY:relates:toId` per link. */
@@ -212,7 +212,7 @@ export class FakeTracker implements Tracker {
   async listDocuments() {
     return this.documents;
   }
-  async createDocument(parentId: number, title: string, content: string) {
+  async createDocument(parentId: number | null, title: string, content: string) {
     const id = 1000 + this.written.length;
     this.written.push({ id, parentId, title, content });
     this.documents.push({ id, title, parentId });

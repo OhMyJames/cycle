@@ -53,27 +53,30 @@ export const extractHumanAcceptanceItems = (description: string): string[] =>
     .map((item) => item.text.trim())
     .filter((text) => text !== "");
 
+const EVIDENCE_OUTCOME = /^(?:exit \d+|timed out)$/;
+
 const parseEvidenceBlocks = (
   evidence: string,
   criterionPassed: boolean,
 ): LoopCommandRun[] | undefined => {
   const lines = evidence.replace(/\r\n/g, "\n").split("\n");
-  const blocks: string[][] = [];
-  for (const line of lines) {
-    if (line.startsWith("$ ")) {
-      blocks.push([line]);
+  const blocks: { command: string; outcome: string; outputLines: string[] }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    const next = lines[i + 1]?.trim();
+    if (line.startsWith("$ ") && next !== undefined && EVIDENCE_OUTCOME.test(next)) {
+      blocks.push({ command: normalizeCommand(line.slice(2)), outcome: next, outputLines: [] });
+      i++;
     } else if (blocks.length > 0) {
-      blocks[blocks.length - 1]?.push(line);
+      blocks[blocks.length - 1]?.outputLines.push(line);
     }
   }
   if (blocks.length === 0) return undefined;
   return blocks.map((block, index) => {
-    const command = normalizeCommand((block[0] ?? "").slice(2));
-    const outcome = (block[1] ?? "").trim();
-    const output = block.slice(2).join("\n").trim();
+    const output = block.outputLines.join("\n").trim();
     const isLast = index === blocks.length - 1;
-    const passed = outcome === "exit 0" && (!isLast || criterionPassed);
-    return { command, outcome, passed, output };
+    const passed = block.outcome === "exit 0" && (!isLast || criterionPassed);
+    return { command: block.command, outcome: block.outcome, passed, output };
   });
 };
 
@@ -254,10 +257,17 @@ const parseH2Sections = (
 
 const LIST_ITEM_LINE = /^([ \t]*)(\d+[.)]|[-*+])\s+(?:\[[ xX]\]\s+)?(.+)$/;
 
+const indentOf = (prefix: string): number => {
+  let w = 0;
+  for (const ch of prefix) w = ch === "\t" ? w + 4 - (w % 4) : w + 1;
+  return w;
+};
+
 const parseStrictList = (sectionBody: string): { items: string[]; nonListLines: string[] } => {
   const lines = sectionBody.replace(/\r\n/g, "\n").split("\n");
   const items: string[] = [];
   const nonListLines: string[] = [];
+  let baseIndent: number | undefined;
   let fence: FenceState;
 
   for (const line of lines) {
@@ -271,7 +281,13 @@ const parseStrictList = (sectionBody: string): { items: string[]; nonListLines: 
     if (line.trim() === "") continue;
     const m = LIST_ITEM_LINE.exec(line);
     if (m) {
-      items.push((m[3] ?? "").trim());
+      const indent = indentOf(m[1] ?? "");
+      if (baseIndent === undefined || indent <= baseIndent) {
+        baseIndent ??= indent;
+        items.push((m[3] ?? "").trim());
+      } else if (items.length > 0) {
+        items[items.length - 1] += ` ${line.trim()}`;
+      }
     } else if (/^\s+/.test(line) && items.length > 0) {
       items[items.length - 1] += ` ${line.trim()}`;
     } else {
@@ -300,8 +316,11 @@ const inlineCodeSpans = (text: string): string[] => {
   return spans;
 };
 
+const NEGATED_PASS = /(?:未通过|不通过|没通过|没有通过|未能通过|\b(?:not|never)\s+passed\b)/gi;
+const NEGATED_FAIL =
+  /(?:无失败|没有失败|未失败|零失败|0\s*失败|无超时|未超时|没有超时|\b(?:0|no|zero|not|without)\s+(?:failed|failures?|timed\s*out|timeouts?)\b)/gi;
 const PASS_SIGNAL = /(?:通过|✅|\bpassed\b|\bexit\s+0\b)/i;
-const FAIL_SIGNAL = /(?:失败|未通过|❌|timed\s*out|超时|\bfailed\b|\bexit\s+[1-9]\d*\b)/i;
+const FAIL_SIGNAL = /(?:失败|❌|timed\s*out|超时|\bfailed\b|\bexit\s+[1-9]\d*\b)/i;
 const COMMAND_LIKE = /^(?:bun|npm|npx|pnpm|yarn|pytest|python|cargo|go|git|make|sh|bash)\s+/i;
 
 const validateEvidenceSection = (body: string, runs: readonly LoopCommandRun[]): string[] => {
@@ -347,8 +366,11 @@ const validateEvidenceSection = (body: string, runs: readonly LoopCommandRun[]):
       continue;
     }
 
-    const claimsPass = PASS_SIGNAL.test(item);
-    const claimsFail = FAIL_SIGNAL.test(item);
+    const withoutNegatedPass = item.replace(NEGATED_PASS, " ");
+    const hasNegatedPass = withoutNegatedPass !== item;
+    const textForSignals = withoutNegatedPass.replace(NEGATED_FAIL, " ");
+    const claimsPass = PASS_SIGNAL.test(textForSignals);
+    const claimsFail = hasNegatedPass || FAIL_SIGNAL.test(textForSignals);
     if (!claimsPass && !claimsFail) {
       reasons.push(`「证据」条目未写明命令执行结果（通过或失败）：${item}`);
       continue;
@@ -356,7 +378,7 @@ const validateEvidenceSection = (body: string, runs: readonly LoopCommandRun[]):
 
     const exitMatch = /\bexit\s+(\d+)\b/i.exec(item);
     const statedExit = exitMatch ? `exit ${exitMatch[1]}` : undefined;
-    const statesTimedOut = /timed\s*out|超时/i.test(item);
+    const statesTimedOut = /timed\s*out|超时/i.test(textForSignals);
 
     const matchesAny = matchedRuns.some((run) => {
       if (run.passed && (!claimsPass || claimsFail)) return false;

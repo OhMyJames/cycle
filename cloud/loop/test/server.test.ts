@@ -285,6 +285,31 @@ describe("loop/ methods answer in their schemas", () => {
       -32602,
     );
 
+    await store.save(
+      run("CYC-2", {
+        phase: "blocked",
+        resumeFrom: "result_doc",
+        blockedReason: "结果文档生成失败",
+        qaSessionId: "s-qa",
+        dev: { resultDocSessionId: "s-doc" },
+      }),
+    );
+    const docDetail = LoopRunDetailSchema.parse(
+      (await call("loop/run/get", { project: "CYC", key: "CYC-2" })).result,
+    );
+    expect(docDetail.sessions).toEqual([
+      { kind: "qa", id: "s-qa" },
+      { kind: "result_doc", id: "s-doc" },
+    ]);
+    await store.save(
+      run("CYC-2", {
+        phase: "qa",
+        resumeFrom: null,
+        blockedReason: null,
+        qaSessionId: "s-qa",
+      }),
+    );
+
     const status = LoopStatusResultSchema.parse((await call("loop/status")).result);
     expect(status.version).toBe("9.9.9");
     expect(status.projects[0]).toMatchObject({ project: "CYC", workers: 2 });

@@ -104,10 +104,11 @@ const NOTICE_KINDS = new Set(
   "permission blocked review stuck intent_stuck supervisor operator".split(" "),
 );
 const SESSION_KINDS = new Set(
-  "dev qa review research research_qa triage shape shape_qa".split(" "),
+  "dev qa result_doc review research research_qa triage shape shape_qa".split(" "),
 );
 const PHASE_SESSION: Record<string, P.LoopSessionKind> = {
   qa: "qa",
+  result_doc: "result_doc",
   review: "review",
   research_qa: "research_qa",
   research: "research",
@@ -289,6 +290,7 @@ const sessionsOf = (r: S.RunRecord): P.LoopSessionRef[] => {
       ? [
           ["dev", r.devSessionId],
           ["qa", r.qaSessionId],
+          ["result_doc", r.dev.resultDocSessionId ?? null],
           ["review", r.dev.reviewSessionId],
         ]
       : [
@@ -486,7 +488,7 @@ const buildRunTimelineEntry = (
     steps.push({
       id: `session:${ref.kind}:${ref.id}`,
       label: ref.kind,
-      role: ref.kind,
+      role: ref.kind === "result_doc" ? "qa" : ref.kind,
       status,
       sessionId: ref.id,
       ...blank,

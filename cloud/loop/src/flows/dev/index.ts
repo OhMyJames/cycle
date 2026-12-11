@@ -1401,6 +1401,8 @@ async function generateResultDoc(c: Ctx): Promise<string> {
     timeoutMs: config.turnTimeoutMs,
   };
   let sid: string | undefined;
+  let currentSid: string | null = c.run.dev.resultDocSessionId ?? null;
+  let replacedSessions = [...c.run.replacedSessions];
   let retryNote: string | undefined;
   let last = "未产出有效结果文档。";
   const openSession = async () => {
@@ -1411,7 +1413,14 @@ async function generateResultDoc(c: Ctx): Promise<string> {
       "result_doc",
       `[${c.run.key}] Result Doc`,
     );
-    await c.save({ dev: { resultDocSessionId: created.sessionId } });
+    if (currentSid !== null && !replacedSessions.includes(currentSid)) {
+      replacedSessions = [...replacedSessions, currentSid];
+    }
+    currentSid = created.sessionId;
+    await c.save({
+      replacedSessions,
+      dev: { resultDocSessionId: created.sessionId },
+    });
     return created.sessionId;
   };
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1494,11 +1503,9 @@ async function resultDoc(c: Ctx): Promise<void> {
     try {
       const docs = await tracker.listDocuments();
       const folder = docs.find((d) => d.parentId === null && d.title === "结果文档");
-      const parentId = folder?.id ?? config.research?.folderId ?? config.design?.folderId ?? 0;
+      const parentId = folder?.id ?? null;
       let foundId: number | undefined;
-      const candidates = docs.filter(
-        (d) => (d.parentId === parentId || d.parentId === null) && d.title === current.title,
-      );
+      const candidates = docs.filter((d) => d.parentId === parentId && d.title === current.title);
       for (const d of candidates) {
         if ((await tracker.getDocumentContent(d.id)).trim() === current.content.trim()) {
           foundId = d.id;
@@ -1745,6 +1752,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     stillMine: (run) => TK.ticketStillMine(host, run),
     recheck: (run, byPerson) =>
       run.phase === "qa" ||
+      run.phase === "result_doc" ||
       run.phase === "delivering" ||
       (byPerson && (run.phase === "ci" || run.phase === "review"))
         ? "verify"
@@ -1802,7 +1810,13 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
           run: {
             ...cur,
             resumeFrom: "graph_plan",
-            dev: { ...cur.dev, bodyHash: hash, bodyChanged: true, activeNodeId: null },
+            dev: {
+              ...cur.dev,
+              bodyHash: hash,
+              bodyChanged: true,
+              activeNodeId: null,
+              resultDoc: null,
+            },
           },
           ...(same ? {} : { book: C.CriteriaBook.fromSpecs(pre.specs) }),
         };
@@ -1812,7 +1826,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         ...cur.dev,
         bodyHash: hash,
         bodyChanged: true,
-        ...(cur.resumeFrom === "result_doc" ? { resultDoc: null } : {}),
+        resultDoc: null,
       };
       if (same) return { run: { ...cur, dev: noted } };
       const f = cur.resumeFrom;

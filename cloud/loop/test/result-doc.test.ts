@@ -180,6 +180,29 @@ describe("extractLoopCommandRuns", () => {
       { command: "bun run check", outcome: "exit 0", passed: true, output: "all good" },
     ]);
   });
+
+  test("does not create phantom runs from output lines starting with '$ '", () => {
+    const criteria: Criterion[] = [
+      {
+        id: 1,
+        text: "输出含命令行示例",
+        verify: [["bun", "test", "./a.test.ts"]],
+        status: "failed",
+        evidence:
+          "$ bun test ./a.test.ts\nexit 0\nprinted fixture:\n$ echo hello\nhello\n0 pass, 0 skip: no test passed",
+        checkedAt: "2026-12-11T00:00:00.000Z",
+      },
+    ];
+    const runs = extractLoopCommandRuns(criteria);
+    expect(runs).toEqual([
+      {
+        command: "bun test ./a.test.ts",
+        outcome: "exit 0",
+        passed: false,
+        output: "printed fixture:\n$ echo hello\nhello\n0 pass, 0 skip: no test passed",
+      },
+    ]);
+  });
 });
 
 describe("resultDocBrief", () => {
@@ -356,6 +379,55 @@ describe("validateResultDoc", () => {
     expect(r6.ok).toBe(false);
   });
 
+  test("handles negated pass/fail phrasing in 证据 without false rejection", () => {
+    const passedWithNoFail = VALID_DOC.replace(
+      "`bun test ./cloud/loop/test/result-doc.test.ts`：通过（exit 0，10 pass）",
+      "`bun test ./cloud/loop/test/result-doc.test.ts`：通过，无失败（exit 0，10 passed, 0 failed）",
+    );
+    expect(
+      validateResultDoc(passedWithNoFail, {
+        issueDescription: ISSUE_BODY,
+        criteria: PASSED_CRITERIA,
+      }).ok,
+    ).toBe(true);
+
+    const failedCriteria: Criterion[] = [
+      {
+        ...CRITERION_1,
+        status: "failed",
+        evidence: "$ bun test ./cloud/loop/test/result-doc.test.ts\nexit 1\n1 fail",
+      },
+      CRITERION_2,
+    ];
+    const statedNotPassed = VALID_DOC.replace(
+      "`bun test ./cloud/loop/test/result-doc.test.ts`：通过（exit 0，10 pass）",
+      "`bun test ./cloud/loop/test/result-doc.test.ts`：未通过（exit 1）",
+    );
+    expect(
+      validateResultDoc(statedNotPassed, {
+        issueDescription: ISSUE_BODY,
+        criteria: failedCriteria,
+      }).ok,
+    ).toBe(true);
+  });
+
+  test("accepts human acceptance items with nested sub-bullets", () => {
+    const nestedIssue = `${ISSUE_BODY.replace(
+      "- 真实跑一张工单，看结果文档是不是大白话，你能不能照着「怎么试」亲手试。",
+      "- 真实跑一张工单，检查结果文档：\n  - 内容是大白话\n  - 照着「怎么试」能亲手试通",
+    )}`;
+    const nestedDoc = VALID_DOC.replace(
+      "- 真实跑一张工单，看结果文档是不是大白话，你能不能照着「怎么试」亲手试。",
+      "- 真实跑一张工单，检查结果文档：\n  - 内容是大白话\n  - 照着「怎么试」能亲手试通",
+    );
+    expect(
+      validateResultDoc(nestedDoc, {
+        issueDescription: nestedIssue,
+        criteria: PASSED_CRITERIA,
+      }).ok,
+    ).toBe(true);
+  });
+
   test("requires all 合并后由人验收 items verbatim and marks any extra agent item as 建议", () => {
     const missingItem = VALID_DOC.replace("- 故意让文档和改动对不上，看评审会不会拦。\n", "");
     expect(
@@ -511,7 +583,7 @@ describe("dev flow result_doc phase", () => {
     const s = setupFlow(
       [issue({ description: READY_WITH_HUMAN, title: "支持结果文档" })],
       {
-        dev: [done()],
+        dev: [done(), done()],
         qa: [done(PASS)],
         result_doc: [done(FLOW_RESULT_DOC_REPLY)],
         review: [done(REVIEW_MERGE)],
@@ -557,7 +629,7 @@ describe("dev flow result_doc phase", () => {
     const s = setupFlow(
       [issue({ description: bodyWithGraph, title: "带执行图的结果文档" })],
       {
-        dev: [done()],
+        dev: [done(), done()],
         qa: [done(PASS)],
         result_doc: [done(FLOW_RESULT_DOC_REPLY)],
         review: [done(REVIEW_MERGE)],
@@ -636,11 +708,11 @@ describe("dev flow result_doc phase", () => {
     expect(sBlock.world.calls.some((c) => c.includes("gh pr create"))).toBe(false);
   });
 
-  test("publish failure blocks with a Chinese reason and resume reuses already-created document without duplicating it", async () => {
+  test("publish failure blocks with a Chinese reason and resume re-verifies and reuses already-created document without duplicating it", async () => {
     const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "发布失败恢复" })], {
       dev: [done()],
-      qa: [done(PASS)],
-      result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+      qa: [done(PASS), done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY), done(FLOW_RESULT_DOC_REPLY)],
       review: [done(REVIEW_MERGE)],
     });
 
@@ -672,15 +744,15 @@ describe("dev flow result_doc phase", () => {
     expect(resumed.status).toBe("delivered");
     expect(s.tracker.written).toHaveLength(1);
     expect(s.tracker.docLinks).toEqual([`CYC-1:${written.id}`]);
-    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(1);
-    expect(s.sessions.prompts.filter((p) => p.role === "qa")).toHaveLength(1);
+    expect(s.sessions.prompts.filter((p) => p.role === "qa")).toHaveLength(2);
+    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(2);
   });
 
   test("createDocument failure blocks with a Chinese reason, and resume reuses a matching document already on tracker", async () => {
     const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "创建失败恢复" })], {
       dev: [done()],
-      qa: [done(PASS)],
-      result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+      qa: [done(PASS), done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY), done(FLOW_RESULT_DOC_REPLY)],
       review: [done(REVIEW_MERGE)],
     });
 
@@ -700,7 +772,7 @@ describe("dev flow result_doc phase", () => {
     const savedRun = s.store.load("CYC-1");
     const savedDoc = savedRun ? devOf(savedRun).resultDoc : null;
     if (!savedDoc) throw new Error("expected persisted resultDoc");
-    s.tracker.documents.push({ id: 777, title: savedDoc.title, parentId: 0 });
+    s.tracker.documents.push({ id: 777, title: savedDoc.title, parentId: null });
     s.tracker.docContent[777] = savedDoc.content;
     s.tracker.createDocument = origCreate;
     if (s.tracker.issues[0]) s.tracker.issues[0].columnId = 22;
@@ -710,5 +782,109 @@ describe("dev flow result_doc phase", () => {
     expect(s.tracker.written).toHaveLength(0);
     expect(s.tracker.docLinks).toEqual(["CYC-1:777"]);
     expect(s.store.eventsSync().some((e) => e.kind === "result_doc_reused")).toBe(true);
+  });
+
+  test("creates result document at root (parentId null) when no 结果文档 folder exists, without falling back to research/design folders", async () => {
+    const s = setupFlow(
+      [issue({ description: READY_WITH_HUMAN, title: "无目录回退根目录" })],
+      {
+        dev: [done(), done()],
+        qa: [done(PASS)],
+        result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+        review: [done(REVIEW_MERGE)],
+      },
+      {
+        research: { typeId: 30, readRoots: [], maxFollowups: 0, backlogColumn: 21, folderId: 10 },
+        design: { typeId: 31, readRoots: [], maxFollowups: 0, backlogColumn: 21, folderId: 11 },
+      },
+    );
+    s.tracker.documents = [{ id: 10, title: "调研", parentId: null }];
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(1);
+    expect(s.tracker.written[0]?.parentId).toBeNull();
+  });
+
+  test("places result document inside the dedicated 结果文档 folder when it exists", async () => {
+    const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "放入结果文档目录" })], {
+      dev: [done()],
+      qa: [done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+      review: [done(REVIEW_MERGE)],
+    });
+    s.tracker.documents = [
+      { id: 10, title: "调研", parentId: null },
+      { id: 88, title: "结果文档", parentId: null },
+    ];
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(1);
+    expect(s.tracker.written[0]?.parentId).toBe(88);
+  });
+
+  test("records replaced result_doc session IDs when retries create a new session", async () => {
+    const s = setupFlow(
+      [issue({ description: READY_WITH_HUMAN, title: "结果文档重试记录会话" })],
+      {
+        dev: [done()],
+        qa: [done(PASS)],
+        result_doc: [
+          { text: "", stopReason: "cancelled", timedOut: true },
+          done(FLOW_RESULT_DOC_REPLY),
+        ],
+        review: [done(REVIEW_MERGE)],
+      },
+      { maxQaRetries: 2 },
+    );
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+    const run = s.store.load("CYC-1");
+    if (!run) throw new Error("expected run");
+    const dev = devOf(run);
+    const docSessions = s.sessions.created.filter((id) => id.startsWith("result_doc-"));
+    expect(docSessions).toHaveLength(2);
+    const [firstDocSession, secondDocSession] = docSessions;
+    if (!firstDocSession || !secondDocSession) throw new Error("expected two result_doc sessions");
+    expect(dev.resultDocSessionId).toBe(secondDocSession);
+    expect(run.replacedSessions).toContain(firstDocSession);
+  });
+
+  test("clears stale resultDoc during reread when ticket body changes on resume after result_doc phase", async () => {
+    const s = setupFlow(
+      [issue({ description: READY_WITH_HUMAN, title: "正文修改清理旧结果文档" })],
+      {
+        dev: [done(), done()],
+        qa: [done(PASS)],
+        result_doc: [done(FLOW_RESULT_DOC_REPLY)],
+        review: [done(REVIEW_MERGE)],
+      },
+      { maxFixRounds: 1 },
+    );
+
+    s.world.fail.add("push");
+    const blocked = await s.pipeline.step();
+    expect(blocked.status).toBe("blocked");
+    const saved = s.store.load("CYC-1");
+    if (!saved) throw new Error("expected saved run");
+    expect(saved.resumeFrom).toBe("delivering");
+    expect(devOf(saved).resultDoc).not.toBeNull();
+
+    // Update ticket body and make check fail so verify blocks before qa runs;
+    // resultDoc must already have been cleared by reread.
+    s.world.fail.delete("push");
+    s.world.fail.add("check");
+    if (s.tracker.issues[0]) {
+      s.tracker.issues[0].description = `${READY_WITH_HUMAN}\n补充背景说明。\n`;
+      s.tracker.issues[0].columnId = 22;
+    }
+
+    const resumed = await s.pipeline.step();
+    expect(resumed.status).toBe("blocked");
+    const after = s.store.load("CYC-1");
+    if (!after) throw new Error("expected run after resume");
+    expect(devOf(after).resultDoc).toBeNull();
   });
 });
