@@ -37,11 +37,20 @@ const ResearchOutputSchema = z
   .object({ summary: str, report: str, followups: z.array(PartSchema) })
   .nullable()
   .default(null);
+const ArtifactDocSchema = z.object({
+  documentId: str,
+  title: str,
+  version: z.number().int(),
+  content: str,
+  updatedAfterPin: z.boolean().optional(),
+  latestVersion: z.number().int().optional(),
+});
 const ResearchStateSchema = z.object({
   questions: z.array(str),
   output: ResearchOutputSchema,
   docId: z.number().int().nullable().default(null),
   followups: z.array(FollowupItemSchema).default([]),
+  artifactDocs: z.array(ArtifactDocSchema).optional(),
   ...flags("docLinked", "conclusionDone", "commented"),
 });
 export type ResearchState = z.infer<typeof ResearchStateSchema>;
@@ -68,6 +77,7 @@ export const DevStateSchema = z.object({
   resolvedFiles: z.array(str).default([]),
   reviewCommented: str.optional(),
   fullFlowDocs: z.array(DocVerSchema).default([]),
+  artifactDocs: z.array(ArtifactDocSchema).optional(),
   activeNodeId: str.nullable().optional(),
   bodyHash: str.nullable().optional(),
   bodyChanged: z.boolean().optional(),

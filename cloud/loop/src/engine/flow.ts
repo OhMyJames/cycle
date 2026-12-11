@@ -2,6 +2,7 @@ import type { Tuning } from "../config-file.ts";
 import type { CriteriaBook } from "../criteria.ts";
 import type { StoreOps } from "../db/store.ts";
 import type { TaskGraph } from "../graph.ts";
+import type { TicketDocumentsPort } from "../ports/documents.ts";
 import type { Forge } from "../ports/forge.ts";
 import type { Tracker } from "../ports/tracker.ts";
 import type { Workspace } from "../ports/workspace.ts";
@@ -48,6 +49,7 @@ export type Deps = {
   mirrorCapMs?: number;
   planInIntake?: boolean;
   tuning?: { initial: Tuning; reload: () => Promise<Tuning> };
+  ticketDocuments?: TicketDocumentsPort;
 };
 
 export class NetworkWait extends Error {
@@ -143,6 +145,7 @@ export type Opening = {
   specs: Parameters<typeof CriteriaBook.fromSpecs>[0];
   state: OpeningState;
   claimed: EventData;
+  events?: { kind: string; data: EventData }[];
   graph?: TaskGraph;
 };
 type TurnCtx = { role: T.SessionRole; worktree: string; timeoutMs: number; readRoots?: string[] };

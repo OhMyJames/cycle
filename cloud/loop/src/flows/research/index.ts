@@ -1,3 +1,4 @@
+import { ARTIFACT_DOCS_UPDATED_EVENT } from "../../artifact-docs.ts";
 import type { StoreOps } from "../../db/store.ts";
 import * as F from "../../engine/flow.ts";
 import type { TaskGraph, TaskNode } from "../../graph.ts";
@@ -77,9 +78,22 @@ export class ResearchFlow implements F.Flow {
       conclusionDone: false,
       followups: [],
       commented: false,
+      ...(accepted.artifactDocs?.length ? { artifactDocs: accepted.artifactDocs } : {}),
     };
-    const claimed = { runKind: this.kind, questions: accepted.questions.length };
-    return { specs: [], state: { kind: this.kind, research }, claimed };
+    const claimed = {
+      runKind: this.kind,
+      questions: accepted.questions.length,
+      ...(accepted.artifactDocs?.length ? { artifactDocs: accepted.artifactDocs.length } : {}),
+    };
+    const events = accepted.artifactDocUpdated
+      ? [{ kind: ARTIFACT_DOCS_UPDATED_EVENT, data: accepted.artifactDocUpdated }]
+      : undefined;
+    return {
+      specs: [],
+      state: { kind: this.kind, research },
+      claimed,
+      ...(events ? { events } : {}),
+    };
   }
   stillWanted = (run: RunRecord) => TK.ticketStillWanted(this.#host, run);
   stillMine = (run: RunRecord) => TK.ticketStillMine(this.#host, run);

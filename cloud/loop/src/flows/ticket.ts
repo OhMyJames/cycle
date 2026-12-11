@@ -1,3 +1,4 @@
+import { loadTicketArtifactDocs } from "../artifact-docs.ts";
 import type { StoreOps } from "../db/store.ts";
 import * as F from "../engine/flow.ts";
 import { writeIntent } from "../engine/reconcile.ts";
@@ -9,7 +10,13 @@ import {
   sendBackComment,
 } from "../preflight.ts";
 import { applyPatch, type RunRecord } from "../store.ts";
-import type { Config, Issue, Priority, Stage } from "../types.ts";
+import {
+  type Config,
+  type Issue,
+  type Priority,
+  resolveProjectIssueKey,
+  type Stage,
+} from "../types.ts";
 
 const RANK: Record<Priority, number> = { urgent: 0, high: 1, medium: 2, low: 3 };
 const rankOf = (p: Priority | null) => (p === null ? 4 : RANK[p]);
@@ -141,9 +148,16 @@ export function recordRoundWarn(tx: StoreOps, a: RoundWarnArgs): boolean {
   return true;
 }
 
+const projectKeyFor = (host: F.FlowHost, issueKey: string): string => {
+  const configured = host.d.config.projectKey || host.d.store.projectKey;
+  if (configured) return configured;
+  const dash = issueKey.lastIndexOf("-");
+  return dash > 0 ? issueKey.slice(0, dash) : issueKey;
+};
+
 export const todoIntake = (host: F.FlowHost): F.Intake => ({
   async want(held) {
-    const { config: cfg, tracker } = host.d;
+    const { config: cfg, tracker, ticketDocuments } = host.d;
     const todo = await tracker.listTodo();
     const issue = pickNext(
       todo.filter((i) => !held.has(i.key)),
@@ -168,7 +182,31 @@ export const todoIntake = (host: F.FlowHost): F.Intake => ({
       };
     }
     const pre = preflightWithBodyGraph(issue, cfg);
-    return pre.ok ? { take: issue, accepted: pre } : { reject: issue, reasons: pre.reasons };
+    if (!pre.ok) return { reject: issue, reasons: pre.reasons };
+    if (!ticketDocuments) return { take: issue, accepted: pre };
+    const projectKey = projectKeyFor(host, issue.key);
+    const ticketKey = resolveProjectIssueKey(projectKey, issue.key)?.fullKey ?? issue.key;
+    const loaded = await loadTicketArtifactDocs(ticketDocuments, projectKey, ticketKey);
+    if (!loaded.ok) return { reject: issue, reasons: [loaded.reason] };
+    if (loaded.docs.length === 0) return { take: issue, accepted: pre };
+    const artifactDocUpdated =
+      loaded.note !== undefined
+        ? {
+            note: loaded.note,
+            count: loaded.updatedAfterPin.length,
+            docs: loaded.updatedAfterPin
+              .map((d) => `${d.title}@v${d.pinnedVersion}->v${d.latestVersion}`)
+              .join(", "),
+          }
+        : undefined;
+    return {
+      take: issue,
+      accepted: {
+        ...pre,
+        artifactDocs: loaded.docs,
+        ...(artifactDocUpdated ? { artifactDocUpdated } : {}),
+      },
+    };
   },
   reject: (issue, reasons) => sendBack(host, issue, reasons),
 });

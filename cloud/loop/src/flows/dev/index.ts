@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { ARTIFACT_DOCS_UPDATED_EVENT } from "../../artifact-docs.ts";
 import * as C from "../../criteria.ts";
 import type { StoreOps } from "../../db/store.ts";
 import * as F from "../../engine/flow.ts";
@@ -1508,17 +1509,23 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         : undefined;
       const dev = S.DevStateSchema.parse({
         fullFlowDocs: accepted.docs ?? [],
+        ...(accepted.artifactDocs?.length ? { artifactDocs: accepted.artifactDocs } : {}),
         bodyHash: bodyHashOf(issue),
       });
       const claimed = {
         criteria: accepted.specs.length,
         ...(accepted.docs ? { fullFlow: true } : {}),
+        ...(accepted.artifactDocs?.length ? { artifactDocs: accepted.artifactDocs.length } : {}),
         ...(graph ? { graphNodes: graph.nodes.length } : {}),
       };
+      const events = accepted.artifactDocUpdated
+        ? [{ kind: ARTIFACT_DOCS_UPDATED_EVENT, data: accepted.artifactDocUpdated }]
+        : undefined;
       return {
         specs: accepted.specs,
         state: { kind: "dev", dev },
         claimed,
+        ...(events ? { events } : {}),
         ...(graph ? { graph } : {}),
       };
     },

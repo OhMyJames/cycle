@@ -334,7 +334,15 @@ export async function createLoopControlPlane(
     const sc = o.sharedClient ? { sharedClient: o.sharedClient } : {};
     let unit: L.ProjectUnit;
     try {
-      unit = await setUp(file, { ...b0, stopped: isStopped, log, sharedDb, readTuning, ...sc });
+      unit = await setUp(file, {
+        ...b0,
+        stopped: isStopped,
+        log,
+        sharedDb,
+        readTuning,
+        ticketDocuments,
+        ...sc,
+      });
     } catch (e) {
       return markDegraded(key, e);
     }
