@@ -503,6 +503,9 @@ export const startApp = async (options: AppOptions) => {
     loopSetTicketAgent: (k, id, agent) => Loop.setTicketAgent(lp(), k, id, agent, track),
     loopNotices: (k) => Loop.answerNotices(lp(), k, track),
     loopDismissNotices: (k, target) => Loop.dismissNotices(lp(), k, target, track),
+    loopSession: (k, sessionId, opts) => Loop.readLoopSession(lp(), k, sessionId, opts, track),
+    loopAnswerPermission: (k, sessionId, requestId, decision) =>
+      Loop.answerLoopPermission(lp(), k, sessionId, requestId, decision, track),
     copyText: (text) => {
       if (typeof text !== "string" || text.length > 5_000_000) return false;
       E.clipboard.writeText(text);

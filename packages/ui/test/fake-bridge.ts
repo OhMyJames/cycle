@@ -34,6 +34,8 @@ import type {
   LoopNoticesAnswer,
   LoopOperatorActionsAnswer,
   LoopOperatorUndoResult,
+  LoopPermissionAnswerResult,
+  LoopPermissionDecision,
   LoopProjectChatResult,
   LoopProjectsAnswer,
   LoopRetryIntentsResult,
@@ -41,6 +43,7 @@ import type {
   LoopRunsAnswer,
   LoopSaveTicketStepsInput,
   LoopSaveTicketStepsResult,
+  LoopSessionAnswer,
   LoopSetTicketAgentResult,
   LoopStatsAnswer,
   LoopSurface,
@@ -213,6 +216,21 @@ export const fakeBridge = (
           projectKey: string,
           target: LoopDismissNoticesTarget,
         ) => LoopDismissNoticesResult | Promise<LoopDismissNoticesResult>);
+    loopSession?:
+      | LoopSessionAnswer
+      | ((
+          projectKey: string,
+          sessionId: string,
+          options?: { limit?: number },
+        ) => LoopSessionAnswer | Promise<LoopSessionAnswer>);
+    loopAnswerPermission?:
+      | LoopPermissionAnswerResult
+      | ((
+          projectKey: string,
+          sessionId: string,
+          requestId: string,
+          decision: LoopPermissionDecision,
+        ) => LoopPermissionAnswerResult | Promise<LoopPermissionAnswerResult>);
     loopOperatorActions?: Record<string, LoopOperatorActionsAnswer>;
     loopUndoOperatorAction?: LoopOperatorUndoResult;
     /** What the daemon says it can do. Default: all of it. */
@@ -1013,6 +1031,34 @@ export const fakeBridge = (
           : (options.loopDismissNotices ?? {
               kind: "ok",
               dismissed: Array.isArray(target) ? target.length : 1,
+            }),
+    ),
+    loopSession: record(
+      "loopSession",
+      async (
+        projectKey: string,
+        sessionId: string,
+        opts?: { limit?: number },
+      ): Promise<LoopSessionAnswer> =>
+        typeof options.loopSession === "function"
+          ? options.loopSession(projectKey, sessionId, opts)
+          : (options.loopSession ?? { kind: "failed", reason: "no_server" }),
+    ),
+    loopAnswerPermission: record(
+      "loopAnswerPermission",
+      async (
+        projectKey: string,
+        sessionId: string,
+        requestId: string,
+        decision: LoopPermissionDecision,
+      ): Promise<LoopPermissionAnswerResult> =>
+        typeof options.loopAnswerPermission === "function"
+          ? options.loopAnswerPermission(projectKey, sessionId, requestId, decision)
+          : (options.loopAnswerPermission ?? {
+              kind: "ok",
+              sessionId,
+              requestId,
+              decision,
             }),
     ),
     loopActMany: record(

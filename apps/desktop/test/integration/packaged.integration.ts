@@ -223,6 +223,8 @@ test.skipIf(decision.action === "skip")(
           "loopProjectChat",
           "loopNotices",
           "loopDismissNotices",
+          "loopSession",
+          "loopAnswerPermission",
           "loopOperatorActions",
           "loopUndoOperatorAction",
           "loopProjects",
