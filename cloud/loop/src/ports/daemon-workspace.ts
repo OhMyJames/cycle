@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import type * as Proto from "@cycle/protocol";
 import { CycleErrorCode, WORKTREE_BUNDLE_MAX_BYTES } from "@cycle/protocol";
@@ -13,7 +13,7 @@ import * as V from "../verify-rules.ts";
 import { type At, errMsg, fail, HEX_SHA, OK } from "./forge.ts";
 import { type DeliveryRepo, inspectGitConfig, resolvePrFetch, withRepoLock } from "./git.ts";
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
-import { badOut, type Done, okOut, trimLines, type Workspace } from "./workspace.ts";
+import { badOut, type Done, type Out, okOut, trimLines, type Workspace } from "./workspace.ts";
 
 export type DaemonDeliveryConfig = { repo: DeliveryRepo; onTamper?: (reason: string) => void };
 const FATAL_REASONS = new Set(
@@ -50,10 +50,14 @@ type DaemonWsHooks = {
   delivery?: DaemonDeliveryConfig;
   auth?: E.GitDeliverAuth;
   onFloorHit?: (hits: string[], branch: string, headSha: string) => void;
+  bundleMaxBytes?: number;
+  revListPageSize?: number;
 };
 export type DaemonWsDeps = DaemonWsBase & DaemonWsRepo & DaemonWsHooks;
 export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
   const { client, exec, env, repoRoot, stateDir, delivery, auth, onFloorHit } = deps;
+  const bundleMaxBytes = deps.bundleMaxBytes ?? WORKTREE_BUNDLE_MAX_BYTES;
+  const revListPageSize = Math.max(1, Math.floor(deps.revListPageSize ?? 2000));
   const baseBranch = deps.baseBranch ?? "main";
   const baseRef = deps.baseRef ?? `origin/${baseBranch}`;
   const originMainRef = `refs/remotes/origin/${baseBranch}`;
@@ -168,6 +172,217 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
   const isAncestorInDelivery = async (a: string, d: string, timeoutMs: number) =>
     Boolean(delivery && HEX_SHA.test(a) && HEX_SHA.test(d)) &&
     (await gitDir(timeoutMs, "merge-base", "--is-ancestor", a, d)).code === 0;
+  type BundleSendResult =
+    | { kind: "ok" }
+    | { kind: "too_large"; size: number }
+    | { kind: "error"; out: Out };
+  const sendBundleRange = (
+    range: readonly string[],
+    srcRef: string,
+    dstRef: string,
+    rangeLabel: string,
+    timeoutMs: number,
+  ): Promise<BundleSendResult> =>
+    withTempBundle("down", async (tmpFile) => {
+      const bundled = await gitDir(timeoutMs, "bundle", "create", tmpFile, ...range);
+      if (bundled.code !== 0 || bundled.timedOut)
+        return {
+          kind: "error",
+          out: bundled.timedOut
+            ? bundled
+            : badOut(`增量打包 ${rangeLabel} 失败（已拒绝全量打包）：${bundled.output.trim()}`),
+        };
+      const info = await stat(tmpFile);
+      if (info.size > bundleMaxBytes) return { kind: "too_large", size: info.size };
+      const bundleBase64 = (await readFile(tmpFile)).toString("base64");
+      await wgit({
+        op: "import_bundle",
+        repoRoot,
+        bundleBase64,
+        refs: [{ src: srcRef, dst: dstRef }],
+        timeoutMs,
+      });
+      return { kind: "ok" };
+    });
+  const listFirstParentCommits = async (
+    targetSha: string,
+    initialBase: string | null,
+    dstRef: string,
+    timeoutMs: number,
+  ): Promise<Out | string[]> => {
+    const rangeSpec = initialBase === null ? targetSha : `${initialBase}..${targetSha}`;
+    const countOut = await gitDir(timeoutMs, "rev-list", "--first-parent", "--count", rangeSpec);
+    if (countOut.code !== 0 || countOut.timedOut) return countOut;
+    const expectedCount = Number(countOut.output.trim());
+    if (!Number.isInteger(expectedCount) || expectedCount <= 0)
+      return badOut(
+        `无法分批同步 ${dstRef}：未找到从 ${initialBase ?? "根提交"} 到 ${targetSha} 的提交序列`,
+      );
+    const newestFirst: string[] = [];
+    let cursor = targetSha;
+    while (newestFirst.length < expectedCount) {
+      const limit = Math.min(revListPageSize, expectedCount - newestFirst.length);
+      const pageRange = initialBase === null ? cursor : `${initialBase}..${cursor}`;
+      const rev = await gitDir(
+        timeoutMs,
+        "rev-list",
+        "--first-parent",
+        `--max-count=${limit}`,
+        pageRange,
+      );
+      if (rev.code !== 0 || rev.timedOut) return rev;
+      const page = trimLines(rev.output);
+      if (page.length !== limit || !page.every((sha) => HEX_SHA.test(sha)))
+        return badOut(
+          `无法分批同步 ${dstRef}：提交序列不完整（期望 ${expectedCount} 条，当前页返回 ${page.length} 条）`,
+        );
+      newestFirst.push(...page);
+      if (newestFirst.length < expectedCount) {
+        const oldest = page[page.length - 1];
+        if (oldest === undefined) break;
+        cursor = `${oldest}^1`;
+      }
+    }
+    const commits = newestFirst.reverse();
+    if (
+      commits.length !== expectedCount ||
+      commits[commits.length - 1] !== targetSha ||
+      !commits.every((sha) => HEX_SHA.test(sha))
+    )
+      return badOut(
+        `无法分批同步 ${dstRef}：提交序列校验失败（期望 ${expectedCount} 条且以 ${targetSha} 结尾，实际 ${commits.length} 条）`,
+      );
+    return commits;
+  };
+  const stepRefToDaemon = async (
+    targetSha: string,
+    dstRef: string,
+    initialBase: string | null,
+    timeoutMs: number,
+    initialTooLargeSize?: number,
+  ): Promise<Out> => {
+    const listed = await listFirstParentCommits(targetSha, initialBase, dstRef, timeoutMs);
+    if (!Array.isArray(listed)) return listed;
+    const commits = listed;
+    const tmpRef = `refs/loop/sync-tmp/${randomBytes(8).toString("hex")}`;
+    try {
+      let base = initialBase;
+      let idx = 0;
+      let lastStepSize: number | undefined;
+      while (idx < commits.length) {
+        const stepOut = await withTempBundle("step-best", (bestFile) =>
+          withTempBundle(
+            "step-probe",
+            async (probeFile): Promise<Out | { nextIdx: number; nextBase: string }> => {
+              const probe = async (commitIndex: number): Promise<BundleSendResult> => {
+                const sha = commits[commitIndex];
+                if (sha === undefined)
+                  return { kind: "error", out: badOut(`无效提交索引：${commitIndex}`) };
+                const upd = await gitDir(timeoutMs, "update-ref", tmpRef, sha);
+                if (upd.code !== 0 || upd.timedOut) return { kind: "error", out: upd };
+                const range = base === null ? [tmpRef] : [`^${base}`, tmpRef];
+                const bundled = await gitDir(timeoutMs, "bundle", "create", probeFile, ...range);
+                if (bundled.code !== 0 || bundled.timedOut)
+                  return {
+                    kind: "error",
+                    out: bundled.timedOut
+                      ? bundled
+                      : badOut(`分批打包 ${base ?? "root"}..${sha} 失败：${bundled.output.trim()}`),
+                  };
+                const info = await stat(probeFile);
+                if (info.size > bundleMaxBytes) return { kind: "too_large", size: info.size };
+                await rename(probeFile, bestFile);
+                return { kind: "ok" };
+              };
+
+              let lo = idx;
+              let hi = commits.length - 1;
+              let best = -1;
+              let firstTooLargeSize: number | undefined;
+
+              if (idx === 0 && initialTooLargeSize !== undefined) {
+                if (hi === idx) firstTooLargeSize = initialTooLargeSize;
+                hi -= 1;
+              }
+
+              if (lo <= hi) {
+                const hasEstimate =
+                  lastStepSize !== undefined ||
+                  (idx === 0 && initialTooLargeSize !== undefined && initialTooLargeSize > 0);
+                const estimatedStep =
+                  lastStepSize !== undefined
+                    ? lastStepSize
+                    : idx === 0 && initialTooLargeSize !== undefined && initialTooLargeSize > 0
+                      ? Math.max(
+                          1,
+                          Math.floor((commits.length * bundleMaxBytes) / initialTooLargeSize),
+                        )
+                      : 1;
+                let step = Math.min(hi - lo + 1, Math.max(1, estimatedStep));
+                let usedEstimate = hasEstimate;
+                while (lo <= hi) {
+                  const candidate = Math.min(hi, lo + step - 1);
+                  const res = await probe(candidate);
+                  if (res.kind === "error") return res.out;
+                  if (res.kind === "ok") {
+                    best = candidate;
+                    lo = candidate + 1;
+                    if (lo > hi) break;
+                    step = Math.min(
+                      hi - lo + 1,
+                      usedEstimate ? Math.max(1, Math.ceil(estimatedStep / 4)) : step * 2,
+                    );
+                    usedEstimate = false;
+                  } else {
+                    if (candidate === idx) firstTooLargeSize = res.size;
+                    hi = candidate - 1;
+                    break;
+                  }
+                }
+              }
+
+              while (lo <= hi) {
+                const mid = lo + Math.floor((hi - lo) / 2);
+                const res = await probe(mid);
+                if (res.kind === "error") return res.out;
+                if (res.kind === "ok") {
+                  best = mid;
+                  lo = mid + 1;
+                } else {
+                  if (mid === idx) firstTooLargeSize = res.size;
+                  hi = mid - 1;
+                }
+              }
+
+              if (best === -1)
+                return badOut(
+                  `单次提交 ${commits[idx]} 的同步包体积 ${firstTooLargeSize ?? "未知"} 字节超出上限 ${bundleMaxBytes} 字节`,
+                );
+
+              const nextBase = commits[best];
+              if (nextBase === undefined) return badOut(`无效提交索引：${best}`);
+              const bundleBase64 = (await readFile(bestFile)).toString("base64");
+              await wgit({
+                op: "import_bundle",
+                repoRoot,
+                bundleBase64,
+                refs: [{ src: tmpRef, dst: dstRef }],
+                timeoutMs,
+              });
+              return { nextIdx: best + 1, nextBase };
+            },
+          ),
+        );
+        if ("code" in stepOut) return stepOut;
+        lastStepSize = stepOut.nextIdx - idx;
+        idx = stepOut.nextIdx;
+        base = stepOut.nextBase;
+      }
+      return okOut();
+    } finally {
+      await gitDir(Math.max(timeoutMs, 5_000), "update-ref", "-d", tmpRef).catch(() => undefined);
+    }
+  };
   const syncRefToDaemon = async (
     refName: string,
     targetSha: string,
@@ -206,28 +421,49 @@ export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
         return badOut(
           `无法增量同步 ${refName}：daemon 仓库当前基准引用 ${prereqRef}（${has.refSha ?? "缺失"}）不在控制面 delivery.git 中，已拒绝全量打包；请重新同步 daemon 仓库基准`,
         );
-      return await withTempBundle("down", async (tmpFile) => {
-        const range = allowSeed ? [refName] : [`^${has.refSha}`, refName];
-        const bundled = await gitDir(timeoutMs, "bundle", "create", tmpFile, ...range);
-        if (bundled.code !== 0 || bundled.timedOut)
-          return bundled.timedOut
-            ? bundled
-            : badOut(
-                `增量打包 ${has.refSha}..${refName} 失败（已拒绝全量打包）：${bundled.output.trim()}`,
-              );
-        const info = await stat(tmpFile);
-        if (info.size > WORKTREE_BUNDLE_MAX_BYTES)
-          return badOut(`同步包体积 ${info.size} 字节超出上限 ${WORKTREE_BUNDLE_MAX_BYTES} 字节`);
-        const bundleBase64 = (await readFile(tmpFile)).toString("base64");
+      const range = allowSeed ? [refName] : [`^${has.refSha}`, refName];
+      const sent = await sendBundleRange(
+        range,
+        refName,
+        refName,
+        `${has.refSha}..${refName}`,
+        timeoutMs,
+      );
+      if (sent.kind === "ok") return okOut();
+      if (sent.kind === "error") return sent.out;
+      if (refName === prereqRef)
+        return await stepRefToDaemon(targetSha, prereqRef, has.refSha, timeoutMs, sent.size);
+      const tooLargeOut = (size: number) =>
+        badOut(`同步包体积 ${size} 字节超出上限 ${bundleMaxBytes} 字节`);
+      const mainRev = await gitDir(timeoutMs, ...REV_QUIET, `${prereqRef}^{commit}`);
+      if (mainRev.timedOut) return mainRev;
+      if (mainRev.code !== 0) return tooLargeOut(sent.size);
+      const mainSha = mainRev.output.trim();
+      const mainAlreadyOnDaemon =
+        has.refSha === mainSha ||
+        (has.refSha !== null && (await isAncestorInDelivery(mainSha, has.refSha, timeoutMs)));
+      if (mainAlreadyOnDaemon) return tooLargeOut(sent.size);
+      const stepped = await stepRefToDaemon(mainSha, prereqRef, has.refSha, timeoutMs);
+      if (stepped.code !== 0 || stepped.timedOut) return stepped;
+      if (targetSha === mainSha || (await isAncestorInDelivery(targetSha, mainSha, timeoutMs))) {
         await wgit({
           op: "import_bundle",
           repoRoot,
-          bundleBase64,
-          refs: [{ src: refName, dst: refName }],
+          refs: [{ src: targetSha, dst: refName }],
           timeoutMs,
         });
         return okOut();
-      });
+      }
+      const branchSent = await sendBundleRange(
+        [`^${mainSha}`, refName],
+        refName,
+        refName,
+        `${mainSha}..${refName}`,
+        timeoutMs,
+      );
+      if (branchSent.kind === "ok") return okOut();
+      if (branchSent.kind === "too_large") return tooLargeOut(branchSent.size);
+      return branchSent.out;
     } catch (err) {
       throwIfDisconnected("sync_ref", err);
       return badOut(errMsg(err));
