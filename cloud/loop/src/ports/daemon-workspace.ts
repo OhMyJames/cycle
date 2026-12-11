@@ -15,6 +15,7 @@ import { type DeliveryRepo, inspectGitConfig, resolvePrFetch, withRepoLock } fro
 import { DaemonUnavailableError, type WorktreeClient } from "./sessions.ts";
 import { badOut, type Done, type Out, okOut, trimLines, type Workspace } from "./workspace.ts";
 
+const DEFAULT_SYNC_BUNDLE_MAX_BYTES = 23 * 1024 * 1024;
 export type DaemonDeliveryConfig = { repo: DeliveryRepo; onTamper?: (reason: string) => void };
 const FATAL_REASONS = new Set(
   "config_tampered not_a_worktree not_a_repository invalid_path".split(" "),
@@ -56,7 +57,7 @@ type DaemonWsHooks = {
 export type DaemonWsDeps = DaemonWsBase & DaemonWsRepo & DaemonWsHooks;
 export const daemonWorkspace = (deps: DaemonWsDeps): Workspace => {
   const { client, exec, env, repoRoot, stateDir, delivery, auth, onFloorHit } = deps;
-  const bundleMaxBytes = deps.bundleMaxBytes ?? WORKTREE_BUNDLE_MAX_BYTES;
+  const bundleMaxBytes = deps.bundleMaxBytes ?? DEFAULT_SYNC_BUNDLE_MAX_BYTES;
   const revListPageSize = Math.max(1, Math.floor(deps.revListPageSize ?? 2000));
   const baseBranch = deps.baseBranch ?? "main";
   const baseRef = deps.baseRef ?? `origin/${baseBranch}`;
