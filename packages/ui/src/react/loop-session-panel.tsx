@@ -60,12 +60,12 @@ export function LoopSessionPanel({
 
   const connected = status[locationId]?.state === "connected";
   const agent = agents?.find((a) => a.id === session?.agent);
-  const hasSession = session !== undefined;
+  const canOpen = connected && (session !== undefined || allowMissingSession);
   useMarkRead(session, status, true);
 
   useEffect(() => {
     void retryCount;
-    if (!connected || (!hasSession && !allowMissingSession)) return;
+    if (!canOpen) return;
     setLoadFailed(false);
     let live = true;
     void store.openSessionView(locationId, sessionId).then((ok) => {
@@ -74,7 +74,7 @@ export function LoopSessionPanel({
     return () => {
       live = false;
     };
-  }, [connected, hasSession, allowMissingSession, store, locationId, sessionId, retryCount]);
+  }, [canOpen, store, locationId, sessionId, retryCount]);
 
   const sessionSchema = useMemo(
     () =>
