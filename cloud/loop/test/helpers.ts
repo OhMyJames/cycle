@@ -218,9 +218,11 @@ export class FakeTracker implements Tracker {
     this.documents.push({ id, title, parentId });
     return { id };
   }
+  updateDocument?: (docId: number, title: string, content: string) => Promise<void>;
   async linkDocument(i: Issue, docId: number) {
     this.docLinks.push(`${i.key}:${docId}`);
   }
+  unlinkDocument?: (i: Issue, docId: number) => Promise<void>;
   async setDescription(i: Issue, description: string) {
     const found = this.issues.find((x) => x.number === i.number);
     if (!found) throw new Error("no issue");

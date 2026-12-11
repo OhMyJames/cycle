@@ -1380,13 +1380,25 @@ async function qa(c: Ctx) {
     fixVerify: V.gateCommands(config.verification),
     stage: "qa",
   };
+  const gitHead = await workspace.head(at);
+  const headSha = gitHead.ok ? gitHead.sha : null;
+  const prevDoc = run.dev.resultDoc ?? null;
+  const nextResultDoc: S.ResultDocState | null =
+    prevDoc === null
+      ? null
+      : headSha !== null && prevDoc.headSha === headSha && prevDoc.stale !== true
+        ? prevDoc
+        : { ...prevDoc, stale: true };
   await runGraphQa(c.h, DEV_QA, run, c.issue, wt, nodeCtx, buildPrompt, c.save, {
     to: "dev",
-    passPatch: { phase: "result_doc", dev: { activeNodeId: null, resultDoc: null } },
+    passPatch: { phase: "result_doc", dev: { activeNodeId: null, resultDoc: nextResultDoc } },
     failOpts,
     withHeadSha: true,
   });
 }
+
+const resultDocTitle = (key: string, issueTitle: string, version: number): string =>
+  version <= 1 ? `${key} 结果文档：${issueTitle}` : `${key} 结果文档（v${version}）：${issueTitle}`;
 
 async function generateResultDoc(c: Ctx): Promise<string> {
   const { config, store, workspace } = c.d;
@@ -1487,34 +1499,100 @@ async function generateResultDoc(c: Ctx): Promise<string> {
 }
 
 async function resultDoc(c: Ctx): Promise<void> {
-  const { config, tracker, store } = c.d;
+  const { config, tracker, store, workspace } = c.d;
+  const gitHead = await workspace.head(c.at());
+  const headSha = gitHead.ok ? gitHead.sha : null;
   let doc: S.ResultDocState | null = c.run.dev.resultDoc ?? null;
   const saveDoc = async (next: S.ResultDocState) => {
     doc = next;
     await c.save({ dev: { resultDoc: next } });
   };
-  if (doc === null) {
+  const needsGenerate =
+    doc === null ||
+    doc.stale === true ||
+    (headSha !== null && doc.headSha != null && doc.headSha !== headSha);
+  if (needsGenerate) {
     const content = await generateResultDoc(c);
-    const title = `${c.run.key} 结果文档：${c.issue.title}`;
-    await saveDoc({ title, content, docId: null, docLinked: false });
+    if (doc !== null && doc.docId !== null && content.trim() === doc.content.trim()) {
+      await saveDoc({ ...doc, headSha, stale: false });
+    } else if (doc !== null && doc.docId !== null && tracker.updateDocument) {
+      await saveDoc({
+        ...doc,
+        content,
+        version: (doc.version ?? 1) + 1,
+        headSha,
+        stale: false,
+        pendingUpdate: true,
+        previousDocId: null,
+      });
+    } else {
+      const version = doc?.docId != null ? (doc.version ?? 1) + 1 : (doc?.version ?? 1);
+      const title = resultDocTitle(c.run.key, c.issue.title, version);
+      await saveDoc({
+        title,
+        content,
+        docId: null,
+        docLinked: false,
+        version,
+        headSha,
+        stale: false,
+        pendingUpdate: false,
+        previousDocId: doc?.docId ?? null,
+      });
+    }
   }
   const current = c.h.need(doc ?? undefined);
-  if (current.docId === null) {
+  if (current.docId !== null && current.pendingUpdate === true) {
+    if (!tracker.updateDocument) {
+      const version = (current.version ?? 1) + 1;
+      await saveDoc({
+        ...current,
+        title: resultDocTitle(c.run.key, c.issue.title, version),
+        docId: null,
+        docLinked: false,
+        version,
+        pendingUpdate: false,
+        previousDocId: current.docId,
+      });
+    } else {
+      try {
+        await tracker.updateDocument(current.docId, current.title, current.content);
+        await saveDoc({ ...current, pendingUpdate: false });
+        c.event("result_doc_updated", { docId: current.docId, version: current.version });
+      } catch (err) {
+        if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+        throw new F.Blocked(
+          `发布结果文档失败（更新文档出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+        );
+      }
+    }
+  }
+  const afterUpdate = c.h.need(doc ?? undefined);
+  if (afterUpdate.docId === null) {
     try {
       const docs = await tracker.listDocuments();
       const folder = docs.find((d) => d.parentId === null && d.title === "结果文档");
       const parentId = folder?.id ?? null;
       let foundId: number | undefined;
-      const candidates = docs.filter((d) => d.parentId === parentId && d.title === current.title);
+      let version = afterUpdate.version ?? 1;
+      let title = afterUpdate.title;
+      const candidates = docs.filter((d) => d.parentId === parentId && d.title === title);
       for (const d of candidates) {
-        if ((await tracker.getDocumentContent(d.id)).trim() === current.content.trim()) {
+        if ((await tracker.getDocumentContent(d.id)).trim() === afterUpdate.content.trim()) {
           foundId = d.id;
           break;
         }
       }
+      if (foundId === undefined && candidates.length > 0) {
+        const usedTitles = new Set(docs.filter((d) => d.parentId === parentId).map((d) => d.title));
+        while (usedTitles.has(title)) {
+          version += 1;
+          title = resultDocTitle(c.run.key, c.issue.title, version);
+        }
+      }
       const docId =
-        foundId ?? (await tracker.createDocument(parentId, current.title, current.content)).id;
-      await saveDoc({ ...current, docId });
+        foundId ?? (await tracker.createDocument(parentId, title, afterUpdate.content)).id;
+      await saveDoc({ ...afterUpdate, title, version, docId });
       c.event(foundId !== undefined ? "result_doc_reused" : "result_doc_created", { docId });
     } catch (err) {
       if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
@@ -1537,6 +1615,22 @@ async function resultDoc(c: Ctx): Promise<void> {
       );
     }
   }
+  const linked = c.h.need(doc ?? undefined);
+  if (linked.previousDocId != null && linked.previousDocId !== docId) {
+    if (tracker.unlinkDocument) {
+      try {
+        await tracker.unlinkDocument(c.issue, linked.previousDocId);
+        c.event("result_doc_unlinked", { docId: linked.previousDocId });
+      } catch (err) {
+        if (err instanceof F.NetworkWait || err instanceof F.Blocked) throw err;
+        throw new F.Blocked(
+          `发布结果文档失败（取消关联旧文档出错）：${F.tail(err instanceof Error ? err.message : String(err))}`,
+        );
+      }
+    }
+    await saveDoc({ ...linked, previousDocId: null });
+  }
+  const finalDoc = c.h.need(doc ?? undefined);
   if (config.docsBase?.startsWith("https://")) {
     const graph = store.loadGraph(c.run.key);
     const node =
@@ -1544,7 +1638,10 @@ async function resultDoc(c: Ctx): Promise<void> {
       graph?.nodes.filter((n) => n.status === "passed").at(-1);
     const ref = `${config.docsBase}/${docId}`;
     if (graph && node && !node.artifacts.some((a) => a.kind === "document" && a.ref === ref)) {
-      const artifacts = [...node.artifacts, { kind: "document" as const, label: saved.title, ref }];
+      const artifacts = [
+        ...node.artifacts,
+        { kind: "document" as const, label: finalDoc.title, ref },
+      ];
       store.saveGraph(patchNode(c.h, graph, node.id, { artifacts }, undefined));
     }
   }
@@ -1815,7 +1912,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
               bodyHash: hash,
               bodyChanged: true,
               activeNodeId: null,
-              resultDoc: null,
+              resultDoc: cur.dev.resultDoc ? { ...cur.dev.resultDoc, stale: true } : null,
             },
           },
           ...(same ? {} : { book: C.CriteriaBook.fromSpecs(pre.specs) }),
@@ -1826,7 +1923,7 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
         ...cur.dev,
         bodyHash: hash,
         bodyChanged: true,
-        resultDoc: null,
+        resultDoc: cur.dev.resultDoc ? { ...cur.dev.resultDoc, stale: true } : null,
       };
       if (same) return { run: { ...cur, dev: noted } };
       const f = cur.resumeFrom;
@@ -2130,7 +2227,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     });
   const spec = run.dev.fullFlowDocs.length ? (await docTexts(c, ["Spec"]))?.spec : undefined;
   const artifactDocs = artifactDocsOf(run);
-  const resultDoc = run.dev.resultDoc?.content;
+  const resultDoc = run.dev.resultDoc?.stale ? undefined : run.dev.resultDoc?.content;
   const context = {
     kind: "ticket" as const,
     issue,

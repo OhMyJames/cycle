@@ -75,6 +75,11 @@ const ResultDocStateSchema = z
     content: str,
     docId: z.number().int().nullable().default(null),
     docLinked: z.boolean().default(false),
+    version: z.number().int().min(1).default(1),
+    headSha: str.nullable().optional(),
+    stale: z.boolean().optional(),
+    pendingUpdate: z.boolean().optional(),
+    previousDocId: z.number().int().nullable().optional(),
   })
   .nullable();
 export type ResultDocState = NonNullable<z.infer<typeof ResultDocStateSchema>>;

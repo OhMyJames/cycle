@@ -299,8 +299,17 @@ describe("loop/ methods answer in their schemas", () => {
     );
     expect(docDetail.sessions).toEqual([
       { kind: "qa", id: "s-qa" },
-      { kind: "result_doc", id: "s-doc" },
+      { kind: "qa", id: "s-doc" },
     ]);
+    const docNotices = LoopNoticesListResultSchema.parse(
+      (await call("loop/notices/list", { project: "CYC" })).result,
+    );
+    expect(
+      docNotices.notices.find((n) => n.key === "CYC-2" && n.kind === "blocked")?.session,
+    ).toEqual({
+      kind: "qa",
+      id: "s-doc",
+    });
     await store.save(
       run("CYC-2", {
         phase: "qa",

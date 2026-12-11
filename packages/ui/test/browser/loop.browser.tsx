@@ -2127,67 +2127,6 @@ test("an In Progress ticket drawer shows run progress, translated stage, heartbe
   expect(sent.includes("Ticket 900")).toBe(false);
 });
 
-test("result_doc phase marks QA done, activates Result doc step, and opens Result doc session", async () => {
-  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
-  const mine: LoopTicket = {
-    ...ticket(901, "In Progress"),
-    phase: { name: "result_doc", since: ago(2) },
-  };
-  const user = userEvent.setup();
-  const fake = fakeBridge({
-    connected: true,
-    loopProjects: { kind: "ok", projects: [cycle] },
-    workspaceRepos: { "/work": cycle.repo.displayName },
-    loopBoards: { CYC: withTickets({ "In Progress": [mine] }) },
-    loopTickets: { "CYC-901": detailOf(mine, { chat: "watch" }) },
-    loopRunDetails: {
-      "CYC-901": {
-        kind: "ok",
-        run: {
-          key: "CYC-901",
-          title: "Ticket 901",
-          kind: "dev",
-          phase: "result_doc",
-          state: "active",
-          round: 1,
-          startedAt: ago(5),
-          updatedAt: ago(2),
-          blockedReason: null,
-          prUrl: null,
-          sessions: [
-            { kind: "dev", id: "sess-dev-901" },
-            { kind: "qa", id: "sess-qa-901" },
-            { kind: "result_doc", id: "sess-doc-901" },
-          ],
-          events: [],
-          heartbeat: null,
-        },
-      },
-    },
-  });
-  fake.bridge.sessions = async () => [
-    { ...summary("sess-doc-901"), title: "[CYC-901] Result Doc" },
-  ];
-  await renderApp(fake.bridge);
-  await user.click(await screen.findByRole("button", { name: "Kanban" }));
-  await user.click(await screen.findByRole("button", { name: "Ticket 901" }));
-  const drawer = await screen.findByRole("complementary", { name: "CYC-901" });
-
-  await within(drawer).findByText(/Result doc · 2 min/);
-  const steps = [...drawer.querySelectorAll('[data-slot="loop-run-step"]')];
-  const stepStates = steps.map((el) => [
-    el.querySelector('[data-slot="loop-run-step-label"]')?.textContent ?? "",
-    el.getAttribute("data-state") ?? "",
-  ]);
-  expect(stepStates).toContainEqual(["QA", "done"]);
-  expect(stepStates).toContainEqual(["Result doc", "active"]);
-
-  await user.click(within(drawer).getByRole("button", { name: "Result doc session" }));
-  await waitFor(() =>
-    expect(fake.named("openSession")[0]?.slice(1)).toEqual(["local", "sess-doc-901"]),
-  );
-});
-
 test("structured heartbeat JSON renders readable status without raw JSON, and person/idle waits over 15 min are not stale (CYC-600)", async () => {
   const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
   const qaTicket: LoopTicket = {
@@ -2480,7 +2419,6 @@ test("escalated In Review ticket shows review conclusion and marks In review as 
     Developing: "done",
     Verifying: "done",
     QA: "done",
-    "Result doc": "done",
     "Opening PR": "done",
     "Waiting on CI": "done",
     "In review": "attention",

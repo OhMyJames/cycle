@@ -80,7 +80,7 @@ export const LoopEventsListResultSchema = obj({
 export type LoopEventsListResult = z.infer<typeof LoopEventsListResultSchema>;
 
 export const LoopSessionKindSchema = zEnum(
-  "dev qa result_doc review research research_qa triage shape shape_qa",
+  "dev qa review research research_qa triage shape shape_qa",
 );
 export type LoopSessionKind = z.infer<typeof LoopSessionKindSchema>;
 export const LoopSessionRefSchema = obj({ kind: LoopSessionKindSchema, id: S1 });

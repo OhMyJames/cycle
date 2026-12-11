@@ -104,11 +104,11 @@ const NOTICE_KINDS = new Set(
   "permission blocked review stuck intent_stuck supervisor operator".split(" "),
 );
 const SESSION_KINDS = new Set(
-  "dev qa result_doc review research research_qa triage shape shape_qa".split(" "),
+  "dev qa review research research_qa triage shape shape_qa".split(" "),
 );
 const PHASE_SESSION: Record<string, P.LoopSessionKind> = {
   qa: "qa",
-  result_doc: "result_doc",
+  result_doc: "qa",
   review: "review",
   research_qa: "research_qa",
   research: "research",
@@ -290,7 +290,7 @@ const sessionsOf = (r: S.RunRecord): P.LoopSessionRef[] => {
       ? [
           ["dev", r.devSessionId],
           ["qa", r.qaSessionId],
-          ["result_doc", r.dev.resultDocSessionId ?? null],
+          ["qa", r.dev.resultDocSessionId ?? null],
           ["review", r.dev.reviewSessionId],
         ]
       : [
@@ -300,6 +300,8 @@ const sessionsOf = (r: S.RunRecord): P.LoopSessionRef[] => {
   return pairs.flatMap(([kind, id]) => (id === null ? [] : [{ kind, id }]));
 };
 const sessionOfPhase = (r: S.RunRecord, phase: string | null): P.LoopSessionRef | null => {
+  if (phase === "result_doc" && r.kind === "dev" && r.dev.resultDocSessionId)
+    return { kind: "qa", id: r.dev.resultDocSessionId };
   const all = sessionsOf(r);
   const kind = phase === null ? null : (PHASE_SESSION[phase] ?? "dev");
   return (kind === null ? null : all.find((s) => s.kind === kind)) ?? all[0] ?? null;
@@ -488,7 +490,7 @@ const buildRunTimelineEntry = (
     steps.push({
       id: `session:${ref.kind}:${ref.id}`,
       label: ref.kind,
-      role: ref.kind === "result_doc" ? "qa" : ref.kind,
+      role: ref.kind,
       status,
       sessionId: ref.id,
       ...blank,

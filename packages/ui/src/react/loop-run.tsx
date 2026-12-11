@@ -29,7 +29,6 @@ const KNOWN_WAITING_ON = new Set([
 const KNOWN_SESSION_KINDS = new Set([
   "dev",
   "qa",
-  "result_doc",
   "review",
   "research",
   "research_qa",
@@ -44,7 +43,6 @@ export const PHASE_WORD: Record<string, string> = {
   dev: "develop",
   verify: "verify",
   qa: "qa",
-  result_doc: "resultDoc",
   delivering: "delivering",
   ci: "ci",
   review: "review",
@@ -73,7 +71,6 @@ const DEV_STEPS: readonly StepDef[] = [
   { id: "dev", phases: ["claimed", "graph_plan", "dev"], labelKey: "loop.stage.develop" },
   { id: "verify", phases: ["verify"], labelKey: "loop.stage.verify" },
   { id: "qa", phases: ["qa"], labelKey: "loop.stage.qa" },
-  { id: "result_doc", phases: ["result_doc"], labelKey: "loop.stage.resultDoc" },
   { id: "delivering", phases: ["delivering"], labelKey: "loop.stage.delivering" },
   { id: "ci", phases: ["ci"], labelKey: "loop.stage.ci" },
   { id: "review", phases: ["review"], labelKey: "loop.stage.review" },
@@ -99,11 +96,9 @@ const inferredStepIndex = (run: LoopRunDetail, steps: readonly StepDef[]): numbe
         ? "review"
         : run.prUrl !== null
           ? "ci"
-          : kinds.has("result_doc")
-            ? "result_doc"
-            : kinds.has("qa")
-              ? "qa"
-              : "dev";
+          : kinds.has("qa")
+            ? "qa"
+            : "dev";
   return Math.max(
     steps.findIndex((s) => s.id === target),
     0,

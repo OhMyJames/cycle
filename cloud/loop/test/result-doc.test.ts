@@ -745,7 +745,7 @@ describe("dev flow result_doc phase", () => {
     expect(s.tracker.written).toHaveLength(1);
     expect(s.tracker.docLinks).toEqual([`CYC-1:${written.id}`]);
     expect(s.sessions.prompts.filter((p) => p.role === "qa")).toHaveLength(2);
-    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(2);
+    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(1);
   });
 
   test("createDocument failure blocks with a Chinese reason, and resume reuses a matching document already on tracker", async () => {
@@ -885,6 +885,152 @@ describe("dev flow result_doc phase", () => {
     expect(resumed.status).toBe("blocked");
     const after = s.store.load("CYC-1");
     if (!after) throw new Error("expected run after resume");
-    expect(devOf(after).resultDoc).toBeNull();
+    expect(devOf(after).resultDoc?.stale).toBe(true);
+  });
+
+  test("second QA pass with different content after review rejection versions the title and unlinks the previous doc when tracker cannot update", async () => {
+    const v2Doc = FLOW_RESULT_DOC.replace(
+      "给 dev 流程补上了 QA 通过后的结果文档阶段，会自动产出五节结果文档并挂到工单上。",
+      "给 dev 流程补上了 QA 通过后的结果文档阶段，并按评审意见修复了边界问题。",
+    );
+    const v2Reply = `\`\`\`result-doc\n${v2Doc}\n\`\`\``;
+    const rejectReview = `${CHECKED}<review>${JSON.stringify({
+      decision: "reject",
+      summary: "Need one more fix",
+      reasons: ["Edge case missing"],
+      findings: [
+        {
+          severity: "major",
+          where: "cloud/loop/src/result-doc.ts",
+          problem: "Edge case missing",
+          fix: "Handle edge case",
+        },
+      ],
+    })}</review>`;
+    const unlinked: string[] = [];
+    const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "二轮评审更新结果文档" })], {
+      dev: [done(), done()],
+      qa: [done(PASS), done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY), done(v2Reply)],
+      review: [done(rejectReview), done(REVIEW_MERGE)],
+    });
+    s.tracker.unlinkDocument = async (i, docId) => {
+      unlinked.push(`${i.key}:${docId}`);
+      s.tracker.docLinks = s.tracker.docLinks.filter((l) => l !== `${i.key}:${docId}`);
+    };
+    const origRun = s.sessions.turn.bind(s.sessions);
+    let devTurns = 0;
+    s.sessions.turn = async (sid, prompt, ctx) => {
+      const res = await origRun(sid, prompt, ctx);
+      if (ctx.role === "dev") {
+        devTurns++;
+        s.world.headSha = devTurns === 1 ? "sha-round-1" : "sha-round-2";
+      }
+      return res;
+    };
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(2);
+    const [first, second] = s.tracker.written;
+    if (!first || !second) throw new Error("expected two written documents");
+    expect(first.title).toBe("CYC-1 结果文档：二轮评审更新结果文档");
+    expect(second.title).toBe("CYC-1 结果文档（v2）：二轮评审更新结果文档");
+    expect(second.content).toBe(v2Doc);
+    expect(unlinked).toEqual([`CYC-1:${first.id}`]);
+    expect(s.tracker.docLinks).toEqual([`CYC-1:${second.id}`]);
+    const run = s.store.load("CYC-1");
+    if (!run) throw new Error("expected run");
+    expect(devOf(run).resultDoc?.docId).toBe(second.id);
+    expect(devOf(run).resultDoc?.version).toBe(2);
+    expect(devOf(run).resultDoc?.content).toBe(v2Doc);
+  });
+
+  test("second QA pass with different content updates the first doc in place when tracker supports updateDocument", async () => {
+    const v2Doc = FLOW_RESULT_DOC.replace(
+      "给 dev 流程补上了 QA 通过后的结果文档阶段，会自动产出五节结果文档并挂到工单上。",
+      "给 dev 流程补上了 QA 通过后的结果文档阶段（第二轮更新）。",
+    );
+    const v2Reply = `\`\`\`result-doc\n${v2Doc}\n\`\`\``;
+    const rejectReview = `${CHECKED}<review>${JSON.stringify({
+      decision: "reject",
+      summary: "Need one more fix",
+      reasons: ["Edge case missing"],
+      findings: [
+        {
+          severity: "major",
+          where: "cloud/loop/src/result-doc.ts",
+          problem: "Edge case missing",
+          fix: "Handle edge case",
+        },
+      ],
+    })}</review>`;
+    const updates: { docId: number; title: string; content: string }[] = [];
+    const s = setupFlow([issue({ description: READY_WITH_HUMAN, title: "原地更新结果文档" })], {
+      dev: [done(), done()],
+      qa: [done(PASS), done(PASS)],
+      result_doc: [done(FLOW_RESULT_DOC_REPLY), done(v2Reply)],
+      review: [done(rejectReview), done(REVIEW_MERGE)],
+    });
+    s.tracker.updateDocument = async (docId, title, content) => {
+      updates.push({ docId, title, content });
+      const existing = s.tracker.written.find((w) => w.id === docId);
+      if (existing) {
+        existing.title = title;
+        existing.content = content;
+      }
+      s.tracker.docContent[docId] = content;
+    };
+    const origRun = s.sessions.turn.bind(s.sessions);
+    let devTurns = 0;
+    s.sessions.turn = async (sid, prompt, ctx) => {
+      const res = await origRun(sid, prompt, ctx);
+      if (ctx.role === "dev") {
+        devTurns++;
+        s.world.headSha = devTurns === 1 ? "sha-round-1" : "sha-round-2";
+      }
+      return res;
+    };
+
+    const res = await s.pipeline.step();
+    expect(res.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(1);
+    const only = s.tracker.written[0];
+    if (!only) throw new Error("expected single written document");
+    expect(updates).toEqual([{ docId: only.id, title: only.title, content: v2Doc }]);
+    expect(s.tracker.docLinks).toEqual([`CYC-1:${only.id}`]);
+    const run = s.store.load("CYC-1");
+    if (!run) throw new Error("expected run");
+    expect(devOf(run).resultDoc?.docId).toBe(only.id);
+    expect(devOf(run).resultDoc?.version).toBe(2);
+    expect(devOf(run).resultDoc?.content).toBe(v2Doc);
+  });
+
+  test("recovery from delivering failure on unchanged HEAD reuses published result doc without creating a duplicate", async () => {
+    const differentReply = `\`\`\`result-doc\n${FLOW_RESULT_DOC.replace("给 dev 流程补上了 QA 通过后的结果文档阶段，会自动产出五节结果文档并挂到工单上。", "另一份不同措辞的结果文档。")}\n\`\`\``;
+    const s = setupFlow(
+      [issue({ description: READY_WITH_HUMAN, title: "交付失败恢复不重复建文档" })],
+      {
+        dev: [done()],
+        qa: [done(PASS), done(PASS)],
+        result_doc: [done(FLOW_RESULT_DOC_REPLY), done(differentReply)],
+        review: [done(REVIEW_MERGE)],
+      },
+    );
+
+    s.world.fail.add("push");
+    const blocked = await s.pipeline.step();
+    expect(blocked.status).toBe("blocked");
+    expect(s.tracker.written).toHaveLength(1);
+    const firstId = s.tracker.written[0]?.id;
+
+    s.world.fail.delete("push");
+    if (s.tracker.issues[0]) s.tracker.issues[0].columnId = 22;
+
+    const resumed = await s.pipeline.step();
+    expect(resumed.status).toBe("delivered");
+    expect(s.tracker.written).toHaveLength(1);
+    expect(s.tracker.docLinks).toEqual([`CYC-1:${firstId}`]);
+    expect(s.sessions.prompts.filter((p) => p.role === "result_doc")).toHaveLength(1);
   });
 });
