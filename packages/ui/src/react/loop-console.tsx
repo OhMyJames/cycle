@@ -148,6 +148,7 @@ export function LoopConsole({
   onOpen,
   onBack,
   onChatStarted,
+  onOpenLoopSession,
 }: {
   projectKey: string;
   locationId?: string | undefined;
@@ -156,6 +157,7 @@ export function LoopConsole({
   onOpen: (identifier: string) => void;
   onBack: () => void;
   onChatStarted: () => void;
+  onOpenLoopSession?: ((sessionId: string, title?: string) => void) | undefined;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -166,6 +168,8 @@ export function LoopConsole({
     onBack,
     onChatStarted,
     locationId,
+    undefined,
+    onOpenLoopSession,
   );
   const noticesAnswer = useAppState((s) => s.loop.notices[projectKey]);
   const runs = useAppState((s) => s.loop.runs);
@@ -329,8 +333,13 @@ export function LoopConsole({
 
   const openNotice = (notice: LoopNotice) => {
     store.track("loop_notice_opened", { kind: notice.kind, from: "console" });
-    if (notice.session !== null && joinsSession(notice) && store.joinLoopSession(notice.session.id))
-      return;
+    if (notice.session !== null && joinsSession(notice)) {
+      if (store.joinLoopSession(notice.session.id)) return;
+      if (notice.kind === "permission" && onOpenLoopSession !== undefined) {
+        onOpenLoopSession(notice.session.id, notice.identifier ?? undefined);
+        return;
+      }
+    }
     if (notice.identifier !== null) openTicket(notice.identifier);
   };
 

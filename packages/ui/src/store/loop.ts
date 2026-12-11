@@ -22,6 +22,8 @@ import type {
   LoopNoticesAnswer,
   LoopOperatorAction,
   LoopOperatorUndoResult,
+  LoopPermissionAnswerResult,
+  LoopPermissionDecision,
   LoopProjectChatResult,
   LoopProjectInfo,
   LoopRetryIntentsResult,
@@ -29,6 +31,7 @@ import type {
   LoopRunsAnswer,
   LoopSaveTicketStepsInput,
   LoopSaveTicketStepsResult,
+  LoopSessionAnswer,
   LoopSetTicketAgentResult,
   LoopStats,
   LoopSurface,
@@ -587,4 +590,32 @@ export class LoopSlice {
       ? this.#kit.bridge.loopProjectChat(key, agent)
       : this.#kit.bridge.loopProjectChat(key)
     ).catch((): LoopProjectChatResult => offline);
+
+  readSession = (
+    key: string,
+    sessionId: string,
+    options?: { limit?: number },
+  ): Promise<LoopSessionAnswer> =>
+    (options !== undefined
+      ? this.#kit.bridge.loopSession(key, sessionId, options)
+      : this.#kit.bridge.loopSession(key, sessionId)
+    ).catch(
+      (e): LoopSessionAnswer => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported" : "unreachable",
+      }),
+    );
+
+  answerPermission = (
+    key: string,
+    sessionId: string,
+    requestId: string,
+    decision: LoopPermissionDecision,
+  ): Promise<LoopPermissionAnswerResult> =>
+    this.#kit.bridge.loopAnswerPermission(key, sessionId, requestId, decision).catch(
+      (e): LoopPermissionAnswerResult => ({
+        kind: "failed",
+        reason: isUnsupportedAppMethod(e) ? "unsupported" : "refused",
+      }),
+    );
 }

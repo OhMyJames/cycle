@@ -584,9 +584,11 @@ function TicketChat({
 function JoinSession({
   identifier,
   session,
+  onOpenLoopSession,
 }: {
   identifier: string;
   session?: { kind: string; id: string } | null | undefined;
+  onOpenLoopSession?: ((sessionId: string, title?: string) => void) | undefined;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -596,14 +598,21 @@ function JoinSession({
       <Button
         data-variant="solid"
         data-kind="loop-join"
-        onClick={() =>
-          setMissing(
-            !(
-              (session != null && store.joinLoopSession(session.id)) ||
-              store.joinLoopDevSession(identifier)
-            ),
-          )
-        }
+        onClick={() => {
+          if (
+            (session != null && store.joinLoopSession(session.id)) ||
+            store.joinLoopDevSession(identifier)
+          ) {
+            setMissing(false);
+            return;
+          }
+          if (session != null && onOpenLoopSession !== undefined) {
+            setMissing(false);
+            onOpenLoopSession(session.id, `[${identifier}] ${session.kind}`);
+            return;
+          }
+          setMissing(true);
+        }}
       >
         {t("loop.join")}
       </Button>
@@ -1348,6 +1357,7 @@ export function TicketDrawer({
   onClose,
   onChatStarted,
   onOpenTicketChat,
+  onOpenLoopSession,
   problem,
   version,
 }: {
@@ -1363,6 +1373,7 @@ export function TicketDrawer({
   onClose: () => void;
   onChatStarted: () => void;
   onOpenTicketChat?: OpenTicketChat | undefined;
+  onOpenLoopSession?: ((sessionId: string, title?: string) => void) | undefined;
   problem: ReactNode;
   version: number;
 }) {
@@ -1903,6 +1914,7 @@ export function TicketDrawer({
                   session={
                     ticket.attention?.kind === "blocked" ? ticket.attention.session : undefined
                   }
+                  onOpenLoopSession={onOpenLoopSession}
                 />
               ) : null}
               {ticket.chat === "new" ? (
@@ -2033,6 +2045,7 @@ export function TicketDrawer({
               awaitingReview={ticket.attention?.kind === "review"}
               hasGraph={effectiveGraph !== undefined}
               onChanged={() => setRetryCount((n) => n + 1)}
+              onOpenSession={onOpenLoopSession}
             />
           ) : null}
 
@@ -2043,6 +2056,7 @@ export function TicketDrawer({
               graph={effectiveGraph}
               onChanged={() => setRetryCount((n) => n + 1)}
               onJoin={onChatStarted}
+              onOpenSession={onOpenLoopSession}
             />
           ) : null}
 
@@ -2126,6 +2140,7 @@ export function useTicketDrawer(
   onChatStarted: () => void,
   locationId?: string | undefined,
   onOpenTicketChat?: OpenTicketChat | undefined,
+  onOpenLoopSession?: ((sessionId: string, title?: string) => void) | undefined,
 ) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -2246,6 +2261,7 @@ export function useTicketDrawer(
         busyAction={busyAction}
         onChatStarted={onChatStarted}
         onOpenTicketChat={onOpenTicketChat}
+        onOpenLoopSession={onOpenLoopSession}
         onClose={() => {
           setProblem(undefined);
           onBack();

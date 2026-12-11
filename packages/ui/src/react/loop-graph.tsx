@@ -364,12 +364,14 @@ export function ExecutionGraph({
   graph,
   onChanged,
   onJoin,
+  onOpenSession,
 }: {
   projectKey: string;
   identifier: string;
   graph: LoopGraph;
   onChanged: () => void;
   onJoin: () => void;
+  onOpenSession?: ((sessionId: string, title?: string) => void) | undefined;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -477,6 +479,9 @@ export function ExecutionGraph({
               if (store.joinLoopSession(n.sessionId)) {
                 setMissingSessionNodeId(undefined);
                 onJoin();
+              } else if (onOpenSession !== undefined) {
+                setMissingSessionNodeId(undefined);
+                onOpenSession(n.sessionId, n.title);
               } else setMissingSessionNodeId(n.id);
             }}
           />

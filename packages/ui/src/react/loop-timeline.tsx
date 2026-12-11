@@ -221,7 +221,7 @@ export function LoopTimeline({
   activeSessionId?: string | undefined;
   onOpenTicket: (identifier: string) => void;
   onOpenKanban: () => void;
-  onOpenSession: (projectKey: string, locationId: string, sessionId: string) => void;
+  onOpenSession: (projectKey: string, locationId: string | undefined, sessionId: string) => void;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -254,7 +254,6 @@ export function LoopTimeline({
 
   const openSession = (sessionId: string, entryKind: "run" | "plan", role: SessionOriginRole) => {
     const locationId = store.findLoopSessionLocation(sessionId);
-    if (locationId === undefined) return setMissingSession(true);
     setMissingSession(false);
     store.track("loop_timeline_session_opened", { entry_kind: entryKind, role });
     onOpenSession(projectKey, locationId, sessionId);

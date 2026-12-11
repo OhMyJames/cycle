@@ -43,7 +43,7 @@ import { StoredDocPage } from "./doc-view.tsx";
 import { I18nProvider, useI18n } from "./i18n.tsx";
 import { ErrorCircleIcon, SidebarIcon, TimelineIcon } from "./icons.tsx";
 import { LoopMain } from "./loop.tsx";
-import { type LoopProjectTab, matchLoopProject } from "./loop-nav.ts";
+import { type LoopProjectTab, matchLoopProject, viewProject } from "./loop-nav.ts";
 import {
   LoopBoardChatPanel,
   LoopSessionPanel,
@@ -277,7 +277,13 @@ function AppWindow() {
     { projectKey: string; sessionId: string } | undefined
   >(undefined);
   const [timelinePanel, setTimelinePanel] = useState<
-    { projectKey: string; locationId: string; sessionId: string } | undefined
+    | {
+        projectKey: string;
+        locationId?: string | undefined;
+        sessionId: string;
+        title?: string | undefined;
+      }
+    | undefined
   >(undefined);
   const [boardChatPanel, setBoardChatPanel] = useState<
     | {
@@ -303,6 +309,7 @@ function AppWindow() {
     );
   };
   const openProjectChat = (projectKey: string) => {
+    setTimelinePanel(undefined);
     const req = ++projectChatReq.current;
     store.track("panel_opened", { panel: "project_chat", via: "click" });
     setBoardChatPanel((prev) => ({
@@ -355,6 +362,7 @@ function AppWindow() {
     locationId: string,
     sessionId: string,
   ) => {
+    setTimelinePanel(undefined);
     setBoardChatPanel((prev) => ({
       projectKey,
       open: true,
@@ -757,8 +765,12 @@ function AppWindow() {
     loopView !== undefined &&
     ((loopView.at === "project" && loopView.tab === "kanban") ||
       (loopView.at === "ticket" && (loopView.over === undefined || loopView.over === "kanban")));
+  const loopProjectKey = loopView !== undefined ? viewProject(loopView) : undefined;
   const activeTimelinePanel =
-    onTimeline && timelinePanel !== undefined && timelinePanel.projectKey === loopView.projectKey
+    place.id === "loop" &&
+    loopProjectKey !== undefined &&
+    timelinePanel !== undefined &&
+    timelinePanel.projectKey === loopProjectKey
       ? timelinePanel
       : undefined;
   const activeBoardChat =
@@ -766,7 +778,7 @@ function AppWindow() {
       ? boardChatPanel
       : undefined;
   const timelinePanelSession =
-    activeTimelinePanel !== undefined
+    activeTimelinePanel !== undefined && activeTimelinePanel.locationId !== undefined
       ? sessionsByLocation[activeTimelinePanel.locationId]?.find(
           (s) => s.sessionId === activeTimelinePanel.sessionId,
         )
@@ -776,9 +788,11 @@ function AppWindow() {
       ? panelKey
       : onTimeline
         ? `timeline:${loopView.projectKey}`
-        : onBoard
-          ? `board:${loopView.projectKey}`
-          : undefined;
+        : activeTimelinePanel !== undefined && loopProjectKey !== undefined
+          ? `loop-session:${loopProjectKey}`
+          : onBoard
+            ? `board:${loopView.projectKey}`
+            : undefined;
 
   return (
     <div data-slot="app" ref={appRef}>
@@ -811,18 +825,21 @@ function AppWindow() {
               activeTimelinePanel !== undefined
                 ? {
                     label:
-                      timelinePanelSession !== undefined
+                      activeTimelinePanel.title ??
+                      (timelinePanelSession !== undefined
                         ? sessionTitle(timelinePanelSession)
-                        : t("loop.timeline.sessionPanel"),
+                        : t("loop.timeline.sessionPanel")),
                     content: (
                       <LoopSessionPanel
+                        projectKey={activeTimelinePanel.projectKey}
                         locationId={activeTimelinePanel.locationId}
                         sessionId={activeTimelinePanel.sessionId}
+                        title={activeTimelinePanel.title}
                         onClose={() => setTimelinePanel(undefined)}
                         onOpenFull={() => {
                           const { projectKey, sessionId } = activeTimelinePanel;
                           if (store.joinLoopSession(sessionId)) {
-                            setTimelineReturn({ projectKey, sessionId });
+                            if (onTimeline) setTimelineReturn({ projectKey, sessionId });
                             setTimelinePanel(undefined);
                           }
                         }}
@@ -1036,9 +1053,10 @@ function AppWindow() {
               onBack={places.loopBack}
               onClose={places.leaveLoop}
               activeTimelineSessionId={activeTimelinePanel?.sessionId}
-              onOpenTimelineSession={(projectKey, locationId, sessionId) =>
-                setTimelinePanel({ projectKey, locationId, sessionId })
-              }
+              onOpenTimelineSession={(projectKey, locationId, sessionId, title) => {
+                closeBoardChat();
+                setTimelinePanel({ projectKey, locationId, sessionId, title });
+              }}
               onCloseTimelineSession={() => setTimelinePanel(undefined)}
               projectChatOpen={
                 activeBoardChat !== undefined && activeBoardChat.active === "project"

@@ -377,6 +377,8 @@ export class AppStore extends StoreBase {
   openLoopProjectChat = this.#loop.openProjectChat;
   loadLoopNotices = this.#loop.loadNotices;
   dismissLoopNotices = this.#loop.dismissNotices;
+  readLoopSession = this.#loop.readSession;
+  answerLoopPermission = this.#loop.answerPermission;
   loadLoopStats = this.#loop.loadStats;
   takeLoopRequest = this.#loop.takeRequest;
 
