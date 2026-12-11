@@ -5,6 +5,7 @@ export {
   type ProjectApi,
   type ProjectScope,
 } from "./api.ts";
+export { loadTicketArtifactDocs } from "./artifact-docs.ts";
 export { type ProjectUnit, type SetUpOptions, setUpProject } from "./assemble.ts";
 export {
   type CloudProject,

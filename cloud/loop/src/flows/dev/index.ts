@@ -725,7 +725,7 @@ async function readOnlyNode(c: Ctx, startGraph: TaskGraph, startNode: TaskNode) 
   const prompt =
     node.lastError !== null
       ? P.nodeResearchFixBrief(node, node.rounds, node.lastError)
-      : P.nodeResearchBrief(c.issue, node, { readRoots });
+      : P.nodeResearchBrief(c.issue, node, { readRoots }, artifactDocsOf(c.run));
   const tamperedMsg = `调研节点 \`${node.id}\` 的会话修改了工作区（提交或文件状态变了），自动化不信任这次调研结果。`;
   const meta = { nodeId: node.id, nodeRound: node.rounds };
   const res = await runReadOnlyTurn(c.h, {
@@ -1594,6 +1594,14 @@ export const devFlow = (host: F.FlowHost): F.Flow => {
     async beforePhase({ run, issue, save, rebase }) {
       const c = makeCtx(host, asDev(run), issue, emptyBook, save);
       if (c.run.dev.fullFlowDocs.length) await checkDocs(c, rebase);
+      else if (c.run.dev.artifactDocs?.length) {
+        const updated = await TK.checkArtifactDocUpdates(host, c.issue.key, c.run.dev.artifactDocs);
+        if (updated) {
+          await c.save({ dev: { artifactDocs: updated.nextDocs } }, (tx) => {
+            tx.event(c.run.key, ARTIFACT_DOCS_UPDATED_EVENT, updated.eventData);
+          });
+        }
+      }
       return c.run.dev.prUrl !== null ? guardPr(c) : undefined;
     },
     async putBack(run) {

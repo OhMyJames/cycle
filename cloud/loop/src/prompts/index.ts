@@ -293,8 +293,14 @@ export const reviewContextBrief = (
 export const RESEARCH_OUTPUT = (maxFollowups: number) =>
   `End your last reply with these blocks, and nothing after them. The loop reads only your last reply, and publishes what is in the blocks: the report as a document, the summary into the work item's 「结论」 section, each follow-up as a new work item in Backlog for a person to approve.\n<summary>\nOne paragraph for a person: the answer, in at most ${O.MAX_SUMMARY} characters.\n</summary>\n<report>\nThe full report in Markdown, one section per question headed 「## 问题 N」 (N as numbered above), each answer with its evidence.\n</report>\n<followup type="Feature" title="...">\nThe follow-up work item's description, in Markdown.\n</followup>\nWrite zero to ${maxFollowups} <followup> blocks, each once; type is "Feature" or "Bug". Write each follow-up in Chinese, like the work items of this project: the title says the action and what it acts on (「Loop 清理已取消工单留下的 worktree」), with no type prefix and no work item number, and the description opens with two or three sentences for a person (what, why, what done looks like) before its sections. The report must be at most ${O.MAX_REPORT} characters, each follow-up at most ${O.MAX_FOLLOWUP_BODY}.`;
 type ResearchBounds = { readRoots: string[]; maxFollowups: number; maxCriteria: number };
-export const researchBrief = (inst: string, i: Issue, qs: string[], b: ResearchBounds) =>
-  `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\nYou may read the current directory (a git worktree of the base branch, made for this work item) and these directories:\n${bullets(b.readRoots, "")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n\nThe questions to answer:\n${numbered(qs)}\n\n${followupDraftRules(b.maxCriteria, "research")}\n- The title is an action and its object (as in "Loop: record a person's answer that arrives after its turn ended").\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
+export const researchBrief = (
+  inst: string,
+  i: Issue,
+  qs: string[],
+  b: ResearchBounds,
+  artifactDocs?: readonly PromptArtifactDoc[],
+) =>
+  `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\nYou may read the current directory (a git worktree of the base branch, made for this work item) and these directories:\n${bullets(b.readRoots, "")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nThe questions to answer:\n${numbered(qs)}\n\n${followupDraftRules(b.maxCriteria, "research")}\n- The title is an action and its object (as in "Loop: record a person's answer that arrives after its turn ended").\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
 export const researchFixBrief = (round: number, findings: string, maxFollowups: number) =>
   `Your reply did not pass the checks (fix round ${round}). Fix what is listed. Stay read-only.\n\n${findings}\n\nGive the complete blocks again, not only what changed: the loop reads only your last reply.\n\n${RESEARCH_OUTPUT(maxFollowups)}`;
 export const researchContinueBrief = (i: Issue, byPerson: boolean, maxFollowups: number) =>
@@ -305,31 +311,42 @@ export const researchQaBrief = (
   qs: string[],
   out: O.ResearchOutput,
   roots: string[],
+  artifactDocs?: readonly PromptArtifactDoc[],
 ) => {
   const drafts = out.followups.length
     ? out.followups
         .map((f, idx) => `### Follow-up ${idx + 1}: ${f.type ?? "?"} — ${f.title}\n\n${f.body}`)
         .join("\n\n")
     : "(none)";
-  return `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\n${readOnlyBounds(roots)}\n\nThe work item:\n---\n${i.description}\n---\n\nThe questions:\n${numbered(qs)}\n\nThe summary:\n${out.summary ?? "(none)"}\n\nThe report:\n${out.report ?? "(none)"}\n\nThe follow-up drafts:\n${drafts}\n\n${verdictFooter("question, section or follow-up")}`;
+  return `${inst}\n\nYour work item: ${i.key}: ${i.title}.\n\n${readOnlyBounds(roots)}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nThe questions:\n${numbered(qs)}\n\nThe summary:\n${out.summary ?? "(none)"}\n\nThe report:\n${out.report ?? "(none)"}\n\nThe follow-up drafts:\n${drafts}\n\n${verdictFooter("question, section or follow-up")}`;
 };
 
 const NODE_OUTPUT = `End your last reply with these blocks, and nothing after them. The loop reads only your last reply and keeps what is in the blocks on the execution graph node; the Dev nodes that depend on this one are given the report.\n<summary>\nOne paragraph: the answer, in at most ${O.MAX_SUMMARY} characters.\n</summary>\n<report>\nThe full report in Markdown, with the answer under the heading 「## 问题 1」, and its evidence.\n</report>\nDo not write <followup> blocks: nothing is drafted from a research node of a graph.`;
 const EVIDENCE_RULES =
   "- Back every conclusion with evidence: a file path and line number, or a command and what it printed.\n- What needs a person, needs the network, or was refused, write as 「未验证」 with the reason. Do not guess.\n- Never quote a secret. Name an environment variable or a key by its name alone";
 type ResearchNodeRef = { id: string; title: string; goal: string; filesHint: string[] };
-export const nodeResearchBrief = (i: Issue, n: ResearchNodeRef, b: { readRoots: string[] }) => {
+export const nodeResearchBrief = (
+  i: Issue,
+  n: ResearchNodeRef,
+  b: { readRoots: string[] },
+  artifactDocs?: readonly PromptArtifactDoc[],
+) => {
   const hints = n.filesHint.length
     ? `\nWhere to look first:\n${n.filesHint.map((f) => `- \`${f}\``).join("\n")}\n`
     : "";
-  return `You are the researcher executing read-only Task Node \`${n.id}\` (${n.title}) for Level-1 work item ${i.key}: ${i.title}.\n\n${RO_GUARD}\n\nWork in the current directory: it is the shared git worktree for ${i.key}. You may also read these directories:\n${bullets(b.readRoots, "- (none)")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n\nYour node's goal, the question to answer:\n${n.goal}\n${hints}\nHow to work:\n${EVIDENCE_RULES}.\n\n${NODE_OUTPUT}`;
+  return `You are the researcher executing read-only Task Node \`${n.id}\` (${n.title}) for Level-1 work item ${i.key}: ${i.title}.\n\n${RO_GUARD}\n\nWork in the current directory: it is the shared git worktree for ${i.key}. You may also read these directories:\n${bullets(b.readRoots, "- (none)")}\n${READ_ONLY_COMMANDS}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nYour node's goal, the question to answer:\n${n.goal}\n${hints}\nHow to work:\n${EVIDENCE_RULES}.\n\n${NODE_OUTPUT}`;
 };
 export const nodeResearchFixBrief = (n: { id: string; title: string }, r: number, f: string) =>
   `Your reply for node \`${n.id}\` (${n.title}) did not pass the checks (fix round ${r}). Fix what is listed. Stay read-only.\n\n${f}\n\nGive the complete blocks again, not only what changed: the loop reads only your last reply.\n\n${NODE_OUTPUT}`;
 export const researchReworkNote = (report: string, findings: string) =>
   `An earlier report on this work item was sent back by independent review. You are a new session: you did not write it. Here it is:\n---\n${report || "(none)"}\n---\n\nWhat was found:\n${findings}\n\nAnswer the questions again and fix what was found; do not repeat the same faults. Give the complete blocks.`;
-export const designBrief = (i: Issue, qs: string[], b: ResearchBounds) =>
-  `You are the designer for work item ${i.key}: ${i.title}.\n\n${readOnlyBounds(b.readRoots)}\n\nThe work item:\n---\n${i.description}\n---\n\nThe questions to answer:\n${numbered(qs)}\n\nHow to work:\n- Stay within the work item's 「背景与约束」; read the code and documents the design touches before you compare.\n${EVIDENCE_RULES}, never as \`NAME=value\`.\n\nThe report must hold, besides one section per question (「## 问题 N」, each answered one by one):\n- 「## 备选方案对比」: at least two real alternatives, each with what it is, what it costs and what it risks, compared on the work item's constraints.\n- 「## 推荐」: which alternative to take, and why; what you would not do.\nThe design is a recommendation for a person to read: do not change anything yourself.\n\n${followupDraftRules(b.maxCriteria, "design")}\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
+export const designBrief = (
+  i: Issue,
+  qs: string[],
+  b: ResearchBounds,
+  artifactDocs?: readonly PromptArtifactDoc[],
+) =>
+  `You are the designer for work item ${i.key}: ${i.title}.\n\n${readOnlyBounds(b.readRoots)}\n\nThe work item:\n---\n${i.description}\n---\n${artifactDocsSection(artifactDocs)}\nThe questions to answer:\n${numbered(qs)}\n\nHow to work:\n- Stay within the work item's 「背景与约束」; read the code and documents the design touches before you compare.\n${EVIDENCE_RULES}, never as \`NAME=value\`.\n\nThe report must hold, besides one section per question (「## 问题 N」, each answered one by one):\n- 「## 备选方案对比」: at least two real alternatives, each with what it is, what it costs and what it risks, compared on the work item's constraints.\n- 「## 推荐」: which alternative to take, and why; what you would not do.\nThe design is a recommendation for a person to read: do not change anything yourself.\n\n${followupDraftRules(b.maxCriteria, "design")}\n\n${RESEARCH_OUTPUT(b.maxFollowups)}`;
 
 export type CandidateSummary = {
   key: string;

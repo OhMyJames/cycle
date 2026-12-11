@@ -10,9 +10,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ApiTracker, type ConfigFile, type ProjectUnit, SqliteStore } from "@cycle/loop";
+import {
+  type ApiTracker,
+  type ConfigFile,
+  loadTicketArtifactDocs,
+  type ProjectUnit,
+  SqliteStore,
+  type TicketDocumentsPort,
+} from "@cycle/loop";
 import * as LoopProtocol from "@cycle/protocol/loop";
 import { loadConfig } from "../src/config.ts";
+import { buildDocumentObjectKey, MemoryObjectStore } from "../src/documents-objects.ts";
+import type { DocumentScope } from "../src/documents-scope.ts";
 import { generateSigningKey } from "../src/keys.ts";
 import {
   createLoopControlPlane,
@@ -1313,6 +1322,240 @@ describe("review fixes (CYC-610)", () => {
         actor: "Alice Chen (alice@example.com)",
         actorKind: "desktop",
       });
+    }
+  });
+
+  test("in-process ticketDocuments.readTicketDocumentContent reads pinned version and surfaces errors for loadTicketArtifactDocs", async () => {
+    const dataDir = makeTempDir();
+    const gwStore = new SqliteGatewayStore(":memory:");
+    const objects = new MemoryObjectStore();
+    const projectKey = "team.DOC";
+    const ticketKey = "team.DOC-1";
+    const adminScope: DocumentScope = {
+      kind: "project",
+      userId: "u-admin",
+      admin: true,
+      projectKeys: new Set(),
+    };
+    const user = gwStore.upsertIdentityUser({
+      provider: "authentik",
+      subject: "sub-doc-admin",
+      email: "admin@example.com",
+      name: "Admin",
+      adminEmails: ["admin@example.com"],
+    });
+    gwStore.createProject({
+      key: projectKey,
+      name: "Doc",
+      planUrl: "https://plan.test/api/mcp",
+      planKey: "k",
+      repo: {
+        forge: "github",
+        url: "https://github.com/acme/doc",
+        defaultBranch: "main",
+        token: null,
+      },
+      settings: {},
+    });
+
+    let capturedPort: TicketDocumentsPort | undefined;
+    const loop = await createLoopControlPlane({
+      dataDir,
+      store: gwStore,
+      documentsObjectStore: objects,
+      startWorkers: false,
+      setUpProject: async (file, opts) => {
+        capturedPort = opts.ticketDocuments;
+        if (!opts.sharedDb || !opts.loopDir) throw new Error("expected sharedDb and loopDir");
+        const { tracker } = makeFakeTracker(file.projectKey);
+        return makeTestUnit(file, opts.sharedDb, opts.loopDir, tracker).unit;
+      },
+    });
+
+    try {
+      await loop.settled();
+      expect(capturedPort).toBeDefined();
+      const port = capturedPort as TicketDocumentsPort;
+
+      const v1Text = "# Pinned Intent v1\n";
+      const v2Text = "# Newer Intent v2\n";
+      const v1Bytes = new TextEncoder().encode(v1Text);
+      const v2Bytes = new TextEncoder().encode(v2Text);
+      const created = gwStore.createDocument(adminScope, {
+        projectKey,
+        path: "docs/intent.md",
+        contentType: "text/markdown; charset=utf-8",
+        size: v1Bytes.byteLength,
+        sha256: sha256Hex(v1Text),
+        createdBy: user.id,
+        via: "web",
+        sessionId: null,
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+      const docId = created.document.id;
+      await objects.put(buildDocumentObjectKey(projectKey, docId, 1), v1Bytes, {
+        contentType: "text/markdown; charset=utf-8",
+      });
+      expect(
+        gwStore.attachDocumentToTicket(adminScope, projectKey, ticketKey, docId, user.id).ok,
+      ).toBe(true);
+      expect(
+        gwStore.pinTicketDocuments(
+          adminScope,
+          projectKey,
+          ticketKey,
+          [{ documentId: docId, version: 1 }],
+          user.id,
+        ).ok,
+      ).toBe(true);
+
+      // Publish v2 after pinning: pinned content must remain v1 and updatedAfterPin must be true
+      const v2 = gwStore.appendDocumentVersion(adminScope, {
+        documentId: docId,
+        baseVersion: 1,
+        contentType: "text/markdown; charset=utf-8",
+        size: v2Bytes.byteLength,
+        sha256: sha256Hex(v2Text),
+        createdBy: user.id,
+        via: "web",
+        sessionId: null,
+      });
+      expect(v2.ok).toBe(true);
+      await objects.put(buildDocumentObjectKey(projectKey, docId, 2), v2Bytes, {
+        contentType: "text/markdown; charset=utf-8",
+      });
+
+      const res = await port.readTicketDocumentContent(projectKey, ticketKey, docId, 1);
+      expect(res.encoding).toBe("utf8");
+      expect(res.content).toBe("# Pinned Intent v1\n");
+      expect(res.version.version).toBe(1);
+      expect(res.pin.pinnedVersion).toBe(1);
+      expect(res.pin.latestVersion).toBe(2);
+      expect(res.pin.updatedAfterPin).toBe(true);
+
+      const loaded = await loadTicketArtifactDocs(port, projectKey, ticketKey);
+      expect(loaded.ok).toBe(true);
+      if (loaded.ok) {
+        expect(loaded.docs).toHaveLength(1);
+        expect(loaded.docs[0]?.version).toBe(1);
+        expect(loaded.docs[0]?.content).toBe("# Pinned Intent v1\n");
+        expect(loaded.updatedAfterPin).toHaveLength(1);
+        expect(loaded.note).toContain("文档有更新但未采用");
+      }
+
+      // Wrong version rejected
+      await expect(port.readTicketDocumentContent(projectKey, ticketKey, docId, 2)).rejects.toThrow(
+        "pinned version 2 not found",
+      );
+      await expect(port.readTicketDocumentContent(projectKey, ticketKey, docId, 0)).rejects.toThrow(
+        "version must be a positive integer",
+      );
+
+      // Unpinned document rejected
+      const unpinnedText = "# Unpinned\n";
+      const unpinnedBytes = new TextEncoder().encode(unpinnedText);
+      const unpinned = gwStore.createDocument(adminScope, {
+        projectKey,
+        path: "docs/unpinned.md",
+        contentType: "text/markdown; charset=utf-8",
+        size: unpinnedBytes.byteLength,
+        sha256: sha256Hex(unpinnedText),
+        createdBy: user.id,
+        via: "web",
+        sessionId: null,
+      });
+      expect(unpinned.ok).toBe(true);
+      if (!unpinned.ok) return;
+      await objects.put(buildDocumentObjectKey(projectKey, unpinned.document.id, 1), unpinnedBytes);
+      expect(
+        gwStore.attachDocumentToTicket(
+          adminScope,
+          projectKey,
+          ticketKey,
+          unpinned.document.id,
+          user.id,
+        ).ok,
+      ).toBe(true);
+      await expect(
+        port.readTicketDocumentContent(projectKey, ticketKey, unpinned.document.id),
+      ).rejects.toThrow(`pinned document ${unpinned.document.id} not found`);
+
+      // Missing blob in object store raises an error that loadTicketArtifactDocs turns into a block
+      const missingTicketKey = "team.DOC-2";
+      const missingDoc = gwStore.createDocument(adminScope, {
+        projectKey,
+        path: "docs/missing-blob.md",
+        contentType: "text/markdown; charset=utf-8",
+        size: 10,
+        sha256: sha256Hex("0123456789"),
+        createdBy: user.id,
+        via: "web",
+        sessionId: null,
+      });
+      expect(missingDoc.ok).toBe(true);
+      if (!missingDoc.ok) return;
+      expect(
+        gwStore.attachDocumentToTicket(
+          adminScope,
+          projectKey,
+          missingTicketKey,
+          missingDoc.document.id,
+          user.id,
+        ).ok,
+      ).toBe(true);
+      expect(
+        gwStore.pinTicketDocuments(
+          adminScope,
+          projectKey,
+          missingTicketKey,
+          [{ documentId: missingDoc.document.id, version: 1 }],
+          user.id,
+        ).ok,
+      ).toBe(true);
+
+      await expect(
+        port.readTicketDocumentContent(projectKey, missingTicketKey, missingDoc.document.id, 1),
+      ).rejects.toThrow("document content missing from object store");
+      const missingLoad = await loadTicketArtifactDocs(port, projectKey, missingTicketKey);
+      expect(missingLoad.ok).toBe(false);
+      if (!missingLoad.ok) {
+        expect(missingLoad.reason).toContain("docs/missing-blob.md");
+        expect(missingLoad.reason).toContain("不存在");
+      }
+
+      // Unconfigured object store raises an error that loadTicketArtifactDocs turns into a block
+      let noObjPort: TicketDocumentsPort | undefined;
+      const loopNoObj = await createLoopControlPlane({
+        dataDir: makeTempDir(),
+        store: gwStore,
+        startWorkers: false,
+        setUpProject: async (file, opts) => {
+          noObjPort = opts.ticketDocuments;
+          if (!opts.sharedDb || !opts.loopDir) throw new Error("expected sharedDb and loopDir");
+          const { tracker } = makeFakeTracker(file.projectKey);
+          return makeTestUnit(file, opts.sharedDb, opts.loopDir, tracker).unit;
+        },
+      });
+      try {
+        await loopNoObj.settled();
+        expect(noObjPort).toBeDefined();
+        const unconfigured = noObjPort as TicketDocumentsPort;
+        await expect(
+          unconfigured.readTicketDocumentContent(projectKey, ticketKey, docId, 1),
+        ).rejects.toThrow("document object store is not configured");
+        const uncfgLoad = await loadTicketArtifactDocs(unconfigured, projectKey, ticketKey);
+        expect(uncfgLoad.ok).toBe(false);
+        if (!uncfgLoad.ok) {
+          expect(uncfgLoad.reason).toContain("docs/intent.md");
+          expect(uncfgLoad.reason).toContain("document object store is not configured");
+        }
+      } finally {
+        await loopNoObj.close();
+      }
+    } finally {
+      await loop.close();
+      gwStore.close();
     }
   });
 });

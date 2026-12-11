@@ -16,14 +16,25 @@ const PROFILES = {
   research: {
     name: "调研",
     session: "Research",
-    brief: (cfg: Config, i: Issue, qs: string[], b: Bounds) =>
-      P.researchBrief(cfg.roles.research.instructions, i, qs, b),
+    brief: (
+      cfg: Config,
+      i: Issue,
+      qs: string[],
+      b: Bounds,
+      artifactDocs?: readonly P.PromptArtifactDoc[],
+    ) => P.researchBrief(cfg.roles.research.instructions, i, qs, b, artifactDocs),
     extraChecks: () => [] as string[],
   },
   design: {
     name: "设计",
     session: "Design",
-    brief: (_cfg: Config, i: Issue, qs: string[], b: Bounds) => P.designBrief(i, qs, b),
+    brief: (
+      _cfg: Config,
+      i: Issue,
+      qs: string[],
+      b: Bounds,
+      artifactDocs?: readonly P.PromptArtifactDoc[],
+    ) => P.designBrief(i, qs, b, artifactDocs),
     extraChecks: PF.checkDesign,
   },
 } as const;
@@ -99,6 +110,21 @@ export class ResearchFlow implements F.Flow {
   stillMine = (run: RunRecord) => TK.ticketStillMine(this.#host, run);
   putBack = async (run: RunRecord) => run;
   recheck = () => undefined;
+  async beforePhase({
+    run,
+    issue,
+    save,
+  }: Parameters<NonNullable<F.Flow["beforePhase"]>>[0]): Promise<undefined> {
+    const state = researchOf(run);
+    if (!state.artifactDocs?.length) return undefined;
+    const updated = await TK.checkArtifactDocUpdates(this.#host, issue.key, state.artifactDocs);
+    if (updated) {
+      await save({ research: { ...state, artifactDocs: updated.nextDocs } }, (tx) => {
+        tx.event(run.key, ARTIFACT_DOCS_UPDATED_EVENT, updated.eventData);
+      });
+    }
+    return undefined;
+  }
   whenDone = async (): Promise<"remove"> => "remove";
   #redact = (said: string, label = "内容") =>
     D.redactSecrets(said, label, `${this.#p.name}会话和 QA 会话`);
@@ -223,11 +249,17 @@ export class ResearchFlow implements F.Flow {
     const rework = current.origin === "fix";
     const prev = graph.nodes.filter((n) => n.role === this.kind && n.report !== null).at(-1);
     const brief = () => {
-      const first = this.#p.brief(config, issue, state.questions, {
-        readRoots: bounds.readRoots,
-        maxFollowups: bounds.maxFollowups,
-        maxCriteria: config.maxCriteria,
-      });
+      const first = this.#p.brief(
+        config,
+        issue,
+        state.questions,
+        {
+          readRoots: bounds.readRoots,
+          maxFollowups: bounds.maxFollowups,
+          maxCriteria: config.maxCriteria,
+        },
+        state.artifactDocs,
+      );
       if (rework)
         return `${first}\n\n${P.researchReworkNote(prev?.report ?? "", run.findings ?? current.goal)}`;
       return run.findings === null
@@ -354,6 +386,7 @@ export class ResearchFlow implements F.Flow {
         state.questions,
         output,
         bounds.readRoots,
+        state.artifactDocs,
       );
     const done = {
       to: "research" as const,

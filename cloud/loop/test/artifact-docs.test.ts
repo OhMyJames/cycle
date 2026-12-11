@@ -13,11 +13,15 @@ import { SqliteStore } from "../src/db/store.ts";
 import { buildGraph, type TaskGraph, type TaskNode } from "../src/graph.ts";
 import type { TicketDocumentsPort } from "../src/ports/documents.ts";
 import {
+  designBrief,
   devBrief,
   handoffBrief,
   nodeDevBrief,
   nodeHandoffBrief,
+  nodeResearchBrief,
   qaBrief,
+  researchBrief,
+  researchQaBrief,
   reviewBrief,
   reviewContextBrief,
 } from "../src/prompts/index.ts";
@@ -294,12 +298,124 @@ test("document updated after pin keeps pinned version, does not block, and recor
     },
   ]);
   const events = await s.store.events();
-  const updatedEvent = events.find((e) => e.kind === ARTIFACT_DOCS_UPDATED_EVENT);
-  expect(updatedEvent).toBeDefined();
+  const updatedEvents = events.filter((e) => e.kind === ARTIFACT_DOCS_UPDATED_EVENT);
+  expect(updatedEvents).toHaveLength(1);
+  const updatedEvent = updatedEvents[0];
   expect(String(updatedEvent?.note ?? "")).toContain("文档有更新但未采用");
   expect(String(updatedEvent?.note ?? "")).toContain("docs/intent-board.md");
   expect(String(updatedEvent?.note ?? "")).toContain("v2");
   expect(String(updatedEvent?.note ?? "")).toContain("v4");
+});
+
+test("document updated mid-run after claim writes ARTIFACT_DOCS_UPDATED_EVENT once per new version without blocking and keeps pinned content", async () => {
+  const docsPort = new FakeTicketDocuments();
+  docsPort.setPins("infra.CYC-1", [
+    {
+      pin: makePin({
+        documentId: "doc-1",
+        path: "docs/intent-live.md",
+        pinnedVersion: 1,
+        latestVersion: 1,
+        updatedAfterPin: false,
+      }),
+      content: "# 钉住的 v1 内容",
+    },
+  ]);
+  const s = await setup({
+    issues: [issue({ description: readyDescription })],
+    ticketDocuments: docsPort,
+    projectKey: "infra.CYC",
+  });
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  s.sessions.turn = async (sid, prompt, ctx) => {
+    const res = await origTurn(sid, prompt, ctx);
+    if (ctx.role === "dev") {
+      docsPort.setPins("infra.CYC-1", [
+        {
+          pin: makePin({
+            documentId: "doc-1",
+            path: "docs/intent-live.md",
+            pinnedVersion: 1,
+            latestVersion: 2,
+            updatedAfterPin: true,
+          }),
+          content: "# 新版 v2 内容（不应采用）",
+        },
+      ]);
+    } else if (ctx.role === "qa") {
+      docsPort.setPins("infra.CYC-1", [
+        {
+          pin: makePin({
+            documentId: "doc-1",
+            path: "docs/intent-live.md",
+            pinnedVersion: 1,
+            latestVersion: 3,
+            updatedAfterPin: true,
+          }),
+          content: "# 新版 v3 内容（不应采用）",
+        },
+      ]);
+    }
+    return res;
+  };
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("delivered");
+
+  const run = await s.store.load("CYC-1");
+  expect(run && devOf(run).artifactDocs).toEqual([
+    {
+      documentId: "doc-1",
+      title: "docs/intent-live.md",
+      version: 1,
+      content: "# 钉住的 v1 内容",
+      updatedAfterPin: true,
+      latestVersion: 3,
+    },
+  ]);
+
+  const events = await s.store.events();
+  const updatedEvents = events.filter((e) => e.kind === ARTIFACT_DOCS_UPDATED_EVENT);
+  expect(updatedEvents).toHaveLength(2);
+  expect(String(updatedEvents[0]?.note ?? "")).toContain("文档有更新但未采用");
+  expect(String(updatedEvents[0]?.docs ?? "")).toBe("docs/intent-live.md@v1->v2");
+  expect(String(updatedEvents[1]?.docs ?? "")).toBe("docs/intent-live.md@v1->v3");
+
+  for (const role of ["dev", "qa", "review"] as const) {
+    const prompt = s.sessions.prompts.find((p) => p.role === role)?.prompt ?? "";
+    expect(prompt).toContain("docs/intent-live.md (v1)");
+    expect(prompt).toContain("# 钉住的 v1 内容");
+    expect(prompt).not.toContain("不应采用");
+  }
+});
+
+test("transient listTicketDocumentPins error mid-run does not block or crash the run", async () => {
+  const docsPort = new FakeTicketDocuments();
+  docsPort.setPins("infra.CYC-1", [
+    {
+      pin: makePin({
+        documentId: "doc-1",
+        path: "docs/intent-flaky.md",
+        pinnedVersion: 1,
+        latestVersion: 1,
+      }),
+      content: "# 钉住的 v1 内容",
+    },
+  ]);
+  const s = await setup({
+    issues: [issue({ description: readyDescription })],
+    ticketDocuments: docsPort,
+    projectKey: "infra.CYC",
+  });
+  const origTurn = s.sessions.turn.bind(s.sessions);
+  s.sessions.turn = async (sid, prompt, ctx) => {
+    const res = await origTurn(sid, prompt, ctx);
+    if (ctx.role === "dev") {
+      docsPort.listError = new Error("503 Service Unavailable");
+    }
+    return res;
+  };
+  const result = await s.pipeline.step();
+  expect(result.status).toBe("delivered");
 });
 
 test("unreadable pinned document (deleted, forbidden, gateway unavailable) blocks ticket with document name and reason", async () => {
@@ -655,10 +771,54 @@ test("handoff and node dev prompts carry artifact docs without truncating docs u
     handoffBrief(ROLE.dev.instructions, i, [], "prog", "log", null, undefined, [bigDoc]),
     nodeDevBrief(ROLE.dev.instructions, i, graph, node, "log", undefined, [bigDoc]),
     nodeHandoffBrief(ROLE.dev.instructions, i, graph, node, "log", undefined, [bigDoc]),
+    researchBrief(
+      ROLE.research.instructions,
+      i,
+      ["Q1"],
+      { readRoots: [], maxFollowups: 2, maxCriteria: 5 },
+      [bigDoc],
+    ),
+    designBrief(i, ["Q1"], { readRoots: [], maxFollowups: 2, maxCriteria: 5 }, [bigDoc]),
+    researchQaBrief(
+      ROLE.research_qa.instructions,
+      i,
+      ["Q1"],
+      { summary: "s", report: "r", followups: [] },
+      [],
+      [bigDoc],
+    ),
+    nodeResearchBrief(i, node, { readRoots: [] }, [bigDoc]),
   ]) {
     expect(brief).toContain("Read-only background documents");
     expect(brief).toContain("docs/large-spec.md (v3)");
     expect(brief).toContain(longTail);
     expect(brief).not.toContain("[cut:");
   }
+
+  const bounds = { readRoots: [], maxFollowups: 2, maxCriteria: 5 };
+  expect(researchBrief(ROLE.research.instructions, i, ["Q1"], bounds, [])).toBe(
+    researchBrief(ROLE.research.instructions, i, ["Q1"], bounds),
+  );
+  expect(designBrief(i, ["Q1"], bounds, [])).toBe(designBrief(i, ["Q1"], bounds));
+  expect(
+    researchQaBrief(
+      ROLE.research_qa.instructions,
+      i,
+      ["Q1"],
+      { summary: "s", report: "r", followups: [] },
+      [],
+      [],
+    ),
+  ).toBe(
+    researchQaBrief(
+      ROLE.research_qa.instructions,
+      i,
+      ["Q1"],
+      { summary: "s", report: "r", followups: [] },
+      [],
+    ),
+  );
+  expect(nodeResearchBrief(i, node, { readRoots: [] }, [])).toBe(
+    nodeResearchBrief(i, node, { readRoots: [] }),
+  );
 });

@@ -9,8 +9,8 @@ export type ArtifactDoc = {
   title: string;
   version: number;
   content: string;
-  updatedAfterPin?: boolean;
-  latestVersion?: number;
+  updatedAfterPin?: boolean | undefined;
+  latestVersion?: number | undefined;
 };
 
 export type UpdatedArtifactDoc = {
@@ -54,6 +54,44 @@ export const formatUpdatedAfterPinNote = (updated: readonly UpdatedArtifactDoc[]
     .join("、");
   return `文档有更新但未采用，继续按排产时钉住的版本执行：${items}`;
 };
+
+export type ArtifactDocUpdatedEventData = {
+  note: string;
+  count: number;
+  docs: string;
+};
+
+export const formatArtifactDocUpdatedEvent = (
+  updated: readonly UpdatedArtifactDoc[],
+): ArtifactDocUpdatedEventData => ({
+  note: formatUpdatedAfterPinNote(updated),
+  count: updated.length,
+  docs: updated.map((d) => `${d.title}@v${d.pinnedVersion}->v${d.latestVersion}`).join(", "),
+});
+
+export function diffUpdatedArtifactDocs(
+  stored: readonly ArtifactDoc[],
+  pins: readonly P.LoopTicketDocumentPin[],
+): { nextDocs: ArtifactDoc[]; newlyUpdated: UpdatedArtifactDoc[] } {
+  const byId = new Map(pins.map((p) => [p.documentId, p]));
+  const newlyUpdated: UpdatedArtifactDoc[] = [];
+  const nextDocs = stored.map((doc) => {
+    const pin = byId.get(doc.documentId);
+    if (!pin) return doc;
+    const notedVersion = doc.latestVersion ?? doc.version;
+    const hasNewer =
+      (pin.updatedAfterPin || pin.latestVersion > doc.version) && pin.latestVersion > notedVersion;
+    if (!hasNewer) return doc;
+    newlyUpdated.push({
+      documentId: doc.documentId,
+      title: doc.title,
+      pinnedVersion: doc.version,
+      latestVersion: pin.latestVersion,
+    });
+    return { ...doc, updatedAfterPin: true, latestVersion: pin.latestVersion };
+  });
+  return { nextDocs, newlyUpdated };
+}
 
 export async function loadTicketArtifactDocs(
   port: TicketDocumentsPort,
