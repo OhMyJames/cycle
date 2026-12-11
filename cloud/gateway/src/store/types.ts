@@ -128,4 +128,27 @@ export type CreateTicketDocumentResult =
       link: DocumentTicketLinkRecord;
     }
   | { ok: false; reason: "not_found" | "exists" | "path_conflict" };
+export type DocumentPinInput = {
+  documentId: string;
+  version: number;
+};
+export type TicketDocumentPinRecord = {
+  projectKey: string;
+  ticketKey: string;
+  documentId: string;
+  path: string;
+  pinnedVersion: number;
+  latestVersion: number;
+  updatedAfterPin: boolean;
+  pinnedBy: string;
+  pinnedAt: string;
+};
+export type PinTicketDocumentsResult =
+  | { ok: true; pins: TicketDocumentPinRecord[] }
+  | { ok: false; reason: "not_found" }
+  | { ok: false; reason: "not_linked"; documentId: string }
+  | { ok: false; reason: "version_not_found"; documentId: string; version: number };
+export type ReleaseTicketDocumentPinsResult =
+  | { ok: true; released: number }
+  | { ok: false; reason: "not_found" };
 export type GatewayStore = SqliteGatewayStore;

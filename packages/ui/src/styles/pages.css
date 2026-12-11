@@ -2598,6 +2598,168 @@ button[data-slot="loop-ticket-title"] {
   color: var(--cycle-ink-muted);
 }
 
+[data-slot="loop-doc-pinned"] {
+  font-family: var(--ui-font-mono);
+  font-size: var(--cycle-text-meta);
+  font-variant-numeric: tabular-nums;
+  color: var(--cycle-ink-secondary);
+}
+
+[data-slot="loop-doc-updated-hint"] {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem 0.375rem;
+  border-radius: var(--cycle-radius-sm);
+  background: var(--cycle-attention-soft);
+  color: var(--cycle-ink);
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+}
+
+[data-slot="loop-doc-updated-hint"] > svg,
+[data-slot="loop-doc-updated-badge"] > svg,
+[data-slot="loop-doc-updated-head"] > svg,
+[data-slot="loop-schedule-blocked"] > svg {
+  flex: none;
+  color: var(--cycle-attention);
+}
+
+[data-slot="loop-doc-updated-badge"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.0625rem 0.375rem;
+  border-radius: var(--cycle-radius-sm);
+  background: var(--cycle-attention-soft);
+  color: var(--cycle-ink);
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+}
+
+[data-slot="loop-doc-updated-callout"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid color-mix(in oklab, var(--cycle-attention) 35%, var(--cycle-border-default));
+  border-radius: var(--ui-radius);
+  background: var(--cycle-attention-soft);
+}
+
+[data-slot="loop-doc-updated-head"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+[data-slot="loop-doc-updated-head"] > h4 {
+  margin: 0;
+  font-family: var(--cycle-font-display);
+  font-size: var(--cycle-text-meta);
+  font-weight: 600;
+  color: var(--cycle-ink);
+}
+
+[data-slot="loop-doc-updated-callout"] > p {
+  margin: 0;
+  font-size: var(--cycle-text-ui);
+  line-height: var(--cycle-leading-ui);
+  color: var(--cycle-ink);
+}
+
+[data-slot="loop-schedule-summary"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--cycle-border-subtle);
+  border-radius: var(--ui-radius);
+  background: var(--cycle-surface-message);
+}
+
+[data-slot="loop-schedule-row"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: var(--cycle-text-ui);
+  line-height: var(--cycle-leading-ui);
+}
+
+[data-slot="loop-schedule-label"] {
+  color: var(--cycle-ink-secondary);
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+}
+
+[data-slot="loop-schedule-value"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--cycle-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+[data-slot="loop-schedule-value"][data-missing] {
+  color: var(--cycle-attention);
+  font-weight: 500;
+}
+
+[data-slot="loop-schedule-docs-block"] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding-top: 0.375rem;
+  border-top: 1px solid var(--cycle-border-subtle);
+}
+
+[data-slot="loop-schedule-docs-empty"] {
+  margin: 0;
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+  color: var(--cycle-ink-muted);
+}
+
+[data-slot="loop-schedule-docs"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 11rem;
+  overflow-y: auto;
+}
+
+[data-slot="loop-schedule-doc"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: var(--cycle-text-ui);
+  line-height: var(--cycle-leading-ui);
+  color: var(--cycle-ink);
+}
+
+[data-slot="loop-schedule-doc"] > [data-slot="loop-doc-version"] {
+  flex: none;
+}
+
+[data-slot="loop-schedule-blocked"] {
+  margin: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.375rem;
+  padding: 0.5rem 0.625rem;
+  border-radius: var(--cycle-radius-sm);
+  background: var(--cycle-attention-soft);
+  color: var(--cycle-ink);
+  font-size: var(--cycle-text-meta);
+  line-height: var(--cycle-leading-meta);
+}
+
 [data-slot="loop-doc-path-hint"] {
   margin: 0;
   font-family: var(--ui-font-mono);

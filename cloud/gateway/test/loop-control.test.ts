@@ -72,7 +72,7 @@ const makeFakeTracker = (projectKey: string) => {
     type: "Feature",
     typeId: 1,
     subtaskCount: 0,
-    priority: null,
+    priority: "medium" as const,
     createdAt: "2026-11-30T00:00:00.000Z",
     blockerColumnIds: [],
     parentId: null,

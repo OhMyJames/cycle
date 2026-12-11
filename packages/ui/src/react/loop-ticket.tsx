@@ -14,6 +14,7 @@ import { agentWord } from "../agent-word.ts";
 import type {
   LoopActFailure,
   LoopAction,
+  LoopApproveReadinessReason,
   LoopChatFailure,
   LoopEligibilityReasonCode,
   LoopGraphNodeRole,
@@ -23,6 +24,7 @@ import type {
   LoopTicket,
   LoopTicketAgentFailure,
   LoopTicketDetail,
+  LoopTicketDocumentPin,
   LoopTicketEligibility,
   LoopTicketPriority,
   LoopTicketType,
@@ -61,6 +63,7 @@ import {
   SimpleSelect,
   TextField,
 } from "./page-primitives.tsx";
+import { PathLabel } from "./panel-parts.tsx";
 import { StateBlock } from "./state-block.tsx";
 import { useAppState, useAppStore } from "./store-context.tsx";
 import { Tip } from "./tip.tsx";
@@ -102,7 +105,21 @@ export const formatEligibility = (
     : reasons;
 };
 
+export const hasDocUpdatedAfterPin = (
+  ticket: Pick<LoopTicket, "docUpdatedAfterPin" | "documents"> & {
+    documentPins?: readonly LoopTicketDocumentPin[] | undefined;
+  },
+): boolean =>
+  ticket.docUpdatedAfterPin === true ||
+  (ticket.documents?.some((d) => d.updatedAfterPin === true) ?? false) ||
+  (ticket.documentPins?.some((p) => p.updatedAfterPin === true) ?? false);
+
 type Acted = Pick<LoopTicket, "identifier" | "title">;
+type ActionableTicket = Acted &
+  Partial<Pick<LoopTicket, "priority" | "documents" | "criteriaCount" | "readiness">> & {
+    acceptance?: readonly string[];
+    actions: readonly LoopAction[];
+  };
 export type Act = (
   ticket: Acted,
   action: LoopAction,
@@ -184,6 +201,92 @@ const actionIconOf = (action: LoopAction) =>
     <UndoCardIcon size={12} />
   );
 
+const scheduleMissingOf = (
+  ticket: ActionableTicket,
+  criteriaCount: number | undefined,
+): readonly LoopApproveReadinessReason[] => {
+  if (ticket.readiness !== undefined) return ticket.readiness.missing;
+  const missing: LoopApproveReadinessReason[] = [];
+  if (ticket.priority === null) missing.push("missing_priority");
+  if (criteriaCount === 0) missing.push("missing_criteria");
+  return missing;
+};
+
+function ScheduleConfirmSummary({
+  ticket,
+  criteriaCount,
+  missing,
+}: {
+  ticket: ActionableTicket;
+  criteriaCount: number | undefined;
+  missing: readonly LoopApproveReadinessReason[];
+}) {
+  const { t } = useI18n();
+  const docs = ticket.documents ?? [];
+  const missingPriority = missing.includes("missing_priority");
+  const missingCriteria = missing.includes("missing_criteria");
+  const missingText =
+    missingPriority && missingCriteria
+      ? t("loop.schedule.missing.both")
+      : missingPriority
+        ? t("loop.schedule.missing.priority")
+        : missingCriteria
+          ? t("loop.schedule.missing.criteria")
+          : undefined;
+  return (
+    <div data-slot="loop-schedule-summary">
+      <div data-slot="loop-schedule-row">
+        <span data-slot="loop-schedule-label">{t("loop.schedule.priority")}</span>
+        <span
+          data-slot="loop-schedule-value"
+          data-missing={ticket.priority === null ? "" : undefined}
+        >
+          {ticket.priority != null ? (
+            <PriorityBadge priority={ticket.priority} showLabel />
+          ) : (
+            t("loop.schedule.priorityMissing")
+          )}
+        </span>
+      </div>
+      {criteriaCount !== undefined ? (
+        <div data-slot="loop-schedule-row">
+          <span data-slot="loop-schedule-label">{t("loop.schedule.criteria")}</span>
+          <span data-slot="loop-schedule-value" data-missing={criteriaCount === 0 ? "" : undefined}>
+            {criteriaCount === 0
+              ? t("loop.schedule.criteriaMissing")
+              : criteriaCount === 1
+                ? t("loop.schedule.criteriaOne")
+                : t("loop.schedule.criteriaCount", { count: criteriaCount })}
+          </span>
+        </div>
+      ) : null}
+      <div data-slot="loop-schedule-docs-block">
+        <span data-slot="loop-schedule-label">{t("loop.schedule.documents")}</span>
+        {docs.length === 0 ? (
+          <p data-slot="loop-schedule-docs-empty">{t("loop.schedule.documentsNone")}</p>
+        ) : (
+          <ul data-slot="loop-schedule-docs">
+            {docs.map((doc) => (
+              <li key={doc.id} data-slot="loop-schedule-doc">
+                <PathLabel path={doc.path} />
+                <span data-slot="loop-doc-version">
+                  {t("loop.docs.version", { version: doc.latestVersion })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {missingText !== undefined ? (
+        <p data-slot="loop-schedule-blocked" role="alert">
+          <WarningIcon size={14} />
+          <span>{missingText}</span>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function TicketActions({
   ticket,
   act,
@@ -191,7 +294,7 @@ export function TicketActions({
   busyAction,
   quick = false,
 }: {
-  ticket: Acted & { actions: readonly LoopAction[] };
+  ticket: ActionableTicket;
   act: Act;
   quick?: boolean;
   surface?: "card" | "drawer";
@@ -207,6 +310,9 @@ export function TicketActions({
   }, [ticket.identifier]);
   if (ticket.actions.length === 0 && !asking && !returnState) return null;
   const iconOnly = surface === "card" && !quick;
+  const criteriaCount =
+    ticket.acceptance !== undefined ? ticket.acceptance.length : ticket.criteriaCount;
+  const scheduleMissing = asking === "approve" ? scheduleMissingOf(ticket, criteriaCount) : [];
   return (
     <span data-slot="loop-ticket-actions" data-surface={surface}>
       {ticket.actions.map((action) => {
@@ -243,8 +349,17 @@ export function TicketActions({
           description={t(`loop.${asking}.body`)}
           detail={ticket.title}
           confirmLabel={t(`loop.act.${asking}`)}
+          confirmDisabled={asking === "approve" && scheduleMissing.length > 0}
           onConfirm={() => act(ticket, asking, true, undefined, surface)}
-        />
+        >
+          {asking === "approve" ? (
+            <ScheduleConfirmSummary
+              ticket={ticket}
+              criteriaCount={criteriaCount}
+              missing={scheduleMissing}
+            />
+          ) : null}
+        </ConfirmDialog>
       ) : null}
       {returnState ? (
         <FormDialog
@@ -1859,6 +1974,20 @@ export function TicketDrawer({
             ) : null}
           </div>
 
+          {(
+            ticket.docUpdatedAfterPin !== undefined || ticket.documentPins !== undefined
+              ? hasDocUpdatedAfterPin(ticket)
+              : summary !== undefined && hasDocUpdatedAfterPin(summary)
+          ) ? (
+            <section data-slot="loop-doc-updated-callout" role="status">
+              <header data-slot="loop-doc-updated-head">
+                <WarningIcon size={14} />
+                <h4>{t("loop.docs.updatedAfterPin")}</h4>
+              </header>
+              <p>{t("loop.docs.updatedAfterPinNote")}</p>
+            </section>
+          ) : null}
+
           {ticket.attention !== undefined ? (
             <section data-slot="loop-attention-card" data-attention={ticket.attention.kind}>
               <header data-slot="loop-attention-head">
@@ -1964,6 +2093,8 @@ export function TicketDrawer({
             identifier={ticket.identifier}
             locationId={locationId}
             legacyDocuments={ticket.legacyDocuments}
+            documentPins={ticket.documentPins}
+            onChanged={() => setRetryCount((n) => n + 1)}
             closing={closing}
             version={version}
           />
@@ -2044,7 +2175,10 @@ export function useTicketDrawer(
         return undefined;
       }
       if (action !== "approve" && action !== "return") setProblem(result.reason);
-      return t(`loop.fail.${result.reason}`);
+      const base = t(`loop.fail.${result.reason}`);
+      return result.message
+        ? t("loop.fail.withDetail", { reason: base, detail: result.message })
+        : base;
     } finally {
       setBusyAction(undefined);
     }

@@ -1,6 +1,6 @@
 import * as P from "@cycle/protocol/loop";
 import type { z } from "zod";
-import { parseVerify } from "./criteria.ts";
+import { parseCriteria, parseVerify } from "./criteria.ts";
 import type { Notice as StoredNotice } from "./db/store.ts";
 import { parseHeartbeat } from "./engine/waiting.ts";
 import { moveIntent, parseRoundWarnDedupe, roundWarnCycle } from "./flows/ticket.ts";
@@ -12,6 +12,7 @@ import {
   undoOperatorAction,
 } from "./operator/index.ts";
 import { toIssue } from "./plan-mcp.ts";
+import type { TicketDocumentsPort } from "./ports/documents.ts";
 import type { Tracker } from "./ports/tracker.ts";
 import * as El from "./preflight.ts";
 import { startedColumnRole } from "./project.ts";
@@ -54,6 +55,7 @@ export type ProjectApi = {
   graphFromIssueBody?: boolean;
   cancelRun?: (key: string) => Promise<boolean>;
   runIfInactive?: <V>(key: string, fn: () => V | Promise<V>) => Promise<InactiveRes<V>>;
+  ticketDocuments?: TicketDocumentsPort;
 };
 export type LoopAgentProbe = { id: string; name: string; available: boolean };
 export type LoopApi = {
@@ -63,6 +65,7 @@ export type LoopApi = {
   log: (line: string) => void;
   projects: ProjectApi[];
   listAgents?: () => Promise<readonly LoopAgentProbe[]>;
+  ticketDocuments?: TicketDocumentsPort;
 };
 export type ProjectScope = (projectKey: string) => boolean;
 export class ApiError extends Error {
@@ -201,6 +204,8 @@ const keyForms = (pk: string, rawKey: string): string[] => {
   const p = T.resolveProjectIssueKey(pk, rawKey);
   return p ? [...new Set([rawKey, p.fullKey, p.shortKey])] : [rawKey];
 };
+const docTicketKey = (pk: string, rawKey: string): string =>
+  T.resolveProjectIssueKey(pk, rawKey)?.fullKey ?? rawKey;
 const isActiveReview = (
   n: StoredNotice,
   latest: ReadonlyMap<string, number>,
@@ -357,18 +362,36 @@ const isApprovableIssue = (
     { allowedTypeIds: eligibilityTypesOf(p, s).allowedTypeIds, parentIds },
   ) === undefined;
 
-const acceptanceOf = (body: string): string[] => {
-  const lines = body.split("\n");
-  const start = lines.findIndex((l) => /^##\s+(验收标准|acceptance criteria)\s*$/i.test(l.trim()));
-  if (start === -1) return [];
-  const items: string[] = [];
-  for (const line of lines.slice(start + 1)) {
-    if (/^#{1,6}\s/.test(line)) break;
-    const item = /^\s*(?:\d+[.)]|[-*])\s+(.*\S)/.exec(line);
-    if (item?.[1] !== undefined) items.push(item[1]);
-    else if (items.length && /^\s+\S/.test(line)) items[items.length - 1] += ` ${line.trim()}`;
-  }
-  return items;
+const acceptanceOf = (body: string): string[] => parseCriteria(body).map((c) => c.text);
+const approveReadinessOf = (
+  priority: T.Priority | null,
+  criteriaCount: number,
+): P.LoopApproveReadiness => {
+  const missing: P.LoopApproveReadinessReason[] = [];
+  if (priority === null) missing.push("missing_priority");
+  if (criteriaCount === 0) missing.push("missing_criteria");
+  return { ok: missing.length === 0, missing };
+};
+const formatMissingReadiness = (missing: readonly P.LoopApproveReadinessReason[]): string => {
+  const names = missing.map((m) => (m === "missing_priority" ? "优先级" : "验收标准"));
+  return `缺少${names.join("和")}`;
+};
+const errorMessageOf = (e: unknown): string | undefined => {
+  const raw = e instanceof Error ? e.message : typeof e === "string" ? e : "";
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, 500) : undefined;
+};
+const mergeTicketDocuments = (
+  docs: readonly P.LoopTicketDocument[],
+  pins: readonly P.LoopTicketDocumentPin[],
+): P.LoopTicketDocument[] => {
+  const pinByDoc = new Map(pins.map((pin) => [pin.documentId, pin]));
+  return docs.map((doc) => {
+    const pin = pinByDoc.get(doc.id);
+    return pin
+      ? { ...doc, pinnedVersion: pin.pinnedVersion, updatedAfterPin: pin.updatedAfterPin }
+      : { ...doc, pinnedVersion: null, updatedAfterPin: false };
+  });
 };
 export const linksOf = (dev: unknown, body: string): string[] => {
   const found = new Set<string>(body.match(PR_URL) ?? []);
@@ -388,6 +411,7 @@ type EligibilityEntry = {
   updatedAt: string | null;
   checkedAt: number;
   fullFlow: boolean;
+  criteriaCount: number;
   value: P.LoopCardEligibility;
 };
 
@@ -528,6 +552,8 @@ export class LoopApiHandler {
       this.#projects(scope).find((p) => p.projectKey === key),
       "unknown_project",
     );
+  #docsPort = (p: ProjectApi): TicketDocumentsPort | undefined =>
+    p.ticketDocuments ?? this.#api.ticketDocuments;
   #forgetBoard(pk: string): void {
     this.#boardGen.set(pk, (this.#boardGen.get(pk) ?? 0) + 1);
     this.#boards.delete(pk);
@@ -664,6 +690,7 @@ export class LoopApiHandler {
     );
     const reasonJobs: { card: P.LoopCard; issue: T.Issue }[] = [];
     const candidates: Candidate[] = [];
+    const allCards: P.LoopCard[] = [];
     const parentIds = new Set<number>();
     const columns: P.LoopColumn[] = setup.columns.map((col, idx) => {
       const role = roleOf(setup, col);
@@ -680,6 +707,8 @@ export class LoopApiHandler {
         const auto = hasLabel(setup, issue, p.labels.auto);
         const graph = run ? graphs.get(run.key) : undefined;
         if (issue.parentId !== null) parentIds.add(issue.parentId);
+        const criteriaCount =
+          issue.description.trim() !== "" ? acceptanceOf(issue.description).length : undefined;
         const card: P.LoopCard = {
           key: issue.key,
           title: issue.title,
@@ -697,9 +726,13 @@ export class LoopApiHandler {
           chat: chatOf(col.stateType, role, auto),
           statusSince: issue.statusSince ?? null,
           agent: ticketAgents.get(issue.number) ?? null,
+          ...(criteriaCount !== undefined
+            ? { criteriaCount, readiness: approveReadinessOf(issue.priority, criteriaCount) }
+            : {}),
         };
         if (pending && reasonJobs.length < 20) reasonJobs.push({ card, issue });
         cards.push(card);
+        allCards.push(card);
         if (col.stateType === "backlog" || col.stateType === "unstarted")
           candidates.push({ card, issue, stateType: col.stateType });
       }
@@ -716,8 +749,29 @@ export class LoopApiHandler {
         card.pendingReason = await reasonOf(tr, issue);
       }),
       this.#fillEligibility(p, setup, candidates, parentIds),
+      this.#fillCardDocuments(p, allCards),
     ]);
     return { project: pk, columns, stale: false, readAt: this.#api.now().toISOString() };
+  }
+
+  async #fillCardDocuments(p: ProjectApi, cards: readonly P.LoopCard[]) {
+    const docsPort = this.#docsPort(p);
+    if (!docsPort || cards.length === 0) return;
+    await T.mapLimit([...cards], 8, async (card) => {
+      const ticketKey = docTicketKey(p.projectKey, card.key);
+      try {
+        const [docs, pins] = await Promise.all([
+          docsPort.listTicketDocuments(p.projectKey, ticketKey),
+          docsPort.listTicketDocumentPins(p.projectKey, ticketKey),
+        ]);
+        card.documents = mergeTicketDocuments(docs, pins);
+        card.docUpdatedAfterPin = pins.some((pin) => pin.updatedAfterPin);
+      } catch (e) {
+        this.#api.log(
+          `ticket documents read failed for ${p.projectKey} ${ticketKey}: ${e instanceof Error ? e.name : typeof e}`,
+        );
+      }
+    });
   }
 
   async #fillEligibility(
@@ -767,6 +821,8 @@ export class LoopApiHandler {
         now - e.checkedAt < ELIGIBILITY_TTL_MS
       ) {
         c.card.eligibility = e.value;
+        c.card.criteriaCount = e.criteriaCount;
+        c.card.readiness = approveReadinessOf(c.issue.priority, e.criteriaCount);
         next.set(c.issue.key, e);
       } else pending.push(c);
     }
@@ -777,6 +833,8 @@ export class LoopApiHandler {
       const prior = kept.get(issue.key);
       if (prior && prior.updatedAt !== null && prior.updatedAt === issue.updatedAt) {
         card.eligibility = prior.value;
+        card.criteriaCount = prior.criteriaCount;
+        card.readiness = approveReadinessOf(issue.priority, prior.criteriaCount);
         next.set(issue.key, prior);
       } else card.eligibility = El.UNKNOWN_ELIGIBILITY;
     };
@@ -784,6 +842,9 @@ export class LoopApiHandler {
     await T.mapLimit(pending.slice(0, ELIGIBILITY_BUDGET), 8, async (c) => {
       try {
         const full = await tr.get(c.issue.number);
+        const criteriaCount = acceptanceOf(full.description).length;
+        c.card.criteriaCount = criteriaCount;
+        c.card.readiness = approveReadinessOf(full.priority, criteriaCount);
         const value = await El.deepEligibility(full, cfg, tr);
         c.card.eligibility = value;
         if (!value.codes.includes("unknown"))
@@ -791,6 +852,7 @@ export class LoopApiHandler {
             updatedAt: c.issue.updatedAt ?? null,
             checkedAt: this.#api.now().getTime(),
             fullFlow: El.isFullFlowCard(full, cfg),
+            criteriaCount,
             value,
           });
       } catch (e) {
@@ -863,6 +925,24 @@ export class LoopApiHandler {
         }
       } catch {}
     }
+    const acceptance = acceptanceOf(issue.description);
+    const readiness = approveReadinessOf(issue.priority, acceptance.length);
+    const docsPort = this.#docsPort(p);
+    let documents: P.LoopTicketDocument[] | undefined;
+    let documentPins: P.LoopTicketDocumentPin[] | undefined;
+    let docUpdatedAfterPin: boolean | undefined;
+    if (docsPort) {
+      const ticketKey = docTicketKey(pk, issue.key);
+      try {
+        const [docs, pins] = await Promise.all([
+          docsPort.listTicketDocuments(pk, ticketKey),
+          docsPort.listTicketDocumentPins(pk, ticketKey),
+        ]);
+        documents = mergeTicketDocuments(docs, pins);
+        documentPins = pins;
+        docUpdatedAfterPin = pins.some((pin) => pin.updatedAfterPin);
+      } catch {}
+    }
     return {
       identifier: issue.key,
       title: issue.title,
@@ -872,13 +952,17 @@ export class LoopApiHandler {
       chat: chatOf(column.stateType, role, auto),
       body: issue.description,
       ...(attention ? { attention } : {}),
-      acceptance: acceptanceOf(issue.description),
+      acceptance,
       links: linksOf(issue.development, issue.description),
       ...(graph ? { graph: graphOf(graph, roles) } : {}),
       updatedAt: issue.updatedAt ?? null,
       ...(legacyDocuments ? { legacyDocuments } : {}),
       agent: typeof db.ticketAgent === "function" ? db.ticketAgent(parsed.number) : null,
       availableAgents: await this.#runnableAgents(),
+      ...(documents !== undefined ? { documents } : {}),
+      ...(documentPins !== undefined ? { documentPins } : {}),
+      ...(docUpdatedAfterPin !== undefined ? { docUpdatedAfterPin } : {}),
+      readiness,
     };
   }
 
@@ -1570,7 +1654,8 @@ export class LoopApiHandler {
           ? { key, status: "failed", reason: setupFail }
           : await this.#actOne({ ...ctx, setup }, key);
       } catch (e) {
-        res = { key, status: "failed", reason: failWord(e) };
+        const message = errorMessageOf(e);
+        res = { key, status: "failed", reason: failWord(e), ...(message ? { message } : {}) };
       }
       const extra = "reason" in res ? { reason: res.reason } : {};
       ctx.project.store.action(key, `ticket_${ctx.verb}`, {
@@ -1605,9 +1690,11 @@ export class LoopApiHandler {
     const { project: p, setup, verb } = ctx;
     const parsed = T.resolveProjectIssueKey(p.projectKey, key);
     if (!parsed) return { key, status: "skipped", reason: "not_found" };
+    const ticketKey = parsed.fullKey;
     const pending = labelIdOf(setup, p.labels.pending);
     const auto = labelIdOf(setup, p.labels.auto);
     const skip = labelIdOf(setup, p.labels.skip);
+    const docsPort = this.#docsPort(p);
     if (verb === "to_backlog" || verb === "to_todo") {
       const issue = await this.#getOrNotFound(p, parsed.number);
       if (!issue) return { key, status: "skipped", reason: "not_found" };
@@ -1624,6 +1711,24 @@ export class LoopApiHandler {
           ? issue.labelIds.filter((id) => id !== auto)
           : null;
       await moveWithLabels(p.tracker, issue, nextLabels, target.id);
+      if (verb === "to_backlog" && docsPort) {
+        try {
+          await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey);
+        } catch (e) {
+          await moveWithLabels(
+            p.tracker,
+            issue,
+            nextLabels === null ? null : issue.labelIds,
+            issue.columnId,
+          ).catch((rollbackErr) => {
+            this.#api.log(
+              `ticket to_backlog rollback failed for ${p.projectKey} ${ticketKey}: ${failWord(rollbackErr)}`,
+            );
+          });
+          const message = errorMessageOf(e);
+          return { key, status: "failed", reason: "pin_failed", ...(message ? { message } : {}) };
+        }
+      }
       await this.#commentAction(ctx, issue, verb === "to_backlog" ? "退回 Backlog" : "放回 Todo");
       return { key, status: "ok" };
     }
@@ -1647,13 +1752,69 @@ export class LoopApiHandler {
     const without =
       pending === undefined ? issue.labelIds : issue.labelIds.filter((id) => id !== pending);
     const wanted = verb === "approve" ? (auto as number) : (skip as number);
-    await moveWithLabels(
-      p.tracker,
-      issue,
-      without.includes(wanted) ? without : [...without, wanted],
-      verb === "approve" ? (todo as Column).id : null,
-    );
-    await this.#commentAction(ctx, issue, verb === "approve" ? "批准" : "退回", verb === "approve");
+    const nextLabels = without.includes(wanted) ? without : [...without, wanted];
+    if (verb === "approve") {
+      const readiness = approveReadinessOf(issue.priority, acceptanceOf(issue.description).length);
+      if (!readiness.ok) {
+        const firstReason = readiness.missing[0] ?? "missing_criteria";
+        return {
+          key,
+          status: "failed",
+          reason: firstReason,
+          missing: readiness.missing,
+          message: formatMissingReadiness(readiness.missing),
+        };
+      }
+      let pinnedAny = false;
+      if (docsPort) {
+        try {
+          const pinned = await docsPort.pinTicketDocuments(
+            p.projectKey,
+            ticketKey,
+            undefined,
+            ctx.actor,
+          );
+          pinnedAny = pinned.length > 0;
+        } catch (e) {
+          await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey).catch((rollbackErr) => {
+            this.#api.log(
+              `ticket approve pin_rollback failed for ${p.projectKey} ${ticketKey}: ${failWord(rollbackErr)}`,
+            );
+          });
+          const message = errorMessageOf(e);
+          return {
+            key,
+            status: "failed",
+            reason: "pin_failed",
+            ...(message ? { message } : {}),
+          };
+        }
+      }
+      try {
+        await moveWithLabels(p.tracker, issue, nextLabels, (todo as Column).id);
+      } catch (e) {
+        if (pinnedAny && docsPort) {
+          await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey).catch((rollbackErr) => {
+            this.#api.log(
+              `ticket approve move_rollback failed for ${p.projectKey} ${ticketKey}: ${failWord(rollbackErr)}`,
+            );
+          });
+        }
+        const message = errorMessageOf(e);
+        return { key, status: "failed", reason: failWord(e), ...(message ? { message } : {}) };
+      }
+      await this.#commentAction(ctx, issue, "批准", true);
+      return { key, status: "ok" };
+    }
+    await moveWithLabels(p.tracker, issue, nextLabels, null);
+    if (docsPort) {
+      await docsPort.releaseTicketDocumentPins(p.projectKey, ticketKey).catch((releaseErr) => {
+        this.#api.log(
+          `ticket return pin_release failed for ${p.projectKey} ${ticketKey}: ${failWord(releaseErr)}`,
+        );
+      });
+    }
+    await this.#commentAction(ctx, issue, "退回", false);
     return { key, status: "ok" };
   }
 

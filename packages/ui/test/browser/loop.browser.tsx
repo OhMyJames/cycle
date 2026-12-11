@@ -230,17 +230,17 @@ test("Approve asks first; only the confirmation writes, and a failure is said, n
   await screen.findByRole("region", { name: "In Progress" });
   expect(
     within(screen.getByRole("region", { name: "In Progress" })).queryByRole("button", {
-      name: /Approve|Back to/,
+      name: /Confirm and schedule|Back to/,
     }),
   ).toBeNull();
   await switchKanbanView(user, "Backlog");
   const column = await screen.findByRole("region", { name: "Backlog" });
-  expect(within(column).queryByRole("button", { name: /Approve|Back to/ })).toBeNull();
+  expect(within(column).queryByRole("button", { name: /Confirm and schedule|Back to/ })).toBeNull();
   await user.click(within(column).getByRole("button", { name: "Ticket 600" }));
-  await user.click(await screen.findByRole("button", { name: "Approve CYC-600" }));
+  await user.click(await screen.findByRole("button", { name: "Confirm and schedule CYC-600" }));
   expect(calls.some(([name]) => name === "loopAct")).toBe(false);
   const dialog = await screen.findByRole("alertdialog");
-  await user.click(within(dialog).getByRole("button", { name: "Approve" }));
+  await user.click(within(dialog).getByRole("button", { name: "Confirm and schedule" }));
   expect(await within(dialog).findByText(/did not accept this from Loop/)).toBeTruthy();
   expect(calls.filter(([name]) => name === "loopAct")).toEqual([
     ["loopAct", "CYC", "CYC-600", "approve", true, undefined, "drawer"],
@@ -539,7 +539,7 @@ test("a card opens its drawer, a button on it does not, and cancelling Approve w
   });
   await switchKanbanView(user, "Backlog");
   const column = await screen.findByRole("region", { name: "Backlog" });
-  await user.click(within(column).getByRole("button", { name: "Approve CYC-600" }));
+  await user.click(within(column).getByRole("button", { name: "Confirm and schedule CYC-600" }));
   const dialog = await screen.findByRole("alertdialog");
   await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
   expect(calls.some(([name]) => name === "loopAct")).toBe(false);
@@ -719,7 +719,9 @@ test("awaiting-approval cards sit at the top of Backlog with a badge and a quick
   expect(items[0]?.textContent).toContain("Reason urgent");
   expect(items[2]?.textContent).not.toContain("Awaiting approval");
   expect(within(backlog).queryByRole("checkbox")).toBeNull();
-  expect(within(items[0] as HTMLElement).getByRole("button", { name: /^Approve/ })).toBeTruthy();
+  expect(
+    within(items[0] as HTMLElement).getByRole("button", { name: /^Confirm and schedule/ }),
+  ).toBeTruthy();
   expect(calls.some(([name]) => name === "loopActMany")).toBe(false);
 });
 
@@ -902,7 +904,7 @@ test("cancelling Approve writes nothing; a ticket with no buttons shows none", a
   });
   await switchKanbanView(user, "Backlog");
   await user.click(await screen.findByRole("button", { name: "Ticket 600" }));
-  await user.click(await screen.findByRole("button", { name: "Approve CYC-600" }));
+  await user.click(await screen.findByRole("button", { name: "Confirm and schedule CYC-600" }));
   await user.click(
     within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }),
   );
@@ -911,7 +913,9 @@ test("cancelling Approve writes nothing; a ticket with no buttons shows none", a
   await switchKanbanView(user, "Board");
   await user.click(await screen.findByRole("button", { name: "Ticket 601" }));
   await screen.findByText("text");
-  expect(screen.queryByRole("button", { name: /Approve|Back to Backlog|Back to Todo/ })).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: /Confirm and schedule|Back to Backlog|Back to Todo/ }),
+  ).toBeNull();
 });
 
 test("a state button that works reads the board again", async () => {
@@ -3248,9 +3252,11 @@ test("a card carries every action the server allows, each confirmed first, none 
       "card",
     ]),
   );
-  await press("Approve CYC-830");
+  await press("Confirm and schedule CYC-830");
   await user.click(
-    within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Approve" }),
+    within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "Confirm and schedule",
+    }),
   );
   await waitFor(() =>
     expect(named("loopAct")[2]).toEqual([
@@ -3291,7 +3297,7 @@ test("an older server's pending card still offers Approve; a card chat button st
   });
   await switchKanbanView(user, "Backlog");
   const p = await cardOf(840);
-  expect(p.getByRole("button", { name: "Approve CYC-840" })).toBeTruthy();
+  expect(p.getByRole("button", { name: "Confirm and schedule CYC-840" })).toBeTruthy();
   await switchKanbanView(user, "Board");
   const c = await cardOf(841);
   await user.hover(screen.getByRole("button", { name: "Ticket 841" }));
@@ -4322,4 +4328,291 @@ test("CYC-655 ticket drawer shows localized failure for known reasons, falls bac
     expect(alert.textContent).toContain("Custom server reason");
   });
   expect(select.textContent).toContain("Claude Code");
+});
+
+test("CYC-654 confirm-and-schedule dialog shows docs, priority, and criteria count from both card and drawer", async () => {
+  const doc = {
+    id: "doc-1",
+    projectKey: "CYC",
+    path: "tickets/CYC-940/spec.md",
+    createdBy: "alice",
+    createdAt: "2026-12-10T00:00:00Z",
+    latestVersion: 3,
+    linkedBy: "alice",
+    linkedAt: "2026-12-10T00:00:00Z",
+  };
+  const backlogCard: LoopTicket = {
+    ...ticket(940, "Backlog"),
+    pending: { reason: "Ready to schedule" },
+    actions: ["approve"],
+    criteriaCount: 2,
+    readiness: { ok: true, missing: [] },
+    documents: [doc],
+  };
+  const noDocsCard: LoopTicket = {
+    ...ticket(941, "Backlog"),
+    pending: { reason: "Small fix" },
+    actions: ["approve"],
+    criteriaCount: 1,
+    readiness: { ok: true, missing: [] },
+    documents: [],
+  };
+  const { user, calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [backlogCard, noDocsCard] }) },
+    loopTickets: {
+      "CYC-940": detailOf(backlogCard, {
+        actions: ["approve"],
+        acceptance: ["Criterion 1", "Criterion 2"],
+        documents: [doc],
+        readiness: { ok: true, missing: [] },
+      }),
+      "CYC-941": detailOf(noDocsCard, {
+        actions: ["approve"],
+        acceptance: ["Single criterion"],
+        documents: [],
+        readiness: { ok: true, missing: [] },
+      }),
+    },
+    loopTicketDocuments: (_project, id) =>
+      id === "CYC-940" ? { kind: "ok", documents: [doc] } : { kind: "ok", documents: [] },
+  });
+
+  await switchKanbanView(user, "Backlog");
+  const backlogRegion = await screen.findByRole("region", { name: "Backlog" });
+
+  await user.click(
+    within(backlogRegion).getByRole("button", { name: "Confirm and schedule CYC-940" }),
+  );
+  const cardDialog = await screen.findByRole("alertdialog");
+  expect(cardDialog.textContent).toContain("spec.md");
+  expect(cardDialog.textContent).toContain("v3");
+  expect(cardDialog.textContent).toContain("High");
+  expect(cardDialog.textContent).toContain("2 items");
+  const cardConfirm = within(cardDialog).getByRole("button", { name: "Confirm and schedule" });
+  expect((cardConfirm as HTMLButtonElement).disabled).toBe(false);
+  await user.click(cardConfirm);
+  await waitFor(() =>
+    expect(calls.filter(([name]) => name === "loopAct")).toEqual([
+      ["loopAct", "CYC", "CYC-940", "approve", true, undefined, "card"],
+    ]),
+  );
+
+  await user.click(within(backlogRegion).getByRole("button", { name: "Ticket 941" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-941" });
+  await user.click(
+    await within(drawer).findByRole("button", { name: "Confirm and schedule CYC-941" }),
+  );
+  const drawerDialog = await screen.findByRole("alertdialog");
+  expect(drawerDialog.textContent).toContain("None (can schedule without documents)");
+  expect(drawerDialog.textContent).toContain("1 item");
+  const drawerConfirm = within(drawerDialog).getByRole("button", {
+    name: "Confirm and schedule",
+  });
+  expect((drawerConfirm as HTMLButtonElement).disabled).toBe(false);
+  await user.click(drawerConfirm);
+  await waitFor(() => expect(calls.filter(([name]) => name === "loopAct")).toHaveLength(2));
+});
+
+test("CYC-654 confirm-and-schedule dialog disables confirm and explains missing priority or criteria", async () => {
+  const missingBoth: LoopTicket = {
+    identifier: "CYC-942",
+    title: "Ticket 942",
+    priority: null,
+    column: "Backlog",
+    pending: { reason: "Needs work" },
+    actions: ["approve"],
+    criteriaCount: 0,
+    readiness: { ok: false, missing: ["missing_priority", "missing_criteria"] },
+    documents: [],
+  };
+  const missingCriteria: LoopTicket = {
+    identifier: "CYC-943",
+    title: "Ticket 943",
+    priority: "medium",
+    column: "Backlog",
+    pending: { reason: "Needs criteria" },
+    actions: ["approve"],
+    criteriaCount: 0,
+    readiness: { ok: false, missing: ["missing_criteria"] },
+    documents: [],
+  };
+  const { user, calls } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Backlog: [missingBoth, missingCriteria] }) },
+    loopTickets: {
+      "CYC-942": detailOf(missingBoth, {
+        actions: ["approve"],
+        acceptance: [],
+        readiness: { ok: false, missing: ["missing_priority", "missing_criteria"] },
+      }),
+      "CYC-943": detailOf(missingCriteria, {
+        actions: ["approve"],
+        acceptance: [],
+        readiness: { ok: false, missing: ["missing_criteria"] },
+      }),
+    },
+  });
+
+  await switchKanbanView(user, "Backlog");
+  const backlogRegion = await screen.findByRole("region", { name: "Backlog" });
+
+  await user.click(
+    within(backlogRegion).getByRole("button", { name: "Confirm and schedule CYC-942" }),
+  );
+  const dialog1 = await screen.findByRole("alertdialog");
+  expect(dialog1.textContent).toContain("Not set");
+  expect(dialog1.textContent).toContain(
+    "Cannot schedule yet: set a priority and add at least one acceptance criterion first.",
+  );
+  const confirm1 = within(dialog1).getByRole("button", {
+    name: "Confirm and schedule",
+  }) as HTMLButtonElement;
+  expect(confirm1.disabled).toBe(true);
+  await user.click(within(dialog1).getByRole("button", { name: "Cancel" }));
+
+  await user.click(within(backlogRegion).getByRole("button", { name: "Ticket 943" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-943" });
+  await user.click(
+    await within(drawer).findByRole("button", { name: "Confirm and schedule CYC-943" }),
+  );
+  const dialog2 = await screen.findByRole("alertdialog");
+  expect(dialog2.textContent).toContain(
+    "Cannot schedule yet: add at least one acceptance criterion first.",
+  );
+  const confirm2 = within(dialog2).getByRole("button", {
+    name: "Confirm and schedule",
+  }) as HTMLButtonElement;
+  expect(confirm2.disabled).toBe(true);
+  expect(calls.some(([name]) => name === "loopAct")).toBe(false);
+});
+
+test("CYC-654 shows documents-updated-after-scheduling hint on board card and drawer and surfaces pin_failed reason", async () => {
+  const updatedDoc = {
+    id: "doc-2",
+    projectKey: "CYC",
+    path: "tickets/CYC-944/design.md",
+    createdBy: "alice",
+    createdAt: "2026-12-10T00:00:00Z",
+    latestVersion: 2,
+    linkedBy: "alice",
+    linkedAt: "2026-12-10T00:00:00Z",
+    pinnedVersion: 1,
+    updatedAfterPin: true,
+  };
+  const pin = {
+    projectKey: "CYC",
+    ticketKey: "CYC-944",
+    documentId: "doc-2",
+    path: "tickets/CYC-944/design.md",
+    pinnedVersion: 1,
+    latestVersion: 2,
+    updatedAfterPin: true,
+    pinnedBy: "alice",
+    pinnedAt: "2026-12-10T01:00:00Z",
+  };
+  const todoCard: LoopTicket = {
+    ...ticket(944, "Todo"),
+    docUpdatedAfterPin: true,
+    documents: [updatedDoc],
+  };
+  const failingCard: LoopTicket = {
+    ...ticket(945, "Backlog"),
+    pending: { reason: "Ready" },
+    actions: ["approve"],
+    criteriaCount: 1,
+    readiness: { ok: true, missing: [] },
+    documents: [updatedDoc],
+  };
+  const { user } = await mountBoard({
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({ Todo: [todoCard], Backlog: [failingCard] }) },
+    loopTickets: {
+      "CYC-944": detailOf(todoCard, {
+        documents: [updatedDoc],
+        documentPins: [pin],
+        docUpdatedAfterPin: true,
+      }),
+    },
+    loopTicketDocuments: (_project, id) =>
+      id === "CYC-944" ? { kind: "ok", documents: [updatedDoc] } : { kind: "ok", documents: [] },
+    loopAct: { kind: "failed", reason: "pin_failed", message: "gateway unavailable" },
+  });
+
+  const todoRegion = await screen.findByRole("region", { name: "Todo" });
+  expect(within(todoRegion).getByText("Documents updated after scheduling")).toBeTruthy();
+
+  await user.click(within(todoRegion).getByRole("button", { name: "Ticket 944" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-944" });
+  expect(
+    await within(drawer).findByText(
+      "One or more linked documents have a newer version than the one pinned when scheduled.",
+    ),
+  ).toBeTruthy();
+  expect(await within(drawer).findByText("Pinned v1")).toBeTruthy();
+
+  await user.keyboard("{Escape}");
+  await switchKanbanView(user, "Backlog");
+  const backlogRegion = await screen.findByRole("region", { name: "Backlog" });
+  await user.click(
+    within(backlogRegion).getByRole("button", { name: "Confirm and schedule CYC-945" }),
+  );
+  const dialog = await screen.findByRole("alertdialog");
+  await user.click(within(dialog).getByRole("button", { name: "Confirm and schedule" }));
+  expect(
+    await within(dialog).findByText(/failed to pin document versions.*gateway unavailable/i),
+  ).toBeTruthy();
+});
+
+test("CYC-654 fresh ticket detail docUpdatedAfterPin=false overrides stale board summary, and zh-CN copy matches", async () => {
+  const staleTodoCard: LoopTicket = {
+    ...ticket(946, "Todo"),
+    docUpdatedAfterPin: true,
+  };
+  const missingPriorityCard: LoopTicket = {
+    identifier: "CYC-947",
+    title: "Ticket 947",
+    priority: null,
+    column: "Backlog",
+    pending: { reason: "Needs priority" },
+    actions: ["approve"],
+    criteriaCount: 2,
+    readiness: { ok: false, missing: ["missing_priority"] },
+    documents: [],
+  };
+  const user = userEvent.setup();
+  const fake = fakeBridge({
+    connected: true,
+    preferences: { language: "zh-CN" },
+    loopProjects: { kind: "ok", projects: [cycle] },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopBoards: { CYC: withTickets({ Todo: [staleTodoCard], Backlog: [missingPriorityCard] }) },
+    loopTickets: {
+      "CYC-946": detailOf(staleTodoCard, {
+        documents: [],
+        documentPins: [],
+        docUpdatedAfterPin: false,
+      }),
+    },
+  });
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "看板" }));
+
+  const todoRegion = await screen.findByRole("region", { name: "Todo" });
+  expect(within(todoRegion).getByText("文档排产后有更新")).toBeTruthy();
+
+  await user.click(within(todoRegion).getByRole("button", { name: "Ticket 946" }));
+  const drawer = await screen.findByRole("complementary", { name: "CYC-946" });
+  await within(drawer).findByText("Ticket 946");
+  expect(drawer.querySelector('[data-slot="loop-doc-updated-callout"]')).toBeNull();
+
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("radio", { name: /^需求池/ }));
+  const backlogRegion = await screen.findByRole("region", { name: "需求池" });
+  await user.click(within(backlogRegion).getByRole("button", { name: "确认并排产 CYC-947" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("暂不能排产：请先设置优先级。");
+  expect(
+    (within(dialog).getByRole("button", { name: "确认并排产" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
 });

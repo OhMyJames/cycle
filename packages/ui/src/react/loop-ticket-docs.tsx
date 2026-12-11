@@ -7,11 +7,12 @@ import type {
   LoopLegacyDocument,
   LoopTicketDocument,
   LoopTicketDocumentFailure,
+  LoopTicketDocumentPin,
 } from "../api.ts";
 import type { Translator } from "../i18n.ts";
 import { FormDialog } from "./dialogs.tsx";
 import { useI18n } from "./i18n.tsx";
-import { AttachIcon, ChevronRightIcon, PlusIcon } from "./icons.tsx";
+import { AttachIcon, ChevronRightIcon, PlusIcon, WarningIcon } from "./icons.tsx";
 import { AreaField, SimpleSelect, TextField } from "./page-primitives.tsx";
 import { PathLabel } from "./panel-parts.tsx";
 import { StateBlock } from "./state-block.tsx";
@@ -286,6 +287,8 @@ export function TicketDocumentsSection({
   identifier,
   locationId,
   legacyDocuments,
+  documentPins,
+  onChanged,
   closing = false,
   version,
 }: {
@@ -293,6 +296,8 @@ export function TicketDocumentsSection({
   identifier: string;
   locationId?: string | undefined;
   legacyDocuments?: readonly LoopLegacyDocument[] | undefined;
+  documentPins?: readonly LoopTicketDocumentPin[] | undefined;
+  onChanged?: (() => void) | undefined;
   closing?: boolean;
   version: number;
 }) {
@@ -331,6 +336,10 @@ export function TicketDocumentsSection({
   }, [store, projectKey, identifier, version, round, closing]);
 
   const docs = load.state === "ok" ? load.documents : [];
+  const pinByDoc = useMemo(
+    () => new Map((documentPins ?? []).map((pin) => [pin.documentId, pin])),
+    [documentPins],
+  );
   const attachedIds = useMemo(() => new Set(docs.map((d) => d.id)), [docs]);
   const activeLegacy = useMemo(
     () => (legacyDocuments ?? []).filter((d) => !d.archived),
@@ -340,6 +349,7 @@ export function TicketDocumentsSection({
   const reload = () => {
     setActionProblem(undefined);
     setRound((n) => n + 1);
+    onChanged?.();
   };
 
   const handleOpen = (doc: LoopTicketDocument) => {
@@ -369,6 +379,7 @@ export function TicketDocumentsSection({
           : prev,
       );
       setRound((n) => n + 1);
+      onChanged?.();
     } finally {
       setDetachingId(undefined);
     }
@@ -435,34 +446,50 @@ export function TicketDocumentsSection({
         </p>
       ) : (
         <ul data-slot="loop-docs-list">
-          {docs.map((doc) => (
-            <li key={doc.id} data-slot="loop-doc-row">
-              <button
-                type="button"
-                data-slot="loop-doc-open"
-                data-opens="doc"
-                aria-label={t("loop.docs.openAria", { path: doc.path })}
-                onClick={() => handleOpen(doc)}
-              >
-                <PathLabel path={doc.path} />
-                <span data-slot="loop-doc-meta">
-                  <span data-slot="loop-doc-version">
-                    {t("loop.docs.version", { version: doc.latestVersion })}
+          {docs.map((doc) => {
+            const pin = pinByDoc.get(doc.id);
+            const pinnedVersion = doc.pinnedVersion ?? pin?.pinnedVersion ?? null;
+            const updatedAfterPin = doc.updatedAfterPin ?? pin?.updatedAfterPin ?? false;
+            return (
+              <li key={doc.id} data-slot="loop-doc-row">
+                <button
+                  type="button"
+                  data-slot="loop-doc-open"
+                  data-opens="doc"
+                  aria-label={t("loop.docs.openAria", { path: doc.path })}
+                  onClick={() => handleOpen(doc)}
+                >
+                  <PathLabel path={doc.path} />
+                  <span data-slot="loop-doc-meta">
+                    {updatedAfterPin ? (
+                      <span data-slot="loop-doc-updated-badge">
+                        <WarningIcon size={12} />
+                        <span>{t("loop.docs.updatedAfterPin")}</span>
+                      </span>
+                    ) : null}
+                    {pinnedVersion !== null ? (
+                      <span data-slot="loop-doc-pinned">
+                        {t("loop.docs.pinnedVersion", { version: pinnedVersion })}
+                      </span>
+                    ) : null}
+                    <span data-slot="loop-doc-version">
+                      {t("loop.docs.version", { version: doc.latestVersion })}
+                    </span>
+                    <ChevronRightIcon size={13} />
                   </span>
-                  <ChevronRightIcon size={13} />
-                </span>
-              </button>
-              <Button
-                data-variant="ghost"
-                data-kind="loop-doc-detach"
-                disabled={detachingId !== undefined}
-                aria-label={t("loop.docs.detachAria", { path: doc.path })}
-                onClick={() => void handleDetach(doc)}
-              >
-                {t("loop.docs.detach")}
-              </Button>
-            </li>
-          ))}
+                </button>
+                <Button
+                  data-variant="ghost"
+                  data-kind="loop-doc-detach"
+                  disabled={detachingId !== undefined}
+                  aria-label={t("loop.docs.detachAria", { path: doc.path })}
+                  onClick={() => void handleDetach(doc)}
+                >
+                  {t("loop.docs.detach")}
+                </Button>
+              </li>
+            );
+          })}
         </ul>
       )}
 

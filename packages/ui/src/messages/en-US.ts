@@ -890,13 +890,26 @@ export const enUS = {
   "loop.stage.blocked": "Blocked",
   "loop.stage.done": "Done",
   "loop.more": "Show {count} more",
-  "loop.act.approve": "Approve",
+  "loop.act.approve": "Confirm and schedule",
   "loop.act.return": "Return",
   "loop.act.to_backlog": "Back to Backlog",
   "loop.act.to_todo": "Back to Todo",
-  "loop.approve.title": "Approve {id}?",
+  "loop.approve.title": "Confirm and schedule {id}?",
   "loop.approve.body":
-    "It moves to Todo and gets the auto label, so Loop can take it on its next round.",
+    "Pins linked documents at their current versions, moves the ticket to Todo, and adds the auto label so Loop can take it.",
+  "loop.schedule.priority": "Priority",
+  "loop.schedule.priorityMissing": "Not set",
+  "loop.schedule.criteria": "Acceptance criteria",
+  "loop.schedule.criteriaCount": "{count} items",
+  "loop.schedule.criteriaOne": "1 item",
+  "loop.schedule.criteriaMissing": "None",
+  "loop.schedule.documents": "Linked documents to pin",
+  "loop.schedule.documentsNone": "None (can schedule without documents)",
+  "loop.schedule.missing.priority": "Cannot schedule yet: set a priority first.",
+  "loop.schedule.missing.criteria":
+    "Cannot schedule yet: add at least one acceptance criterion first.",
+  "loop.schedule.missing.both":
+    "Cannot schedule yet: set a priority and add at least one acceptance criterion first.",
   "loop.to_backlog.title": "Back to Backlog · {id}",
   "loop.to_backlog.body":
     "The ticket moves back to Backlog and loses its auto label, so Loop stops taking it.",
@@ -922,7 +935,7 @@ export const enUS = {
   "loop.pending.approve.body":
     "They move to Todo and get the auto label, so Loop can take them on its next rounds.",
   "loop.pending.done": "Done: {ok} succeeded, {skipped} skipped, {failed} failed.",
-  "loop.fail.unconfirmed": "Not approved: it was not confirmed.",
+  "loop.fail.unconfirmed": "Not scheduled: it was not confirmed.",
   "loop.fail.no_server": "Nothing was changed: the Loop server is not running.",
   "loop.fail.forbidden": "Nothing was changed: itsaplan did not accept this from Loop.",
   "loop.fail.conflict":
@@ -933,6 +946,10 @@ export const enUS = {
   "loop.fail.not_found": "Nothing was changed: this ticket was not found. Read the board again.",
   "loop.fail.invalid_verify":
     "Nothing was changed: one of the verify commands is not on Loop's allowlist.",
+  "loop.fail.missing_priority": "Cannot schedule: the ticket has no priority.",
+  "loop.fail.missing_criteria": "Cannot schedule: the ticket has no acceptance criteria.",
+  "loop.fail.pin_failed": "Not scheduled: failed to pin document versions. Nothing was changed.",
+  "loop.fail.withDetail": "{reason} ({detail})",
   "loop.fail.offline":
     "Nothing was changed: itsaplan could not be reached. Check the connection and try again.",
   "loop.fail.refused": "Nothing was changed: itsaplan refused the change.",
@@ -1049,6 +1066,10 @@ export const enUS = {
   "loop.docs.legacyTitle": "Legacy documents",
   "loop.docs.legacyNote": "Read-only documents from itsaplan.",
   "loop.docs.version": "v{version}",
+  "loop.docs.pinnedVersion": "Pinned v{version}",
+  "loop.docs.updatedAfterPin": "Documents updated after scheduling",
+  "loop.docs.updatedAfterPinNote":
+    "One or more linked documents have a newer version than the one pinned when scheduled.",
   "loop.docs.fail.noLocation": "No connected location is available to read documents.",
   "loop.docs.fail.no_server": "Loop is not connected.",
   "loop.docs.fail.unreachable": "Could not reach the server.",

@@ -32,6 +32,11 @@ export {
   workerSpecs,
 } from "./loop.ts";
 export { daemonWorkspace } from "./ports/daemon-workspace.ts";
+export {
+  createGatewayTicketDocuments,
+  type GatewayTicketDocumentsOptions,
+  type TicketDocumentsPort,
+} from "./ports/documents.ts";
 export { initDeliveryRepo } from "./ports/git.ts";
 export {
   DaemonSessions,

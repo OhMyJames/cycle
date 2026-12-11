@@ -54,6 +54,7 @@ import {
   ColumnAge,
   CreateTicketDialog,
   formatEligibility,
+  hasDocUpdatedAfterPin,
   type OpenTicketChat,
   PRIORITIES,
   PriorityBadge,
@@ -271,6 +272,12 @@ function TicketCard({
         ) : null}
       </div>
       <TicketTitleBtn ticket={ticket} onOpen={onOpen} />
+      {!finished && hasDocUpdatedAfterPin(ticket) ? (
+        <p data-slot="loop-doc-updated-hint">
+          <WarningIcon size={12} />
+          <span>{t("loop.docs.updatedAfterPin")}</span>
+        </p>
+      ) : null}
       {!finished && ticket.pending?.reason ? (
         <p data-slot="loop-pending-reason">{ticket.pending.reason}</p>
       ) : null}
@@ -406,6 +413,12 @@ function CompactTicketRow({
       <TicketTitleBtn ticket={ticket} onOpen={onOpen} />
       <span data-slot="loop-row-meta">
         {ticket.phase ? <TicketStage phase={ticket.phase} compact /> : null}
+        {!finished && hasDocUpdatedAfterPin(ticket) ? (
+          <span data-slot="loop-doc-updated-badge" title={t("loop.docs.updatedAfterPin")}>
+            <WarningIcon size={12} />
+            <span>{t("loop.docs.updatedAfterPin")}</span>
+          </span>
+        ) : null}
         {isPending ? (
           <span
             data-slot="loop-pending-dot"

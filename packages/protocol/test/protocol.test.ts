@@ -51,6 +51,8 @@ import {
   LOOP_TICKET_DOCUMENTS_LIST,
   LOOP_TICKETS_CREATE,
   LOOP_TICKETS_UPDATE,
+  LoopApproveReadinessReasonSchema,
+  LoopApproveReadinessSchema,
   LoopCardSchema,
   LoopColumnSchema,
   LoopDocumentRecordSchema,
@@ -58,6 +60,7 @@ import {
   LoopDocumentTicketsListParamsSchema,
   LoopDocumentTicketsListResultSchema,
   LoopDocumentVersionRecordSchema,
+  LoopFailReasonSchema,
   LoopGraphActionSchema,
   LoopGraphActParamsSchema,
   LoopGraphActResultSchema,
@@ -71,6 +74,10 @@ import {
   LoopTicketChangeRecordSchema,
   LoopTicketDetailSchema,
   LoopTicketDocumentErrorSchema,
+  LoopTicketDocumentPinInputSchema,
+  LoopTicketDocumentPinSchema,
+  LoopTicketDocumentPinsListResultSchema,
+  LoopTicketDocumentPinsReleaseResultSchema,
   LoopTicketDocumentSchema,
   LoopTicketDocumentsAttachParamsSchema,
   LoopTicketDocumentsAttachResultSchema,
@@ -80,6 +87,7 @@ import {
   LoopTicketDocumentsDetachResultSchema,
   LoopTicketDocumentsListParamsSchema,
   LoopTicketDocumentsListResultSchema,
+  LoopTicketResultSchema,
   LoopTicketsCreateParamsSchema,
   LoopTicketsCreateResultSchema,
   LoopTicketsUpdateParamsSchema,
@@ -1396,6 +1404,117 @@ test("ticket document link schemas validate params, results, and gateway errors"
     error: "not_found",
   });
   expect(LoopTicketDocumentErrorSchema.safeParse({ error: "" }).success).toBe(false);
+});
+
+test("ticket document pin schemas, approve readiness reasons, and docUpdatedAfterPin flag", () => {
+  const pin = {
+    projectKey: "infra.CYC",
+    ticketKey: "CYC-654",
+    documentId: "doc-1",
+    path: "docs/spec.md",
+    pinnedVersion: 2,
+    latestVersion: 3,
+    updatedAfterPin: true,
+    pinnedBy: "u-1",
+    pinnedAt: "2026-12-10T00:05:00.000Z",
+  };
+  expect(LoopTicketDocumentPinSchema.parse(pin)).toEqual(pin);
+  expect(LoopTicketDocumentPinSchema.safeParse({ ...pin, pinnedVersion: 0 }).success).toBe(false);
+  expect(LoopTicketDocumentPinInputSchema.parse({ documentId: " doc-1 ", version: 2 })).toEqual({
+    documentId: "doc-1",
+    version: 2,
+  });
+  expect(
+    LoopTicketDocumentPinInputSchema.safeParse({ documentId: "doc-1", version: 0 }).success,
+  ).toBe(false);
+  expect(LoopTicketDocumentPinsListResultSchema.parse({ pins: [pin] })).toEqual({ pins: [pin] });
+  expect(LoopTicketDocumentPinsReleaseResultSchema.parse({ released: 2 })).toEqual({ released: 2 });
+  expect(LoopTicketDocumentPinsReleaseResultSchema.safeParse({ released: -1 }).success).toBe(false);
+
+  expect(LoopApproveReadinessReasonSchema.parse("missing_priority")).toBe("missing_priority");
+  expect(LoopApproveReadinessReasonSchema.parse("missing_criteria")).toBe("missing_criteria");
+  expect(LoopApproveReadinessReasonSchema.safeParse("other").success).toBe(false);
+
+  expect(LoopFailReasonSchema.parse("missing_priority")).toBe("missing_priority");
+  expect(LoopFailReasonSchema.parse("missing_criteria")).toBe("missing_criteria");
+  expect(LoopFailReasonSchema.parse("pin_failed")).toBe("pin_failed");
+
+  expect(
+    LoopTicketResultSchema.parse({
+      key: "CYC-654",
+      status: "failed",
+      reason: "missing_priority",
+      missing: ["missing_priority", "missing_criteria"],
+      message: "missing priority and criteria",
+    }),
+  ).toEqual({
+    key: "CYC-654",
+    status: "failed",
+    reason: "missing_priority",
+    missing: ["missing_priority", "missing_criteria"],
+    message: "missing priority and criteria",
+  });
+
+  const cardWithFlag = LoopCardSchema.parse({
+    key: "CYC-654",
+    title: "Confirm and schedule",
+    type: "Feature",
+    priority: "high",
+    pendingReason: null,
+    labels: [],
+    phase: null,
+    documents: [
+      {
+        id: "doc-1",
+        projectKey: "infra.CYC",
+        path: "tickets/CYC-654/spec.md",
+        createdBy: "u1",
+        createdAt: "2026-12-10T00:00:00.000Z",
+        latestVersion: 2,
+        linkedBy: "u1",
+        linkedAt: "2026-12-10T00:00:00.000Z",
+        pinnedVersion: 1,
+        updatedAfterPin: true,
+      },
+    ],
+    criteriaCount: 2,
+    readiness: { ok: true, missing: [] },
+    docUpdatedAfterPin: true,
+  });
+  expect(cardWithFlag.docUpdatedAfterPin).toBe(true);
+  expect(cardWithFlag.criteriaCount).toBe(2);
+  expect(cardWithFlag.readiness).toEqual({ ok: true, missing: [] });
+  expect(cardWithFlag.documents).toHaveLength(1);
+
+  expect(
+    LoopApproveReadinessSchema.parse({
+      ok: false,
+      missing: ["missing_priority", "missing_criteria"],
+    }),
+  ).toEqual({ ok: false, missing: ["missing_priority", "missing_criteria"] });
+  expect(LoopApproveReadinessSchema.safeParse({ ok: false, missing: ["other"] }).success).toBe(
+    false,
+  );
+
+  const detailWithPins = LoopTicketDetailSchema.parse({
+    identifier: "CYC-654",
+    title: "Confirm and schedule",
+    column: "Todo",
+    body: "",
+    priority: "high",
+    actions: [],
+    chat: "none",
+    acceptance: [],
+    links: [],
+    documents: cardWithFlag.documents,
+    documentPins: [pin],
+    docUpdatedAfterPin: true,
+    readiness: { ok: false, missing: ["missing_criteria"] },
+  });
+  expect(detailWithPins.docUpdatedAfterPin).toBe(true);
+  expect(detailWithPins.documentPins).toEqual([pin]);
+  expect(detailWithPins.documents).toEqual(cardWithFlag.documents);
+  expect(detailWithPins.readiness).toEqual({ ok: false, missing: ["missing_criteria"] });
 });
 
 test("loop/graph/validate schemas validate params and results", () => {

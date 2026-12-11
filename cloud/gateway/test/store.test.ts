@@ -58,6 +58,7 @@ describe("migrations", () => {
         "audit_logs",
         "auth_sessions",
         "document_ticket_links",
+        "document_ticket_pins",
         "document_versions",
         "documents",
         "gateway_tokens",
