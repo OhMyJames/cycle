@@ -2116,6 +2116,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     });
   const spec = run.dev.fullFlowDocs.length ? (await docTexts(c, ["Spec"]))?.spec : undefined;
   const artifactDocs = artifactDocsOf(run);
+  const resultDoc = run.dev.resultDoc?.content;
   const context = {
     kind: "ticket" as const,
     issue,
@@ -2125,6 +2126,7 @@ async function review(x: Dev, c: Ctx): Promise<{ prUrl: string; autoMerge: boole
     ...(config.autoMerge ? {} : { held: true }),
     ...(spec ? { spec } : {}),
     ...(artifactDocs?.length ? { artifactDocs } : {}),
+    ...(resultDoc ? { resultDoc } : {}),
   };
   const reviewInput: ReviewInput = {
     repo: parsedPr?.repo ?? "",

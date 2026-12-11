@@ -214,6 +214,7 @@ type TicketReviewCtx = {
   held?: boolean;
   spec?: string;
   artifactDocs?: readonly PromptArtifactDoc[];
+  resultDoc?: string;
 };
 export type ReviewContext = TicketReviewCtx | { kind: "pr"; title: string; body: string };
 
@@ -230,6 +231,7 @@ export const reviewBrief = (
   held = false,
   spec?: string,
   artifactDocs?: readonly PromptArtifactDoc[],
+  resultDoc?: string,
 ) => {
   const res = resolvedFiles.length
     ? `\nThe base branch was merged into this branch and the loop's Dev resolved conflicts in: ${resolvedFiles.join(", ")}. The merge commit is not a change of the work item: read how each of those files was resolved (both sides kept where they should be, nothing of the base or of the work item lost) and judge the merged result.\n`
@@ -237,7 +239,10 @@ export const reviewBrief = (
   const unexp = unexpectedFiles.length
     ? `\n${G.formatUnexpectedFilesNotice(unexpectedFiles).trimEnd()}\n`
     : "";
-  const extra = `${res}${unexp}\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n`;
+  const resDoc = resultDoc?.trim()
+    ? `\nThe result document (written for a person after QA):\n${docBlock("Result document", resultDoc)}\nYou MUST compare this result document against the actual diff and the criteria evidence above. If the result document disagrees with what was changed, states something false, or omits an uncertainty, do NOT choose "merge" — choose "reject" or "escalate" and list every discrepancy as a blocker or major finding in "findings".\n`
+    : "";
+  const extra = `${res}${unexp}\nThe criteria, each run by the loop, with its result:\n${criteriaTable(criteria, true)}\n${resDoc}`;
   return renderReview({
     inst,
     prUrl,
@@ -277,6 +282,7 @@ export const reviewContextBrief = (
         ctx.held === true,
         ctx.spec,
         ctx.artifactDocs,
+        ctx.resultDoc,
       )
     : renderReview({
         inst,

@@ -195,6 +195,16 @@ export async function reviewTask(h: F.FlowHost, input: ReviewInput): Promise<Rev
       name: wtName,
     };
     const [agent, { instructions }] = [sessionAgent(config, "review"), config.roles.review];
+    const storedRun =
+      input.context.kind === "ticket" && input.context.resultDoc === undefined
+        ? store.load(key)
+        : undefined;
+    const storedResultDoc =
+      storedRun?.kind === "dev" ? storedRun.dev.resultDoc?.content : undefined;
+    const reviewContext: ReviewContext =
+      input.context.kind === "ticket" && input.context.resultDoc === undefined && storedResultDoc
+        ? { ...input.context, resultDoc: storedResultDoc }
+        : input.context;
     let [tried, lastFailure, diff] = [0, null as string | null, undefined as string | undefined];
     const runAttempt = async (
       attempt: number,
@@ -223,7 +233,7 @@ export async function reviewTask(h: F.FlowHost, input: ReviewInput): Promise<Rev
             : undefined;
         const prompt = P.reviewContextBrief(
           instructions,
-          input.context,
+          reviewContext,
           input.prRef,
           diff,
           countedChecks,

@@ -16,3 +16,5 @@ You are READ-ONLY. Do not edit, create, delete, commit, push, merge, or comment 
 Read REVIEW.md and AGENTS.md in full first. Judge this PR strictly against REVIEW.md (and the rules and red lines in AGENTS.md). Judge a change to any file, AGENTS.md and cloud/loop/ included, on its actual risk per REVIEW.md.
 
 Verify before you judge; do not conclude from the diff alone. Open the changed files and relevant callers/tests in full, and confirm the change matches REVIEW.md and what it is meant to do (the work item, or the pull request's own description) in meaning.
+
+When a result document is provided, compare it against the actual diff and the loop-run criteria evidence. If the result document disagrees with what was changed, states something false, or omits an uncertainty, do not choose `merge`: choose `reject` or `escalate` and list every discrepancy as a `blocker` or `major` finding in `findings`.
