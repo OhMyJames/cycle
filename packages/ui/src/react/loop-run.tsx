@@ -143,6 +143,7 @@ export function RunWorkflow({
   awaitingReview = false,
   hasGraph = false,
   onChanged,
+  onOpenSession,
 }: {
   projectKey: string;
   identifier: string;
@@ -150,6 +151,7 @@ export function RunWorkflow({
   awaitingReview?: boolean;
   hasGraph?: boolean;
   onChanged: () => void;
+  onOpenSession?: ((sessionId: string, title?: string) => void) | undefined;
 }) {
   const { t } = useI18n();
   const store = useAppStore();
@@ -292,21 +294,33 @@ export function RunWorkflow({
       ) : null}
       {run.sessions.length > 0 ? (
         <section data-slot="loop-run-sessions" aria-label={t("loop.run.sessions")}>
-          {run.sessions.map((s) => (
-            <Button
-              key={`${s.kind}:${s.id}`}
-              data-variant="outline"
-              data-kind="loop-run-session"
-              onClick={() => setMissingSession(!store.joinLoopSession(s.id))}
-            >
-              <MessageIcon size={12} />
-              <span>
-                {KNOWN_SESSION_KINDS.has(s.kind)
-                  ? t(`loop.run.session.${s.kind}`)
-                  : t("loop.run.session.other", { kind: s.kind })}
-              </span>
-            </Button>
-          ))}
+          {run.sessions.map((s) => {
+            const label = KNOWN_SESSION_KINDS.has(s.kind)
+              ? t(`loop.run.session.${s.kind}`)
+              : t("loop.run.session.other", { kind: s.kind });
+            return (
+              <Button
+                key={`${s.kind}:${s.id}`}
+                data-variant="outline"
+                data-kind="loop-run-session"
+                onClick={() => {
+                  if (store.joinLoopSession(s.id)) {
+                    setMissingSession(false);
+                    return;
+                  }
+                  if (onOpenSession !== undefined) {
+                    setMissingSession(false);
+                    onOpenSession(s.id, `[${identifier}] ${label}`);
+                    return;
+                  }
+                  setMissingSession(true);
+                }}
+              >
+                <MessageIcon size={12} />
+                <span>{label}</span>
+              </Button>
+            );
+          })}
         </section>
       ) : null}
       {missingSession ? (

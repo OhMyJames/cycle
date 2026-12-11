@@ -4,6 +4,7 @@ export {
   LoopApiHandler,
   type ProjectApi,
   type ProjectScope,
+  sessionOfId,
 } from "./api.ts";
 export { loadTicketArtifactDocs } from "./artifact-docs.ts";
 export { type ProjectUnit, type SetUpOptions, setUpProject } from "./assemble.ts";

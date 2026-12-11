@@ -436,6 +436,140 @@ export const dismissNotices = async (
   return done({ kind: "ok", dismissed: res.data.dismissed });
 };
 
+const nonEmptyId = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+
+const sessionReadFailOf = (r: string | undefined): UI.LoopSessionReadFailure => {
+  const p = LP.LoopSessionReadFailReasonSchema.safeParse(r);
+  if (p.success) return p.data;
+  if (r === "offline") return "executor_offline";
+  if (r === "not_found") return "session_not_found";
+  return "unreachable";
+};
+
+const permissionAnswerFailOf = (r: string | undefined): UI.LoopPermissionAnswerFailure => {
+  const p = LP.LoopPermissionAnswerFailReasonSchema.safeParse(r);
+  if (p.success) return p.data;
+  if (r === "offline") return "executor_offline";
+  return "refused";
+};
+
+export const readLoopSession = async (
+  l: LoopOpt,
+  k: unknown,
+  sessionId: unknown,
+  options: unknown,
+  t: Track,
+): Promise<UI.LoopSessionAnswer> => {
+  if (!validKey(k) || !nonEmptyId(sessionId)) return fail("unreachable");
+  const rawLimit =
+    typeof options === "object" && options !== null
+      ? (options as { limit?: unknown }).limit
+      : undefined;
+  const background =
+    typeof options === "object" &&
+    options !== null &&
+    (options as { background?: unknown }).background === true;
+  const limit =
+    typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 200
+      ? rawLimit
+      : undefined;
+  const done = tap<UI.LoopSessionAnswer>((r) => {
+    if (background) return;
+    t("loop_session_read", {
+      result: r.kind === "ok" ? "ok" : r.reason,
+      pending_count: r.kind === "ok" ? r.pendingPermissions.length : 0,
+      truncated: r.kind === "ok" ? r.truncated : false,
+    });
+  });
+  if (!l) return done(fail("no_server"));
+  const c = await callLoop(l.gateway, LP.LOOP_SESSION_GET, {
+    project: k,
+    sessionId,
+    ...opt("limit", limit),
+  });
+  if (c.kind === "no_server") return done(fail("no_server"));
+  if (c.kind === "error")
+    return done(fail(c.code === -32601 ? "unsupported" : sessionReadFailOf(c.reason)));
+  const p = LP.LoopSessionGetResultSchema.safeParse(c.result);
+  if (!p.success) return done(fail("unreachable"));
+  if (p.data.status === "failed") {
+    return done({
+      kind: "failed",
+      reason: p.data.reason,
+      ...opt("message", p.data.message),
+    });
+  }
+  return done({
+    kind: "ok",
+    sessionId: p.data.sessionId,
+    state: p.data.state,
+    entries: p.data.entries.map((e) => ({
+      seq: e.seq,
+      kind: e.kind,
+      text: e.text,
+      ...opt("title", e.title),
+      ...opt("toolKind", e.toolKind),
+      ...opt("status", e.status),
+      ...opt("at", e.at),
+    })),
+    truncated: p.data.truncated,
+    pendingPermissions: p.data.pendingPermissions.map((perm) => ({
+      requestId: perm.requestId,
+      title: perm.title,
+      tool: perm.tool,
+      ...opt("command", perm.command),
+      ...opt("role", perm.role),
+    })),
+  });
+};
+
+export const answerLoopPermission = async (
+  l: LoopOpt,
+  k: unknown,
+  sessionId: unknown,
+  requestId: unknown,
+  decision: unknown,
+  t: Track,
+): Promise<UI.LoopPermissionAnswerResult> => {
+  const parsedDecision = LP.LoopPermissionDecisionSchema.safeParse(decision);
+  if (!validKey(k) || !nonEmptyId(sessionId) || !nonEmptyId(requestId) || !parsedDecision.success) {
+    return fail("refused");
+  }
+  const done = tap<UI.LoopPermissionAnswerResult>((r) =>
+    t("loop_permission_answered", {
+      decision: parsedDecision.data,
+      result: r.kind === "ok" ? "ok" : r.reason,
+    }),
+  );
+  if (!l) return done(fail("no_server"));
+  const c = await callLoop(l.gateway, LP.LOOP_SESSION_PERMISSION_ANSWER, {
+    project: k,
+    sessionId,
+    requestId,
+    decision: parsedDecision.data,
+    actor: actorOf(l),
+    actorKind: "desktop",
+  });
+  if (c.kind === "no_server") return done(fail("no_server"));
+  if (c.kind === "error")
+    return done(fail(c.code === -32601 ? "unsupported" : permissionAnswerFailOf(c.reason)));
+  const p = LP.LoopSessionPermissionAnswerResultSchema.safeParse(c.result);
+  if (!p.success) return done(fail("refused"));
+  if (p.data.status === "failed") {
+    return done({
+      kind: "failed",
+      reason: p.data.reason,
+      ...opt("message", p.data.message),
+    });
+  }
+  return done({
+    kind: "ok",
+    sessionId: p.data.sessionId,
+    requestId: p.data.requestId,
+    decision: p.data.decision,
+  });
+};
+
 export const actOnMany = async (
   l: LoopOpt,
   k: unknown,
@@ -493,7 +627,9 @@ type TrackName =
   | "loop_run_cancelled"
   | "loop_intents_retried"
   | "loop_notices_dismissed"
-  | "loop_operator_action_undone";
+  | "loop_operator_action_undone"
+  | "loop_session_read"
+  | "loop_permission_answered";
 export type Track = <N extends TrackName>(event: N, props: EventProps<N>) => void;
 
 const readTicket = async (

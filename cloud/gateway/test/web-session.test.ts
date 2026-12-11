@@ -203,10 +203,13 @@ describe("criterion 2: cookie security attributes, opaque hashed id, rotation & 
     expect(setCookie).toContain(`Path=${PREFIX}`);
 
     const rawId = cookieValue(setCookie);
-    expect(rawId.length).toBeGreaterThanOrEqual(32);
+    expect(rawId).toMatch(/^[A-Za-z0-9_-]{32,}$/);
     expect(rawId).not.toContain(".");
-    expect(rawId.toLowerCase()).not.toContain("ada");
+    const decoded = Buffer.from(rawId, "base64url").toString("utf8").toLowerCase();
+    expect(rawId.toLowerCase()).not.toContain("ada@example.com");
     expect(rawId.toLowerCase()).not.toContain("authentik");
+    expect(decoded).not.toContain("ada@example.com");
+    expect(decoded).not.toContain("authentik");
 
     const stored = store.getWebSessionAuthByHash(sha256Hex(rawId));
     expect(stored).not.toBeNull();

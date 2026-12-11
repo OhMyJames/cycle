@@ -177,6 +177,33 @@ export const EVENTS = {
     from: z.enum(["console", "board"]),
   }),
   loop_session_joined: o({}),
+  loop_session_read: o({
+    result: z.enum([
+      "ok",
+      "executor_offline",
+      "session_not_found",
+      "forbidden",
+      "no_server",
+      "unsupported",
+      "unreachable",
+    ]),
+    pending_count: count,
+    truncated: z.boolean(),
+  }),
+  loop_permission_answered: o({
+    decision: z.enum(["approve", "deny"]),
+    result: z.enum([
+      "ok",
+      "already_answered",
+      "session_ended",
+      "executor_offline",
+      "not_found",
+      "forbidden",
+      "no_server",
+      "unsupported",
+      "refused",
+    ]),
+  }),
   loop_run_viewed: o({
     kind: z.enum(["dev", "research"]),
     state: z.enum(["active", "blocked", "done"]),

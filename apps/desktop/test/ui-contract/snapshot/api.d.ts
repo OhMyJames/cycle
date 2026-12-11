@@ -1166,6 +1166,11 @@ export type AppApi = {
     loopRetryIntents(projectKey: string, identifier: string): Promise<LoopRetryIntentsResult>;
     loopNotices(projectKey: string): Promise<LoopNoticesAnswer>;
     loopDismissNotices(projectKey: string, target: LoopDismissNoticesTarget): Promise<LoopDismissNoticesResult>;
+    loopSession(projectKey: string, sessionId: string, options?: {
+        limit?: number;
+        background?: boolean;
+    }): Promise<LoopSessionAnswer>;
+    loopAnswerPermission(projectKey: string, sessionId: string, requestId: string, decision: LoopPermissionDecision): Promise<LoopPermissionAnswerResult>;
     loopChat(projectKey: string, identifier: string, agent?: string, surface?: LoopSurface): Promise<LoopChatResult>;
     loopProjectChat(projectKey: string, agent?: string): Promise<LoopProjectChatResult>;
     loopAct(projectKey: string, identifier: string, action: LoopAction, confirmed?: boolean, reason?: string, surface?: LoopSurface, options?: LoopActOptions): Promise<LoopActResult>;
@@ -1557,6 +1562,49 @@ export type LoopDismissNoticesResult = {
 } | {
     kind: "failed";
     reason: LoopDismissNoticesFailure;
+};
+export type LoopSessionState = "active" | "waiting" | "idle" | "ended";
+export type LoopSessionEntryKind = "user" | "assistant" | "thought" | "tool" | "notice";
+export type LoopSessionEntry = {
+    seq: number;
+    kind: LoopSessionEntryKind;
+    text: string;
+    title?: string;
+    toolKind?: string;
+    status?: string;
+    at?: string;
+};
+export type LoopPendingPermission = {
+    requestId: string;
+    title: string;
+    tool: string;
+    command?: string;
+    role?: string;
+};
+export type LoopSessionReadFailure = "executor_offline" | "session_not_found" | "forbidden" | "no_server" | "unsupported" | "unreachable";
+export type LoopSessionAnswer = {
+    kind: "ok";
+    sessionId: string;
+    state: LoopSessionState;
+    entries: LoopSessionEntry[];
+    truncated: boolean;
+    pendingPermissions: LoopPendingPermission[];
+} | {
+    kind: "failed";
+    reason: LoopSessionReadFailure;
+    message?: string;
+};
+export type LoopPermissionDecision = "approve" | "deny";
+export type LoopPermissionAnswerFailure = "already_answered" | "session_ended" | "executor_offline" | "not_found" | "forbidden" | "no_server" | "unsupported" | "refused";
+export type LoopPermissionAnswerResult = {
+    kind: "ok";
+    sessionId: string;
+    requestId: string;
+    decision: LoopPermissionDecision;
+} | {
+    kind: "failed";
+    reason: LoopPermissionAnswerFailure;
+    message?: string;
 };
 export type LoopLegacyDocument = {
     id: number;

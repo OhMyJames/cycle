@@ -383,6 +383,10 @@ export const setUpProject = async (file: Cfg.ConfigFile, o: SetUpOptions): Promi
     workers,
     cancelRun: (key) => pipeline.cancelRun(key),
     runIfInactive: (key, fn) => pipeline.runIfInactive(key, fn),
+    readSession: (sessionId, opts) => sessions.readSession(sessionId, opts),
+    answerPermission: (sessionId, requestId, decision, actor) =>
+      sessions.answerPermission(sessionId, requestId, decision, actor),
+    hasSession: (sessionId) => sessions.hasSession(sessionId),
   };
   const sharedClient = o.sharedClient;
   const handler = new LoopApiHandler({

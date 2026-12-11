@@ -1766,13 +1766,19 @@ test("the drawer lists the graph in order, auto-expands active/stuck nodes, show
     2,
   );
 
-  // Missing session shows an inline alert instead of navigating to a dead session.
+  // Session not on a connected location opens the gateway Loop session panel.
   await user.click(within(drawer).getByRole("button", { name: "Open the session of node Node 1" }));
-  expect(
-    await within(drawer).findByText(
-      "The node's session is not in the list of any connected location.",
+  await waitFor(() =>
+    expect(fake.named("loopSession").some(([, k, sid]) => k === "CYC" && sid === "sess-1")).toBe(
+      true,
     ),
-  ).toBeTruthy();
+  );
+  const gatewayPanel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  expect(await within(gatewayPanel).findByText("Could not load this Loop session")).toBeTruthy();
 
   // Existing session opens through joinLoopSession.
   await user.click(within(drawer).getByRole("button", { name: "Open the session of node Node 2" }));
@@ -2109,11 +2115,13 @@ test("an In Progress ticket drawer shows run progress, translated stage, heartbe
   );
   expect(await within(drawer).findByText("Cancelled the current turn.")).toBeTruthy();
 
-  // Clicking a missing session shows an inline alert; clicking an existing session opens it.
+  // Clicking an unconnected session opens the gateway Loop session panel; clicking a connected session opens it directly.
   await user.click(within(drawer).getByRole("button", { name: "Dev session" }));
-  expect(
-    await within(drawer).findByText("That session is not in the list of any connected location."),
-  ).toBeTruthy();
+  await waitFor(() =>
+    expect(fake.named("loopSession").some(([, k, sid]) => k === "CYC" && sid === "sess-dev")).toBe(
+      true,
+    ),
+  );
   await user.click(within(drawer).getByRole("button", { name: "QA session" }));
   await waitFor(() => expect(fake.named("openSession")[0]?.slice(1)).toEqual(["local", "sess-qa"]));
 
@@ -2987,12 +2995,20 @@ test("CYC-534: Timeline shows inline alert when a session is unavailable and ren
   await user.click(await screen.findByRole("button", { name: "Timeline" }));
   await screen.findByText("Gone session run");
 
-  // Opening a missing session shows an inline alert and does not emit loop_timeline_session_opened.
+  // Opening a session not on a connected location opens the gateway Loop session panel and shows the gateway error.
   await user.click(screen.getByRole("button", { name: "Open Dev session" }));
-  expect(
-    await screen.findByText("That session is not in the list of any connected location."),
-  ).toBeTruthy();
-  expect(tracked(fake.calls).some(([e]) => e === "loop_timeline_session_opened")).toBe(false);
+  await waitFor(() =>
+    expect(
+      fake.named("loopSession").some(([, k, sid]) => k === "CYC" && sid === "missing-session"),
+    ).toBe(true),
+  );
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  expect(await within(panel).findByText("Could not load this Loop session")).toBeTruthy();
+  expect(tracked(fake.calls).some(([e]) => e === "loop_timeline_session_opened")).toBe(true);
 
   // Switching to Docs workspace shows the unreachable error state with retry.
   await user.click(screen.getByRole("button", { name: /Switch workspace/ }));
@@ -4615,4 +4631,361 @@ test("CYC-654 fresh ticket detail docUpdatedAfterPin=false overrides stale board
   expect(
     (within(dialog).getByRole("button", { name: "确认并排产" }) as HTMLButtonElement).disabled,
   ).toBe(true);
+});
+
+test("CYC-669: LoopSessionPanel opens without executor connection and answers pending permissions", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  let answerCall = 0;
+  const fake = fakeBridge({
+    connected: false,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({}) },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            key: "run-669",
+            id: "CYC-669",
+            title: "View Loop sessions over gateway",
+            kind: "dev",
+            state: "active",
+            phase: "dev",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-remote-669",
+                label: "dev",
+                role: "dev",
+                status: "running",
+                sessionId: "sess-remote-669",
+                startedAt: null,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+    loopSession: {
+      kind: "ok",
+      sessionId: "sess-remote-669",
+      state: "waiting",
+      entries: [
+        { seq: 1, kind: "user", text: "Run the gateway verification suite." },
+        { seq: 2, kind: "assistant", text: "Waiting to execute tests on the executor." },
+      ],
+      truncated: false,
+      pendingPermissions: [
+        {
+          requestId: "perm-1",
+          title: "Run shell command",
+          tool: "bash",
+          command: "bun test ./cloud/gateway/test/loop-sessions.test.ts",
+          role: "dev",
+        },
+        {
+          requestId: "perm-2",
+          title: "Write release notes",
+          tool: "edit",
+        },
+      ],
+    },
+    loopAnswerPermission: (_projectKey, sessionId, requestId, decision) => {
+      answerCall += 1;
+      if (answerCall === 1) {
+        return { kind: "ok", sessionId, requestId, decision };
+      }
+      return {
+        kind: "failed",
+        reason: "already_answered",
+        message: "Answered by another member",
+      };
+    },
+  });
+
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Loop" }));
+  await openOverviewProject(user, "Cycle");
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("View Loop sessions over gateway");
+
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  expect(await within(panel).findByText("Run the gateway verification suite.")).toBeTruthy();
+  expect(within(panel).getByText("Waiting to execute tests on the executor.")).toBeTruthy();
+  expect(within(panel).getByText("Run shell command")).toBeTruthy();
+  expect(
+    within(panel).getByText("bun test ./cloud/gateway/test/loop-sessions.test.ts"),
+  ).toBeTruthy();
+
+  const firstCard = within(panel).getByRole("region", { name: "Run shell command" });
+  await user.click(within(firstCard).getByRole("button", { name: "Approve" }));
+  await waitFor(() =>
+    expect(fake.named("loopAnswerPermission")).toContainEqual([
+      "loopAnswerPermission",
+      "CYC",
+      "sess-remote-669",
+      "perm-1",
+      "approve",
+    ]),
+  );
+  expect(await within(firstCard).findByText("Approved. The session will continue.")).toBeTruthy();
+  expect(within(firstCard).queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(within(firstCard).queryByRole("button", { name: "Deny" })).toBeNull();
+  await waitFor(() => expect(fake.named("loopSession").length).toBeGreaterThanOrEqual(2));
+
+  const secondCard = within(panel).getByRole("region", { name: "Write release notes" });
+  await user.click(within(secondCard).getByRole("button", { name: "Deny" }));
+  expect(
+    await within(secondCard).findByText("This permission was already answered by someone else."),
+  ).toBeTruthy();
+  expect(within(secondCard).queryByText("Approved. The session will continue.")).toBeNull();
+  expect(within(secondCard).queryByRole("button", { name: "Approve" })).toBeNull();
+  await waitFor(() => expect(fake.named("loopSession").length).toBeGreaterThanOrEqual(3));
+});
+
+test("CYC-669: gateway LoopSessionPanel polls active sessions and keeps transcript on failed refresh", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  let readCall = 0;
+  const fake = fakeBridge({
+    connected: false,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({}) },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            key: "run-669-poll",
+            id: "CYC-669",
+            title: "Poll active Loop session",
+            kind: "dev",
+            state: "active",
+            phase: "dev",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-poll-669",
+                label: "dev",
+                role: "dev",
+                status: "running",
+                sessionId: "sess-poll-669",
+                startedAt: null,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+    loopSession: () => {
+      readCall += 1;
+      if (readCall === 1) {
+        return {
+          kind: "ok",
+          sessionId: "sess-poll-669",
+          state: "active",
+          entries: [{ seq: 1, kind: "assistant", text: "Initial active output." }],
+          truncated: false,
+          pendingPermissions: [],
+        };
+      }
+      if (readCall === 2) {
+        return {
+          kind: "failed",
+          reason: "executor_offline",
+          message: "executor reconnecting",
+        };
+      }
+      return {
+        kind: "ok",
+        sessionId: "sess-poll-669",
+        state: "ended",
+        entries: [
+          { seq: 1, kind: "assistant", text: "Initial active output." },
+          { seq: 2, kind: "assistant", text: "Completed after reconnect." },
+        ],
+        truncated: false,
+        pendingPermissions: [],
+      };
+    },
+  });
+
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Loop" }));
+  await openOverviewProject(user, "Cycle");
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Poll active Loop session");
+
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  expect(await within(panel).findByText("Initial active output.")).toBeTruthy();
+
+  await waitFor(
+    () => {
+      expect(within(panel).getByRole("alert").textContent).toContain("executor reconnecting");
+    },
+    { timeout: 6_000 },
+  );
+  expect(within(panel).getByText("Initial active output.")).toBeTruthy();
+
+  await user.click(
+    within(within(panel).getByRole("alert")).getByRole("button", { name: "Reload session" }),
+  );
+  expect(await within(panel).findByText("Completed after reconnect.")).toBeTruthy();
+  expect(within(panel).queryByRole("alert")).toBeNull();
+  const readCalls = fake.named("loopSession");
+  expect(readCalls[0]?.[3]).toBeUndefined();
+  expect(readCalls[1]?.[3]).toEqual({ background: true });
+  expect(readCalls[2]?.[3]).toBeUndefined();
+});
+
+test("CYC-669: fast double click on Approve sends only one permission answer request", async () => {
+  const nowIso = new Date().toISOString();
+  const user = userEvent.setup();
+  let answerCall = 0;
+  let releaseFirst: (() => void) | undefined;
+  const fake = fakeBridge({
+    connected: false,
+    loopProjects: { kind: "ok", projects: [cycle] },
+    loopBoards: { CYC: withTickets({}) },
+    workspaceRepos: { "/work": cycle.repo.displayName },
+    loopTimelines: {
+      CYC: {
+        kind: "ok",
+        project: "CYC",
+        entries: [
+          {
+            entryKind: "run",
+            key: "run-669-dblclick",
+            id: "CYC-669",
+            title: "Double click guard test",
+            kind: "dev",
+            state: "active",
+            phase: "dev",
+            round: 1,
+            startedAt: nowIso,
+            updatedAt: nowIso,
+            prUrl: null,
+            blockedReason: null,
+            graph: null,
+            steps: [
+              {
+                id: "session:dev:sess-dbl-669",
+                label: "dev",
+                role: "dev",
+                status: "running",
+                sessionId: "sess-dbl-669",
+                startedAt: null,
+                finishedAt: null,
+                summary: null,
+                error: null,
+              },
+            ],
+          },
+        ],
+        hasMore: false,
+        nextBefore: null,
+        knownSessionIds: [],
+      },
+    },
+    loopSession: {
+      kind: "ok",
+      sessionId: "sess-dbl-669",
+      state: "waiting",
+      entries: [{ seq: 1, kind: "assistant", text: "Need approval." }],
+      truncated: false,
+      pendingPermissions: [
+        {
+          requestId: "perm-dbl",
+          title: "Run guarded command",
+          tool: "bash",
+          command: "bun test",
+          role: "dev",
+        },
+      ],
+    },
+    loopAnswerPermission: async (_projectKey, sessionId, requestId, decision) => {
+      answerCall += 1;
+      const callNum = answerCall;
+      if (callNum === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return { kind: "ok", sessionId, requestId, decision };
+      }
+      return {
+        kind: "failed",
+        reason: "already_answered",
+        message: "Duplicate request",
+      };
+    },
+  });
+
+  await renderApp(fake.bridge);
+  await user.click(await screen.findByRole("button", { name: "Loop" }));
+  await openOverviewProject(user, "Cycle");
+  await user.click(await screen.findByRole("button", { name: "Timeline" }));
+  await screen.findByText("Double click guard test");
+
+  await user.click(screen.getByRole("button", { name: "Open Dev session" }));
+  const panel = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>('[data-slot="loop-session-panel"]');
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  const card = await within(panel).findByRole("region", { name: "Run guarded command" });
+  const approveBtn = within(card).getByRole("button", { name: "Approve" });
+  // Dispatch two synchronous clicks before React re-renders the disabled state.
+  approveBtn.click();
+  approveBtn.click();
+
+  await waitFor(() => expect(releaseFirst).toBeDefined());
+  releaseFirst?.();
+
+  expect(await within(card).findByText("Approved. The session will continue.")).toBeTruthy();
+  expect(
+    within(card).queryByText("This permission was already answered by someone else."),
+  ).toBeNull();
+  expect(fake.named("loopAnswerPermission")).toHaveLength(1);
 });

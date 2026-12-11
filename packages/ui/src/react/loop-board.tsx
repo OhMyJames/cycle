@@ -849,6 +849,7 @@ export function Board({
   activeTicketChatId,
   onToggleProjectChat,
   onOpenTicketChat,
+  onOpenLoopSession,
   onOpen,
   onOpenConsole,
   onBack,
@@ -862,6 +863,7 @@ export function Board({
   activeTicketChatId?: string | undefined;
   onToggleProjectChat?: (() => void) | undefined;
   onOpenTicketChat?: OpenTicketChat | undefined;
+  onOpenLoopSession?: ((sessionId: string, title?: string) => void) | undefined;
   onOpen: (identifier: string) => void;
   onOpenConsole?: (() => void) | undefined;
   onBack: () => void;
@@ -883,6 +885,7 @@ export function Board({
     onChatStarted,
     locationId,
     onOpenTicketChat,
+    onOpenLoopSession,
   );
 
   const [chatErr, setChatErr] = useState<{
@@ -1256,9 +1259,14 @@ export function Board({
         }
         onOpen={(notice) => {
           store.track("loop_notice_opened", { kind: notice.kind, from: "board" });
-          if (notice.session === null || !store.joinLoopSession(notice.session.id)) {
-            if (notice.identifier !== null) openTicket(notice.identifier);
+          if (notice.session !== null) {
+            if (store.joinLoopSession(notice.session.id)) return;
+            if (notice.kind === "permission" && onOpenLoopSession !== undefined) {
+              onOpenLoopSession(notice.session.id, notice.identifier ?? undefined);
+              return;
+            }
           }
+          if (notice.identifier !== null) openTicket(notice.identifier);
         }}
       />
 

@@ -205,7 +205,12 @@ export function LoopMain({
   onBack: () => void;
   onClose: () => void;
   activeTimelineSessionId?: string | undefined;
-  onOpenTimelineSession?: (projectKey: string, locationId: string, sessionId: string) => void;
+  onOpenTimelineSession?: (
+    projectKey: string,
+    locationId: string | undefined,
+    sessionId: string,
+    title?: string,
+  ) => void;
   onCloseTimelineSession?: () => void;
   projectChatOpen?: boolean | undefined;
   boardChatOpen?: boolean | undefined;
@@ -318,12 +323,7 @@ export function LoopMain({
       )
         return;
       const cur = latest.current;
-      if (
-        cur.view.at === "project" &&
-        cur.view.tab === "timeline" &&
-        cur.activeTimelineSessionId !== undefined &&
-        cur.onCloseTimelineSession !== undefined
-      ) {
+      if (cur.activeTimelineSessionId !== undefined && cur.onCloseTimelineSession !== undefined) {
         event.preventDefault();
         cur.onCloseTimelineSession();
         return;
@@ -431,6 +431,17 @@ export function LoopMain({
             }
             onBack={onBack}
             onChatStarted={onClose}
+            onOpenLoopSession={
+              onOpenTimelineSession
+                ? (sid, title) =>
+                    onOpenTimelineSession(
+                      chosen.projectKey,
+                      store.findLoopSessionLocation(sid),
+                      sid,
+                      title,
+                    )
+                : undefined
+            }
           />
         ) : chosen !== undefined ? (
           <Board
@@ -447,6 +458,17 @@ export function LoopMain({
               onOpenTicketChat
                 ? (identifier, loc, sid) =>
                     onOpenTicketChat(chosen.projectKey, identifier, loc, sid)
+                : undefined
+            }
+            onOpenLoopSession={
+              onOpenTimelineSession
+                ? (sid, title) =>
+                    onOpenTimelineSession(
+                      chosen.projectKey,
+                      store.findLoopSessionLocation(sid),
+                      sid,
+                      title,
+                    )
                 : undefined
             }
             onOpen={(identifier) =>

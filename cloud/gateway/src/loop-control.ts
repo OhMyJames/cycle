@@ -28,6 +28,7 @@ const W1 = [
   LP.LOOP_RUN_DISMISS,
   LP.LOOP_NOTICES_DISMISS,
   LP.LOOP_OPERATOR_ACTIONS_UNDO,
+  LP.LOOP_SESSION_PERMISSION_ANSWER,
 ];
 const WRITES = new Set<string>([...W0, ...W1]);
 const envSecrets = () => [process.env.GH_TOKEN, process.env.GITHUB_TOKEN];
@@ -154,6 +155,15 @@ type Cached = {
   loopProject: L.LoopConfig["projects"][number];
   tuning: L.Tuning | Error;
 };
+const sessionBelongsToProject = async (api: L.ProjectApi, sessionId: string): Promise<boolean> => {
+  if (api.hasSession?.(sessionId)) return true;
+  if ("knownSessionIds" in api.store && typeof api.store.knownSessionIds === "function") {
+    return (api.store.knownSessionIds as () => string[])().includes(sessionId);
+  }
+  const runs = await api.store.all();
+  return runs.some((r) => L.sessionOfId(r, sessionId) !== undefined);
+};
+
 export async function createLoopControlPlane(
   o: LoopControlPlaneOptions,
 ): Promise<LoopControlPlane> {
@@ -446,6 +456,87 @@ export async function createLoopControlPlane(
       params: injectVerifiedActor(rpc.method, rpc.params, user),
     };
     const allow = mem ? (k: string) => mem.has(k) : undefined;
+    const rpcOk = (result: unknown) => H.json(200, { jsonrpc: "2.0", id: rpc.id, result });
+    const rpcInvalid = () =>
+      H.json(200, {
+        jsonrpc: "2.0",
+        id: rpc.id,
+        error: { code: -32602, message: "Invalid params" },
+      });
+    if (rpc.method === LP.LOOP_SESSION_GET) {
+      const parsed = LP.LoopSessionGetParamsSchema.safeParse(rpc.params);
+      if (!parsed.success) return rpcInvalid();
+      const { project, sessionId, limit } = parsed.data;
+      if (allow && !allow(project))
+        return rpcOk({
+          status: "failed",
+          reason: "forbidden",
+          message: "project is not visible to user",
+        } satisfies LP.LoopSessionGetResult);
+      const api = running.get(project)?.unit.api;
+      if (!api || !(await sessionBelongsToProject(api, sessionId)))
+        return rpcOk({
+          status: "failed",
+          reason: "session_not_found",
+          message: "session not found",
+        } satisfies LP.LoopSessionGetResult);
+      if (!api.readSession)
+        return rpcOk({
+          status: "failed",
+          reason: "executor_offline",
+          message: "executor is offline",
+        } satisfies LP.LoopSessionGetResult);
+      try {
+        const res = await api.readSession(sessionId, { limit });
+        log(`loop api ${rpc.method} ${res.status}`);
+        return rpcOk(res);
+      } catch (err) {
+        const message = H.errMsg(err).slice(0, 500);
+        log(`loop api ${rpc.method} error: ${message}`);
+        return rpcOk({
+          status: "failed",
+          reason: "executor_offline",
+          message,
+        } satisfies LP.LoopSessionGetResult);
+      }
+    }
+    if (rpc.method === LP.LOOP_SESSION_PERMISSION_ANSWER) {
+      const parsed = LP.LoopSessionPermissionAnswerParamsSchema.safeParse(msg.params);
+      if (!parsed.success) return rpcInvalid();
+      const { project, sessionId, requestId, decision, actor } = parsed.data;
+      if (allow && !allow(project))
+        return rpcOk({
+          status: "failed",
+          reason: "forbidden",
+          message: "project is not visible to user",
+        } satisfies LP.LoopSessionPermissionAnswerResult);
+      const api = running.get(project)?.unit.api;
+      if (!api || !(await sessionBelongsToProject(api, sessionId)))
+        return rpcOk({
+          status: "failed",
+          reason: "not_found",
+          message: "pending permission not found",
+        } satisfies LP.LoopSessionPermissionAnswerResult);
+      if (!api.answerPermission)
+        return rpcOk({
+          status: "failed",
+          reason: "executor_offline",
+          message: "executor is offline",
+        } satisfies LP.LoopSessionPermissionAnswerResult);
+      try {
+        const res = await api.answerPermission(sessionId, requestId, decision, actor);
+        log(`loop api ${rpc.method} ${res.status}`);
+        return rpcOk(res);
+      } catch (err) {
+        const message = H.errMsg(err).slice(0, 500);
+        log(`loop api ${rpc.method} error: ${message}`);
+        return rpcOk({
+          status: "failed",
+          reason: "executor_offline",
+          message,
+        } satisfies LP.LoopSessionPermissionAnswerResult);
+      }
+    }
     const reply = await L.answerLoopMessage(
       cachedConfig,
       msg,
