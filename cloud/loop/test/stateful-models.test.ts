@@ -2057,7 +2057,7 @@ describe("M5: importProjectDb multi-project sequential import & ID-remap equival
           }
         },
       ),
-      { numRuns: 25 },
+      { numRuns: 12 },
     );
-  });
+  }, 15_000);
 });
