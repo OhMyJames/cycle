@@ -226,6 +226,35 @@ test("小档：验收命令里的代码和涉及面不算代码痕迹；Project 
   expect(r.tier).toBe("small");
 });
 
+// 初稿：只到「非目标」，涉及面和验收标准交给 Loop 的规划节点补。
+const roughDraft = small([], { skip: "涉及面" }).replace(/\n## 验收标准\n/, "\n");
+
+test("小档初稿：不写涉及面和验收标准也能过，没有命令要跑", async () => {
+  const r = await check(draft(roughDraft), setup(baseSettings), true);
+  expect(r.format.reasons).toEqual([]);
+  expect(r.results).toEqual([]);
+  expect(r.decision).toBe("ok");
+  expect(r.mainSha).toBeNull();
+  expect(r.finalDescription).toContain("## 写单检查");
+  expect(r.finalDescription?.startsWith(roughDraft.replace(/\s+$/, ""))).toBe(true);
+});
+
+test("小档初稿：人话检查照查，产品和运营看不懂的照样拒", async () => {
+  const bad: [string, string][] = [
+    [roughDraft.replace("- 卡片显示北京时间的发布时间。", "- 在 web/app/rules.js 里加函数。"), "路径"],
+    [roughDraft.replace("- 卡片显示北京时间的发布时间。", "- 卡片调用 liveStamp 显示时间。"), "标识符"],
+    [roughDraft.replace("卡片上显示发布时间，方便用户看版本。", "改 `rules` 的显示。"), "反引号"],
+    [roughDraft.replace("（用户反馈）", ""), "缺出处"],
+    [roughDraft.replace("## 非目标\n- 后端和接口不动。\n", ""), "缺「## 非目标」"],
+    [roughDraft.replace("卡片上显示发布时间，方便用户看版本。\n\n", ""), "缺首段"],
+  ];
+  for (const [text, needle] of bad) {
+    const r = await check(draft(text), setup(baseSettings), false);
+    expect(r.decision).toBe("rejected");
+    expect(r.format.reasons.join("\n")).toContain(needle);
+  }
+});
+
 test("大档执行图：缺节、坏 JSON、依赖不存在、成环、fix- 前缀、没 verify → rejected", async () => {
   const crit = ["pytest tests/test_red.py::test_floor"];
   const cases: [string, string][] = [

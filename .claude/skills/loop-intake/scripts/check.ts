@@ -2,7 +2,8 @@
 // 写单检查：格式用 Loop 自己的 preflight / parsePlanGraph 判，
 // 写虚检查在目标仓库最新 main 的临时 worktree 里跑每条验收命令和每个节点的 verify，通过与否用 Loop 的 verifyOutcome 判。
 // 只读：不碰使用者的工作区，不调 itsaplan。
-// 分两档：small = 正文就是 spec，不写执行图；large = 正文（v5 人话）+ Intent/Spec/Design/Plan 四份文档（完整流程）。
+// 分两档：small = 正文是交给 Loop 规划加工的初稿，涉及面和验收标准可以不写；large = 正文（v5 人话）+ Intent/Spec/Design/Plan 四份文档（完整流程）。
+// 两档的人话检查一样严：人要读的部分先让产品和运营看得懂。
 //
 // 草稿 json：{tier?: "small"|"large", docs?: {intent,spec,design,plan}, project, type, title, description, confirmedSha256}
 // 用法：bun check.ts --draft <draft.json> [--projects <projects.json>，缺省读环境变量 INTAKE_PROJECTS，再缺省读 skill 目录下的 projects.json] [--no-run] [--out <report.json>]
@@ -236,8 +237,8 @@ const SMALL_RULES: Rule[] = [
   { name: "背景与证据", min: 2, max: 4, provenance: true },
   { name: "范围", min: 1, max: 5 },
   { name: "非目标", min: 1, max: 4 },
-  { name: "涉及面", min: 1, max: 5, plainLines: true },
-  { name: "验收标准", min: 1, max: 99, criteria: true },
+  { name: "涉及面", min: 1, max: 5, plainLines: true, optional: true },
+  { name: "验收标准", min: 1, max: 99, criteria: true, optional: true },
   { name: "合并后由人验收", prefix: true, min: 1, max: 5, optional: true },
   { name: "依赖与待决", min: 0, max: 0, optional: true, prose: true, allowIssueKeys: true },
 ];
@@ -249,6 +250,7 @@ const LARGE_RULES: Rule[] = [
   { name: "依赖与待决", min: 0, max: 0, optional: true, prose: true, allowIssueKeys: true },
 ];
 const NO_GRAPH = /^(?:执行图|Task Graph)$/i;
+const HAS_CRITERIA = /^##\s*验收标准\s*$/m;
 const matches = (r: Rule, name: string): boolean => (r.prefix ? name.startsWith(r.name) : name === r.name);
 const textLines = (s: Sec): string[] =>
   s.lines.map((l) => (LIST_ITEM.exec(l)?.[1] ?? l).trim()).filter((l) => l !== "");
@@ -439,8 +441,8 @@ export const check = async (draft: Draft, projectsPath: string, runCommands: boo
       );
       if (!full.ok) reasons.push(...(full.reasons ?? []).map((r) => `完整流程预检：${r.replace(/^\[Blocked:需规格\]\s*/, "")}`));
     }
-  } else {
-    // small：Loop 自己的预检读正文
+  } else if (HAS_CRITERIA.test(draft.description)) {
+    // small 写了验收：照旧过 Loop 的预检，验收再在 main 上跑。没写验收的初稿交给 Loop 规划补，它会自己过预检。
     const p = loop.preflight(
       { id: 0, number: 0, title: draft.title, typeId, description: draft.description, labelIds: [] },
       { maxCriteria, featureTypeId: 1, bugTypeId: 2, verification: v },
