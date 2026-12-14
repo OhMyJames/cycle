@@ -9,8 +9,10 @@ export interface Tracker {
   comment(issue: T.Issue, text: string): Promise<void>;
   setLoopPhase(issue: T.Issue, phase: T.LoopPhase | null, at: Date): Promise<void>;
   listDocuments(): Promise<T.DocumentEntry[]>;
-  createDocument(parentId: number, title: string, content: string): Promise<{ id: number }>;
+  createDocument(parentId: number | null, title: string, content: string): Promise<{ id: number }>;
+  updateDocument?(docId: number, title: string, content: string): Promise<void>;
   linkDocument(issue: T.Issue, docId: number): Promise<void>;
+  unlinkDocument?(issue: T.Issue, docId: number): Promise<void>;
   setDescription(issue: T.Issue, description: string): Promise<void>;
   createIssue(input: T.NewIssue): Promise<{ id: number; number: number }>;
   linkIssues(from: T.Issue, toId: number, kind: "relates" | "blocks"): Promise<void>;

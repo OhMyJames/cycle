@@ -19,7 +19,14 @@ import { runCommand } from "../src/runner.ts";
 import { RunRecordSchema } from "../src/store.ts";
 import type { Exec } from "../src/types.ts";
 import { Pipeline } from "./exec-workspace.ts";
-import { config, FakeTracker, issue, PASS, REVIEW_MERGE } from "./helpers.ts";
+import {
+  config,
+  defaultResultDocReply,
+  FakeTracker,
+  issue,
+  PASS,
+  REVIEW_MERGE,
+} from "./helpers.ts";
 
 let baseDir: string;
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -302,6 +309,9 @@ test("E2E isolated dev flow over real daemon: bundle sync, verify, QA, deliver p
     if (prompt.includes("<verdict>")) {
       return PASS;
     }
+    if (prompt.includes("Loop-run command results")) {
+      return defaultResultDocReply(prompt);
+    }
     devWorktree = devWorktree || cwd;
     await writeFile(join(devWorktree, "src", "app.ts"), "export const x = 42;\n");
     await writeFile(
@@ -397,6 +407,7 @@ test("E2E isolated conflict resolution and unresolved rollback over real daemon"
   const env = await setupIsolatedEnv(async ({ cwd, prompt }) => {
     if (prompt.includes("<review>")) return REVIEW_MERGE;
     if (prompt.includes("<verdict>")) return PASS;
+    if (prompt.includes("Loop-run command results")) return defaultResultDocReply(prompt);
     devWorktree = devWorktree || cwd;
     if (turnKind === "initial") {
       await writeFile(join(devWorktree, "src", "app.ts"), "export const x = 42;\n");

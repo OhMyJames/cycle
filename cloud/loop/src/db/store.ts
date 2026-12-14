@@ -304,6 +304,7 @@ export class SqliteStore {
       n.qaSessionId,
       ...(n.replacedSessions ?? []),
       n.kind === "dev" ? n.dev?.reviewSessionId : null,
+      n.kind === "dev" ? n.dev?.resultDocSessionId : null,
     );
     return n;
   }
@@ -508,6 +509,7 @@ export class SqliteStore {
           s.qaSessionId,
           s.reviewSessionId,
           (s.dev as RawRow | undefined)?.reviewSessionId,
+          (s.dev as RawRow | undefined)?.resultDocSessionId,
           ...(Array.isArray(s.replacedSessions) ? s.replacedSessions : []),
         );
       }

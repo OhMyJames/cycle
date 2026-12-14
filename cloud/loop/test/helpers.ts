@@ -26,6 +26,53 @@ export const PASS = `${CHECKED}<verdict>{"pass":true,"findings":[]}</verdict>`;
 
 export const REVIEW_MERGE = `${CHECKED}<review>{"decision":"merge","summary":"looks safe to auto-merge","reasons":["scoped to work item","tests cover the behavior"]}</review>`;
 
+export const defaultResultDocReply = (prompt: string): string => {
+  const evidenceLines: string[] = [];
+  const evIdx = prompt.indexOf("Loop-run command results");
+  if (evIdx !== -1) {
+    const rest = prompt.slice(evIdx).split("\n").slice(1);
+    for (const line of rest) {
+      if (line.trim() === "") break;
+      const m = /^- `([^`]+)` — (passed|failed) \(([^)]+)\)/.exec(line);
+      if (m) {
+        evidenceLines.push(`- \`${m[1]}\`：${m[2] === "passed" ? "通过" : "失败"}（${m[3]}）`);
+      }
+    }
+  }
+  const acceptanceLines: string[] = [];
+  const accIdx = prompt.indexOf("Items from 「合并后由人验收」");
+  if (accIdx !== -1) {
+    const rest = prompt.slice(accIdx).split("\n").slice(1);
+    for (const line of rest) {
+      if (line.trim() === "") break;
+      if (line.startsWith("- ")) acceptanceLines.push(line);
+    }
+  }
+  if (acceptanceLines.length === 0) acceptanceLines.push("- 无");
+  const body = [
+    "## 做了什么",
+    "",
+    "已完成本工单要求的改动并通过自动化验证。",
+    "",
+    "## 证据",
+    "",
+    ...(evidenceLines.length > 0 ? evidenceLines : ["- `bun run check`：通过（exit 0）"]),
+    "",
+    "## 你怎么试",
+    "",
+    "1. 按验收标准中的命令运行测试并核对行为。",
+    "",
+    "## 没把握的地方",
+    "",
+    "本次自动化测试未覆盖真实外部环境，合并后请按验收条目确认。",
+    "",
+    "## 要你验收的条目",
+    "",
+    ...acceptanceLines,
+  ].join("\n");
+  return `\`\`\`result-doc\n${body}\n\`\`\``;
+};
+
 export const issue = (over: Partial<Issue> = {}): Issue => ({
   id: 1,
   number: 1,
@@ -157,7 +204,7 @@ export class FakeTracker implements Tracker {
   }
   documents: DocumentEntry[] = [{ id: 10, title: "调研", parentId: null }];
   /** Every document written, with its content. */
-  written: { id: number; parentId: number; title: string; content: string }[] = [];
+  written: { id: number; parentId: number | null; title: string; content: string }[] = [];
   /** `KEY:docId` per link. */
   docLinks: string[] = [];
   /** `KEY:relates:toId` per link. */
@@ -165,15 +212,17 @@ export class FakeTracker implements Tracker {
   async listDocuments() {
     return this.documents;
   }
-  async createDocument(parentId: number, title: string, content: string) {
+  async createDocument(parentId: number | null, title: string, content: string) {
     const id = 1000 + this.written.length;
     this.written.push({ id, parentId, title, content });
     this.documents.push({ id, title, parentId });
     return { id };
   }
+  updateDocument?: (docId: number, title: string, content: string) => Promise<void>;
   async linkDocument(i: Issue, docId: number) {
     this.docLinks.push(`${i.key}:${docId}`);
   }
+  unlinkDocument?: (i: Issue, docId: number) => Promise<void>;
   async setDescription(i: Issue, description: string) {
     const found = this.issues.find((x) => x.number === i.number);
     if (!found) throw new Error("no issue");
@@ -259,6 +308,7 @@ export class FakeTracker implements Tracker {
 export type Script = {
   dev: (TurnResult | Error)[];
   qa: (TurnResult | Error)[];
+  result_doc?: (TurnResult | Error)[];
   review?: (TurnResult | Error)[];
   research?: (TurnResult | Error)[];
   research_qa?: (TurnResult | Error)[];
@@ -289,9 +339,11 @@ export class FakeSessions implements Sessions {
   prompts: { sessionId: string; role: SessionRole; prompt: string; readRoots?: string[] }[] = [];
   deleted = 0;
   deletedIds: string[] = [];
+  readonly #defaultResultDoc: boolean;
   readonly script: {
     dev: (TurnResult | Error)[];
     qa: (TurnResult | Error)[];
+    result_doc: (TurnResult | Error)[];
     review: (TurnResult | Error)[];
     research: (TurnResult | Error)[];
     research_qa: (TurnResult | Error)[];
@@ -310,9 +362,11 @@ export class FakeSessions implements Sessions {
     for (const [role, entry] of Object.entries(script.createError ?? {})) {
       createError[role as SessionRole] = Array.isArray(entry) ? [...entry] : entry;
     }
+    this.#defaultResultDoc = script.result_doc === undefined;
     this.script = {
       dev: [...script.dev],
       qa: [...script.qa],
+      result_doc: [...(script.result_doc ?? [])],
       review: script.review !== undefined ? [...script.review] : [done(REVIEW_MERGE)],
       research: [...(script.research ?? [])],
       research_qa: [...(script.research_qa ?? [])],
@@ -364,7 +418,12 @@ export class FakeSessions implements Sessions {
       ...(ctx.readRoots !== undefined ? { readRoots: ctx.readRoots } : {}),
     });
     const next = this.script[ctx.role].shift();
-    if (next === undefined) throw new Error(`no scripted ${ctx.role} turn`);
+    if (next === undefined) {
+      if (ctx.role === "result_doc" && this.#defaultResultDoc) {
+        return done(defaultResultDocReply(prompt));
+      }
+      throw new Error(`no scripted ${ctx.role} turn`);
+    }
     if (next instanceof Error) throw next;
     return next;
   }

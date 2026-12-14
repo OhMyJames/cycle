@@ -157,7 +157,7 @@ test("happy path: Dev, checks, QA, push, PR, green CI, independent review merge,
     autoMerge: true,
   });
   expect(tracker.moves).toEqual(["CYC-1:inProgress", "CYC-1:done"]);
-  expect(sessions.created).toEqual(["dev-1", "qa-2", "review-3"]);
+  expect(sessions.created).toEqual(["dev-1", "qa-2", "result_doc-3", "review-4"]);
   expect(world.calls.some((c) => c.includes("push origin HEAD:refs/heads/auto/cyc-1"))).toBe(true);
   const prCreate = world.calls.find((c) => c.includes("gh pr create"));
   expect(prCreate).toContain("Closes CYC-1");
@@ -174,7 +174,7 @@ test("happy path: Dev, checks, QA, push, PR, green CI, independent review merge,
   ).toBe(true);
   const run = await store.load("CYC-1");
   expect(run?.phase).toBe("done");
-  expect(run && devOf(run).reviewSessionId).toBe("review-3");
+  expect(run && devOf(run).reviewSessionId).toBe("review-4");
   const criteria = await store.loadCriteria("CYC-1");
   expect(criteria.allPassed).toBe(true);
   expect(sessions.deleted).toBe(0);
@@ -2346,6 +2346,7 @@ test("each role's session is made with that role's model and effort", async () =
   expect(sessions.inputs).toEqual([
     { role: "dev", model: "dm", effort: "de" },
     { role: "qa", model: "qm", effort: "qe" },
+    { role: "result_doc", model: "qm", effort: "qe" },
     { role: "review", model: "rm", effort: "re" },
   ]);
 });
@@ -2973,8 +2974,9 @@ test("Task Graph: a research node runs read-only, keeps its report, and the Dev 
   expect(r1?.summary).toBe("循环在 graph.ts。");
   expect(r1?.report).toContain("节点循环在 graph.ts");
   expect(graph?.nodes.map((n) => n.id)).toEqual(["r1", "n1", "qa-1"]);
-  // The follow-up draft is ignored; nothing is created in the tracker for it.
-  expect(s.tracker.written).toEqual([]);
+  // The follow-up draft is ignored; only the post-QA result document is written to the tracker.
+  expect(s.tracker.written.map((w) => w.title)).toEqual(["CYC-1 结果文档：title"]);
+  expect(s.tracker.issueLinks).toEqual([]);
 
   const research = s.sessions.prompts.filter((p) => p.role === "research");
   expect(research).toHaveLength(1);
@@ -3093,6 +3095,7 @@ test("Task Graph: crash recovery resumes directly on the active node without re-
     "CYC-1",
     CriteriaBook.fromSpecs([{ text: "check", verify: [["bun", "run", "check"]] }]),
   );
+  s.store.saveCi("CYC-1", { checks: [{ command: "bun run check", passed: true }] });
   await s.store.saveGraph({
     runKey: "CYC-1",
     source: "plan_doc",
@@ -3159,6 +3162,7 @@ const seedLegacyTwoDevDoneInQa = async (s: Awaited<ReturnType<typeof setupFullFl
     "CYC-1",
     CriteriaBook.fromSpecs([{ text: "check", verify: [["bun", "run", "check"]] }]),
   );
+  s.store.saveCi("CYC-1", { checks: [{ command: "bun run check", passed: true }] });
   await s.store.saveGraph({
     runKey: "CYC-1",
     source: "plan_doc",
@@ -3256,6 +3260,7 @@ const seedQaNodeRun = async (
     "CYC-1",
     CriteriaBook.fromSpecs([{ text: "check", verify: [["bun", "run", "check"]] }]),
   );
+  s.store.saveCi("CYC-1", { checks: [{ command: "bun run check", passed: true }] });
   const dev = (id: string, position: number, dependsOn: string[]) =>
     taskNode({
       id,

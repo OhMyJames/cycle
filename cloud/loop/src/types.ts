@@ -270,6 +270,7 @@ export const defaultConfig = (partial: ConfigSeed): Config => ({
 export type SessionRole =
   | "dev"
   | "qa"
+  | "result_doc"
   | "review"
   | "research"
   | "research_qa"

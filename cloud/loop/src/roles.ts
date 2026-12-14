@@ -11,6 +11,7 @@ const HeaderSchema = z
     produces: z.enum([
       "progress",
       "verdict",
+      "result-doc",
       "review-verdict",
       "research-report",
       "triage",
@@ -68,6 +69,11 @@ type Group = "dev" | "qa" | "review";
 export const ROLES: Record<SessionRole, { id: string; needs: RoleNeeds; group: Group }> = {
   dev: { id: "dev", needs: { produces: "progress", access: "write" }, group: "dev" },
   qa: { id: "qa", needs: { produces: "verdict", access: "readonly" }, group: "qa" },
+  result_doc: {
+    id: "result-doc",
+    needs: { produces: "result-doc", access: "readonly" },
+    group: "qa",
+  },
   review: {
     id: "reviewer",
     needs: { produces: "review-verdict", access: "readonly" },

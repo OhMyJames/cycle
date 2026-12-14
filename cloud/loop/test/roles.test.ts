@@ -108,6 +108,7 @@ test("the shipped instructions hold no answer format: those stay in code with wh
   }
   expect(roles.review.instructions).toContain("READ-ONLY");
   expect(roles.qa.instructions).toContain("READ-ONLY");
+  expect(roles.result_doc.instructions).toContain("READ-ONLY");
   expect(roles.dev.instructions).toContain("Do not push");
 });
 
@@ -119,7 +120,7 @@ test("agents resolve as before Role Profiles: loop.json's dev, qa and review fie
     o: Record<string, string | undefined>,
     role: SessionRole,
   ): { agent: string; model?: string; effort?: string } => {
-    const group = ["qa", "research_qa", "shape_qa", "operator"].includes(role)
+    const group = ["qa", "result_doc", "research_qa", "shape_qa", "operator"].includes(role)
       ? "qa"
       : role === "review"
         ? "review"
@@ -223,6 +224,7 @@ test("shipped profiles: every role has explicit model and effort tiers, with loo
   });
   for (const role of [
     "qa",
+    "result_doc",
     "graph_planner",
     "shape",
     "shape_qa",

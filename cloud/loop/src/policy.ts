@@ -324,7 +324,7 @@ export const decide = (request: Record<string, unknown>, context: DecideContext)
   if (call && pluginSkill(call, plugins))
     return { decision: "allow", reason: "a skill of the role's session plugins" };
   const research = isResearch(role);
-  const readOnly = research || role === "qa" || role === "review";
+  const readOnly = research || role === "qa" || role === "result_doc" || role === "review";
   const reject = (reason: string): Decision => ({ decision: readOnly ? "deny" : "ask", reason });
   if (!call) return reject("no tool call in the request");
   const kind = typeof call.kind === "string" ? call.kind : "other";
@@ -350,7 +350,7 @@ export const decide = (request: Record<string, unknown>, context: DecideContext)
       if (readOnly)
         return {
           decision: "deny",
-          reason: `${research ? "Research" : role === "review" ? "Review" : "QA"} is read-only`,
+          reason: `${research ? "Research" : role === "review" ? "Review" : role === "result_doc" ? "Result doc" : "QA"} is read-only`,
         };
       const paths = pathsOf(call, worktree);
       return paths.length === 0

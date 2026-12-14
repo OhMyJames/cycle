@@ -424,9 +424,14 @@ export class PlanTracker implements Tracker {
       throw new Error(`tracker get_document: no content for ${docId}`);
     return raw.content;
   }
-  createDocument = async (parentId: number, title: string, content: string) => ({
+  createDocument = async (parentId: number | null, title: string, content: string) => ({
     id: createdId(
-      await this.#write("create_document", { projectKey: this.#project, parentId, title, content }),
+      await this.#write("create_document", {
+        projectKey: this.#project,
+        ...(parentId !== null ? { parentId } : {}),
+        title,
+        content,
+      }),
       "create_document",
     ),
   });
