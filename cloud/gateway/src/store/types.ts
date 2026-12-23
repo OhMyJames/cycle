@@ -7,7 +7,13 @@ export type GuardError = "not_found" | "last_admin";
 type Stamped = { createdAt: string; updatedAt: string };
 type UserCore = { id: string; email: string; name: string; role: Role; status: UserStatus };
 export type User = Stamped & UserCore & { lastSeenAt: string };
-type SessCore = { id: string; userId: string; familyId: string; refreshTokenHash: string };
+type SessCore = {
+  id: string;
+  userId: string;
+  familyId: string;
+  refreshTokenHash: string;
+  clientId: string;
+};
 type SessDates = { expiresAt: string; rotatedAt: string | null; revokedAt: string | null };
 export type AuthSession = SessCore & SessDates & { createdAt: string };
 export type WebSession = {

@@ -8,11 +8,55 @@ export const sha256Hex = H.sha256Hex;
 export const ACCESS_TOKEN_AUDIENCE = "cycle-gateway";
 export type BrokerFetch = (input: string, init?: RequestInit) => Promise<Response>;
 export type OidcBroker = { handle(req: Request, path: string): Promise<Response | null> };
-type TxnCore = { redirectUri: string; state: string; challenge: string; nonce: string };
+type TxnCore = {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  challenge: string;
+  nonce: string;
+};
 type Txn = TxnCore & { upNonce: string; upVerifier: string; expires: number };
 type Code = TxnCore & { userId: string; expires: number };
 type Endpoints = { authorization: string; token: string };
-const REDIRECT_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/callback$/;
+const desktopRedirect = (raw: string): boolean => {
+  try {
+    const u = new URL(raw);
+    return (
+      u.protocol === "http:" &&
+      u.hostname === "127.0.0.1" &&
+      u.port !== "" &&
+      Number(u.port) >= 1 &&
+      Number(u.port) <= 65535 &&
+      u.pathname === "/callback" &&
+      !u.username &&
+      !u.password &&
+      !u.search &&
+      !u.hash
+    );
+  } catch {
+    return false;
+  }
+};
+const extraRedirect = (raw: string): boolean => {
+  try {
+    const u = new URL(raw);
+    return (
+      u.protocol === "http:" &&
+      (u.hostname === "127.0.0.1" || u.hostname === "localhost") &&
+      u.port !== "" &&
+      Number(u.port) >= 1 &&
+      Number(u.port) <= 65535 &&
+      u.pathname.length > 0 &&
+      u.pathname.length <= 64 &&
+      !u.username &&
+      !u.password &&
+      !u.search &&
+      !u.hash
+    );
+  } catch {
+    return false;
+  }
+};
 const rnd = (n = 32) => randomBytes(n).toString("base64url");
 const s256 = (v: string) => createHash("sha256").update(v).digest("base64url");
 const oJson = (s: number, b: unknown) => H.json(s, b, { pragma: "no-cache" });
@@ -72,6 +116,12 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   const d5 = { id_token_signing_alg_values_supported: ["EdDSA"] };
   const scopes = ["openid", "profile", "email", "offline_access"];
   const disco = { ...d0, ...d1, ...d2, ...d3, ...d4, ...d5, scopes_supported: scopes };
+  const resourceMetadata = {
+    resource: config.baseUrl,
+    authorization_servers: [config.baseUrl],
+    scopes_supported: scopes,
+    bearer_methods_supported: ["header"],
+  };
   const discover = (): Promise<Endpoints> => {
     upstream ??= (async () => {
       const iss = tryUp(() => new URL(slash(config.upstream.issuer)), "invalid upstream issuer");
@@ -119,11 +169,17 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   };
   const authorize = async (url: URL): Promise<Response> => {
     const q = url.searchParams;
+    const clientId = q.get("client_id") ?? "";
     const redirectUri = q.get("redirect_uri") ?? "";
-    if (!REDIRECT_RE.test(redirectUri) || Number(new URL(redirectUri).port) > 65535)
-      return oErr(400, "invalid_request", "redirect_uri must be http://127.0.0.1:<port>/callback");
+    const isExtra = config.extraClientIds.includes(clientId);
+    const validRedirect =
+      clientId === config.clientId
+        ? desktopRedirect(redirectUri)
+        : isExtra && extraRedirect(redirectUri);
+    if (!validRedirect)
+      return oErr(400, "invalid_request", "redirect_uri is not registered for this client");
     const [state, challenge] = [q.get("state") ?? "", q.get("code_challenge") ?? ""];
-    if (q.get("client_id") !== config.clientId) return oErr(400, "invalid_client");
+    if (clientId !== config.clientId && !isExtra) return oErr(400, "invalid_client");
     if (q.get("response_type") !== "code") return oErr(400, "unsupported_response_type");
     if (q.get("code_challenge_method") !== "S256" || !challenge || !state)
       return oErr(400, "invalid_request", "PKCE S256 and state are required");
@@ -136,7 +192,7 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
     }
     const [ts, upState, upVerifier, upNonce] = [now(), rnd(), rnd(), rnd()];
     prune(txns, ts);
-    const tc = { redirectUri, state, challenge, nonce: q.get("nonce") ?? "" };
+    const tc = { clientId, redirectUri, state, challenge, nonce: q.get("nonce") ?? "" };
     txns.set(upState, { ...tc, upNonce, upVerifier, expires: ts + 600_000 });
     const u = new URL(eps.authorization);
     const p0 = { response_type: "code", client_id: config.upstream.clientId, redirect_uri: upCb };
@@ -193,15 +249,23 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
     }
     const [ts, ac] = [now(), `cyc_ac_${rnd()}`];
     prune(codes, ts);
-    const { redirectUri, state, challenge, nonce } = txn;
-    codes.set(ac, { userId: user.id, redirectUri, state, challenge, nonce, expires: ts + 60_000 });
+    const { clientId, redirectUri, state, challenge, nonce } = txn;
+    codes.set(ac, {
+      userId: user.id,
+      clientId,
+      redirectUri,
+      state,
+      challenge,
+      nonce,
+      expires: ts + 60_000,
+    });
     return toClient(txn, { code: ac });
   };
-  const issue = (u: User, nonce: string, refresh_token: string) => {
+  const issue = (u: User, clientId: string, nonce: string, refresh_token: string) => {
     const iat = Math.floor(now() / 1000);
     const base = { iss: config.baseUrl, sub: u.id, iat, exp: iat + 3600 };
     const acEx = { aud: ACCESS_TOKEN_AUDIENCE, typ: "access", jti: rnd(12), role: u.role };
-    const idEx = { aud: config.clientId, email: u.email, name: u.name, jti: rnd(12) };
+    const idEx = { aud: clientId, email: u.email, name: u.name, jti: rnd(12) };
     const access_token = signJwt(key, { ...base, ...acEx });
     const id_token = signJwt(key, { ...base, ...idEx, ...(nonce ? { nonce } : {}) });
     const b0 = { token_type: "Bearer", expires_in: 3600, access_token, id_token };
@@ -220,13 +284,20 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   const tokenEp = async (req: Request): Promise<Response> => {
     const f = await readForm(req);
     if (f instanceof Response) return f;
-    if (f.get("client_id") !== config.clientId) return oErr(400, "invalid_client");
+    const clientId = f.get("client_id") ?? "";
+    if (clientId !== config.clientId && !config.extraClientIds.includes(clientId))
+      return oErr(400, "invalid_client");
     const grant = f.get("grant_type");
     if (grant === "authorization_code") {
       const [code, ver] = [f.get("code") ?? "", f.get("code_verifier") ?? ""];
       const e = codes.get(code);
       codes.delete(code);
-      const ok = e && e.expires > now() && e.redirectUri === f.get("redirect_uri") && ver;
+      const ok =
+        e &&
+        e.expires > now() &&
+        e.clientId === clientId &&
+        e.redirectUri === f.get("redirect_uri") &&
+        ver;
       if (!ok || !eq(s256(ver), e.challenge)) return oErr(400, "invalid_grant");
       const user = store.getUserById(e.userId);
       if (user?.status !== "active") return oErr(400, "invalid_grant");
@@ -236,18 +307,19 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
           userId: user.id,
           refreshTokenHash: rt.hash,
           expiresAt: rt.expiresAt,
+          clientId,
         });
         audit(user.id, "user.login", "user", user.id);
       });
-      return issue(user, e.nonce, rt.token);
+      return issue(user, clientId, e.nonce, rt.token);
     }
     if (grant === "refresh_token") {
       const raw = f.get("refresh_token") ?? "";
       if (!raw) return oErr(400, "invalid_grant");
       const rt = newRt();
-      const r0 = { refreshTokenHash: sha256Hex(raw), newRefreshTokenHash: rt.hash };
+      const r0 = { refreshTokenHash: sha256Hex(raw), newRefreshTokenHash: rt.hash, clientId };
       const r = store.rotateRefreshSession({ ...r0, newExpiresAt: rt.expiresAt });
-      return r.ok ? issue(r.user, "", rt.token) : oErr(400, "invalid_grant");
+      return r.ok ? issue(r.user, clientId, "", rt.token) : oErr(400, "invalid_grant");
     }
     return oErr(400, "unsupported_grant_type");
   };
@@ -265,6 +337,8 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   const pub = { "cache-control": "public, max-age=300" };
   const GETS: Record<string, (u: URL) => Response | Promise<Response>> = {
     "/.well-known/openid-configuration": () => H.json(200, disco, pub),
+    "/.well-known/oauth-authorization-server": () => H.json(200, disco, pub),
+    "/.well-known/oauth-protected-resource": () => H.json(200, resourceMetadata, pub),
     "/.well-known/jwks.json": () => H.json(200, jwksOf(key) satisfies Jwks, pub),
     "/oauth/authorize": authorize,
     "/oauth/callback": callback,
