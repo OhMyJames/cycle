@@ -12,11 +12,12 @@ const MIGRATIONS = [
   "ALTER TABLE projects ADD COLUMN created_by_user_id TEXT; CREATE INDEX idx_projects_created_by ON projects(created_by_user_id);",
   "CREATE TABLE document_ticket_links (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), UNIQUE (document_id, ticket_key));",
   "CREATE TABLE document_ticket_pins (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL, pinned_version INTEGER NOT NULL CHECK (pinned_version >= 1), pinned_by TEXT NOT NULL, pinned_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), FOREIGN KEY (project_key, ticket_key, document_id) REFERENCES document_ticket_links(project_key, ticket_key, document_id) ON DELETE CASCADE, FOREIGN KEY (document_id, pinned_version) REFERENCES document_versions(document_id, version) ON DELETE CASCADE);",
+  "ALTER TABLE auth_sessions ADD COLUMN client_id TEXT NOT NULL DEFAULT 'cycle-desktop';",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
 const UP = pfx("u.", UC);
-const SC = `id,user_id userId,family_id familyId,refresh_token_hash refreshTokenHash,expires_at expiresAt,rotated_at rotatedAt,revoked_at revokedAt,created_at createdAt`;
+const SC = `id,user_id userId,family_id familyId,refresh_token_hash refreshTokenHash,client_id clientId,expires_at expiresAt,rotated_at rotatedAt,revoked_at revokedAt,created_at createdAt`;
 const WSC = `id,session_hash sessionHash,user_id userId,csrf_token csrfToken,expires_at expiresAt,max_expires_at maxExpiresAt,created_at createdAt`;
 const GC = `id,user_id userId,label,token_hash tokenHash,scopes_json,created_at createdAt,last_used_at lastUsedAt,revoked_at revokedAt`;
 const AC = `id,actor_user_id actorUserId,action,target_type targetType,target_id targetId,meta_json,created_at createdAt`;
@@ -41,8 +42,19 @@ type Own0 = { ownerEmail: string | null; ownerRole: T.Role | null };
 type Owner = Own0 & { ownerStatus: T.UserStatus | null };
 type Id0 = { provider: string; subject: string; email: string; name: string };
 type IdIn = Id0 & { adminEmails: readonly string[] };
-type SessIn = { userId: string; refreshTokenHash: string; expiresAt: string; familyId?: string };
-type RotIn = { refreshTokenHash: string; newRefreshTokenHash: string; newExpiresAt: string };
+type SessIn = {
+  userId: string;
+  refreshTokenHash: string;
+  expiresAt: string;
+  familyId?: string;
+  clientId?: string;
+};
+type RotIn = {
+  refreshTokenHash: string;
+  newRefreshTokenHash: string;
+  newExpiresAt: string;
+  clientId?: string;
+};
 type MintIn = { userId: string; label: string; tokenHash: string; scopes: string[] };
 const isExec = (s: readonly string[]) => s.some((x) => x.trim().toLowerCase().startsWith("loop:"));
 const toTok = ({ scopes_json, ...r }: TokRow): T.GatewayTokenRecord => ({
@@ -153,13 +165,22 @@ export class SqliteGatewayStore {
         : this.#uRet("UPDATE users SET role=?,updated_at=? WHERE id=?", role, this.#ts(), uid);
     });
   }
-  #putSess(uid: string, h: string, exp: string, now: string, fam: string = randomUUID()) {
-    const sql = `INSERT INTO auth_sessions VALUES (?,?,?,?,?,NULL,NULL,?) RETURNING ${SC}`;
-    return this.#must<T.AuthSession>(sql, randomUUID(), uid, fam, h, exp, now);
+  #putSess(
+    uid: string,
+    h: string,
+    exp: string,
+    now: string,
+    fam: string = randomUUID(),
+    clientId = "cycle-desktop",
+  ) {
+    const sql = `INSERT INTO auth_sessions (id,user_id,family_id,refresh_token_hash,client_id,expires_at,rotated_at,revoked_at,created_at) VALUES (?,?,?,?,?,?,NULL,NULL,?) RETURNING ${SC}`;
+    return this.#must<T.AuthSession>(sql, randomUUID(), uid, fam, h, clientId, exp, now);
   }
   createSession(i: SessIn) {
-    const { userId, refreshTokenHash: h, expiresAt, familyId } = i;
-    return this.transaction(() => this.#putSess(userId, h, expiresAt, this.#ts(), familyId));
+    const { userId, refreshTokenHash: h, expiresAt, familyId, clientId } = i;
+    return this.transaction(() =>
+      this.#putSess(userId, h, expiresAt, this.#ts(), familyId, clientId),
+    );
   }
   getSessionByHash = (h: string) =>
     this.#get<T.AuthSession>(`SELECT ${SC} FROM auth_sessions WHERE refresh_token_hash=?`, h);
@@ -167,6 +188,8 @@ export class SqliteGatewayStore {
     return this.transaction((): T.RotateRefreshResult => {
       const [old, now] = [this.getSessionByHash(i.refreshTokenHash), this.#ts()];
       if (!old || old.revokedAt !== null || old.expiresAt <= now)
+        return { ok: false, reason: "invalid" };
+      if (i.clientId !== undefined && old.clientId !== i.clientId)
         return { ok: false, reason: "invalid" };
       if (old.rotatedAt !== null) {
         this.#chg(`${REV_S}family_id=? AND revoked_at IS NULL`, now, old.familyId);
@@ -181,7 +204,14 @@ export class SqliteGatewayStore {
       }
       this.#chg("UPDATE auth_sessions SET rotated_at=? WHERE id=?", now, old.id);
       const { userId, familyId } = old;
-      const session = this.#putSess(userId, i.newRefreshTokenHash, i.newExpiresAt, now, familyId);
+      const session = this.#putSess(
+        userId,
+        i.newRefreshTokenHash,
+        i.newExpiresAt,
+        now,
+        familyId,
+        old.clientId,
+      );
       const user = this.#uRet("UPDATE users SET last_seen_at=? WHERE id=?", now, u.id);
       return { ok: true, user, session };
     });

@@ -59,6 +59,7 @@ beforeEach(async () => {
     CYCLE_GATEWAY_UPSTREAM_CLIENT_ID: idp.clientId,
     CYCLE_GATEWAY_UPSTREAM_CLIENT_SECRET: SECRET,
     CYCLE_GATEWAY_ADMIN_EMAILS: " ada@example.com ",
+    CYCLE_GATEWAY_EXTRA_CLIENTS: "codex-mcp,claude-code-mcp",
   });
   const broker = createOidcBroker({
     config,
@@ -178,6 +179,17 @@ describe("authorize validation", () => {
       expect(res.status).toBe(400);
       expect(res.headers.get("location")).toBeNull();
     }
+  });
+  test("registered MCP clients accept loopback callbacks while the desktop client stays strict", async () => {
+    const extra = new URL(
+      good({ client_id: "codex-mcp", redirect_uri: "http://localhost:5555/mcp/callback" }),
+    );
+    const accepted = await fetch(extra, { redirect: "manual" });
+    expect(accepted.status).toBe(302);
+    const desktopLocalhost = await fetch(good({ redirect_uri: "http://localhost:5555/callback" }), {
+      redirect: "manual",
+    });
+    expect(desktopLocalhost.status).toBe(400);
   });
 });
 

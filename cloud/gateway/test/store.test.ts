@@ -41,6 +41,12 @@ describe("migrations", () => {
       a.close();
       const b = new SqliteGatewayStore(path);
       expect(b.getUserById(u.id)?.email).toBe("a@x.io");
+      const migratedSession = b.createSession({
+        userId: u.id,
+        refreshTokenHash: "legacy-refresh",
+        expiresAt: future(),
+      });
+      expect(migratedSession.clientId).toBe("cycle-desktop");
       b.close();
       const { Database } = await import("bun:sqlite");
       const raw = new Database(path);
@@ -76,6 +82,31 @@ describe("migrations", () => {
 });
 
 describe("users", () => {
+  test("refresh rotation preserves and checks the client binding", () => {
+    const user = login("client-bound");
+    const first = store.createSession({
+      userId: user.id,
+      refreshTokenHash: "bound-old",
+      expiresAt: future(),
+      clientId: "codex-mcp",
+    });
+    const rotated = store.rotateRefreshSession({
+      refreshTokenHash: "bound-old",
+      newRefreshTokenHash: "bound-new",
+      newExpiresAt: future(),
+      clientId: "codex-mcp",
+    });
+    expect(rotated.ok && rotated.session.clientId).toBe("codex-mcp");
+    expect(
+      store.rotateRefreshSession({
+        refreshTokenHash: "bound-new",
+        newRefreshTokenHash: "unused",
+        newExpiresAt: future(),
+        clientId: "claude-code-mcp",
+      }),
+    ).toMatchObject({ ok: false, reason: "invalid" });
+    expect(first.clientId).toBe("codex-mcp");
+  });
   test("JIT creates once, then updates email/name/last_seen", () => {
     const a = login("sub1", "a@x.io");
     tick();

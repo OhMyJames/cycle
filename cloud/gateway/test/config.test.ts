@@ -51,6 +51,12 @@ describe("loadConfig", () => {
       "b@x.io",
     ]);
   });
+  test("extra OAuth clients are restricted to registered MCP ids", () => {
+    expect(
+      load({ CYCLE_GATEWAY_EXTRA_CLIENTS: " codex-mcp,claude-code-mcp,codex-mcp " }).extraClientIds,
+    ).toEqual(["codex-mcp", "claude-code-mcp"]);
+    expect(() => load({ CYCLE_GATEWAY_EXTRA_CLIENTS: "other-client" })).toThrow(/EXTRA_CLIENTS/);
+  });
   test("CYCLE_GATEWAY_LOOP=off (or false, 0, no, disabled) pauses the Loop; anything else leaves it on", () => {
     for (const off of [" OFF ", "false", "0", "no", "disabled"])
       expect(load({ CYCLE_GATEWAY_LOOP: off }).loopEnabled).toBe(false);

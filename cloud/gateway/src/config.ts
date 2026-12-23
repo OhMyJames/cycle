@@ -41,7 +41,13 @@ export type WebAppConfig = {
 };
 type UpstreamCfg = { issuer: string; clientId: string; clientSecret: string };
 type HostCfg = { baseUrl: string; basePath: string; host: string; port: number; dataDir: string };
-type AppCfg = { clientId: string; upstream: UpstreamCfg; adminEmails: string[] };
+export const EXTRA_CLIENT_IDS = ["codex-mcp", "claude-code-mcp"] as const;
+type AppCfg = {
+  clientId: string;
+  extraClientIds: string[];
+  upstream: UpstreamCfg;
+  adminEmails: string[];
+};
 export type GatewayConfig = HostCfg &
   AppCfg & {
     bifrost?: BifrostConfig;
@@ -83,6 +89,15 @@ export const parseAdminEmails = (raw: string | undefined): string[] =>
     .split(",")
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
+export const parseExtraClientIds = (raw: string | undefined): string[] => {
+  const ids = (raw ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (ids.some((id) => !(EXTRA_CLIENT_IDS as readonly string[]).includes(id)))
+    throw new Error(`${P}EXTRA_CLIENTS may only contain ${EXTRA_CLIENT_IDS.join(", ")}`);
+  return [...new Set(ids)];
+};
 const P = "CYCLE_GATEWAY_";
 const REQ = ["ISSUER", "CLIENT_ID", "CLIENT_SECRET"] as const;
 const BF_OPT = ["API_KEY", "MODELS_TTL_MS", "TIMEOUT_MS"].map((k) => `${P}BIFROST_${k}`);
@@ -236,7 +251,11 @@ export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayCon
   const [host, cid] = [get("HOST") ?? "127.0.0.1", get("CLIENT_ID") ?? "cycle-desktop"];
   const loopEnabled = !OFF_WORDS.has(get("LOOP")?.toLowerCase() ?? "");
   const h = { baseUrl, basePath: url.pathname.replace(/\/+$/, ""), host, port, dataDir };
-  const app = { clientId: cid, upstream: { issuer, clientId, clientSecret } };
+  const app = {
+    clientId: cid,
+    extraClientIds: parseExtraClientIds(env[`${P}EXTRA_CLIENTS`]),
+    upstream: { issuer, clientId, clientSecret },
+  };
   return {
     ...h,
     ...app,
