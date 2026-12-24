@@ -291,7 +291,7 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
       audit(user.id, "user.login_denied", "user", user.id);
       return toClient(txn, { error: "access_denied" });
     }
-    if (txn.mcp) return delegated.consent(req, user, txn);
+    if (txn.mcp) return delegated.authorizeUser(req, user, txn);
     const [ts, ac] = [now(), `cyc_ac_${rnd()}`];
     prune(codes, ts);
     const { clientId, redirectUri, state, challenge, nonce } = txn;
@@ -357,6 +357,12 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
       if (user?.status !== "active") return oErr(400, "invalid_grant");
       const delegatedGrant = e.mcp ? delegated.grant(e.grantId) : null;
       if (e.mcp && !delegatedGrant) return oErr(400, "invalid_grant");
+      if (
+        delegatedGrant?.projectAccess === "member" &&
+        f.has("scope") &&
+        f.get("scope") !== delegatedGrant.scopes.join(" ")
+      )
+        return oErr(400, "invalid_scope");
       const rt = newRt();
       store.transaction(() => {
         const session = store.createSession({

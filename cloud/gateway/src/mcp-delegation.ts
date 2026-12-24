@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { GatewayConfig } from "./config.ts";
 import * as H from "./http.ts";
 import { type SigningKey, signJwt, verifyJwt } from "./keys.ts";
-import { matchesMcpRedirect } from "./mcp-config.ts";
+import { type McpProjectAccess, matchesMcpRedirect } from "./mcp-config.ts";
 import { createMcpProjectsClient } from "./mcp-projects-client.ts";
 import type { GatewayStore, User } from "./store/types.ts";
 import {
@@ -11,7 +11,12 @@ import {
   verifyWebCsrf,
   WEB_SESSION_COOKIE,
 } from "./web-session.ts";
-export type McpRequest = { clientId: string; resource: string; scopes: string[] };
+export type McpRequest = {
+  clientId: string;
+  resource: string;
+  scopes: string[];
+  projectAccess?: McpProjectAccess;
+};
 export type McpGrant = McpRequest & {
   id: string;
   userId: string;
@@ -44,6 +49,9 @@ const esc = (s: string) =>
 const json = (status: number, body: unknown) =>
   H.json(status, body, { "cache-control": "no-store" });
 const unavailable = () => json(503, { error: "temporarily_unavailable" });
+const validScopes = (scopes: string[]) =>
+  scopes.includes("cycle:read") && scopes.every((s) => s === "cycle:read" || s === "cycle:write");
+const hasProjects = (params: URLSearchParams) => params.has("project") || params.has("projects");
 const htmlHeaders = {
   "content-type": "text/html; charset=utf-8",
   "cache-control": "no-store",
@@ -68,14 +76,22 @@ export function createMcpDelegation(
   const web = (req: Request) =>
     resolveWebSession(store, req, { now, sessionTtlMs: config.web.sessionTtlMs });
   const projectList = createMcpProjectsClient({ baseUrl: config.baseUrl, key, now, request });
+  const findClient = (id: string) => config.mcp?.clients.find((c) => c.clientId === id);
   const grant = (id: string | undefined): McpGrant | null => {
     if (!config.mcp || !id) return null;
     const row = store.getMcpGrant(id);
     if (!row || row.revokedAt) return null;
     const g = JSON.parse(row.data) as McpGrant;
+    const client = findClient(g.clientId);
     return g.expiresAt > now() / 1000 &&
       g.resource === config.mcp.resource &&
-      config.mcp.clients.some((c) => c.clientId === g.clientId) &&
+      client &&
+      (g.projectAccess === undefined ||
+        (g.projectAccess === "member" &&
+          client.projectAccess === "member" &&
+          validScopes(g.scopes) &&
+          new Set(g.scopes).size === g.scopes.length &&
+          g.projects.length === 0)) &&
       store.getUserById(g.userId)?.status === "active"
       ? g
       : null;
@@ -88,36 +104,65 @@ export function createMcpDelegation(
           nowSeconds: Math.floor(now() / 1000),
         })
       : null;
+  const approve = (core: Core, mcp: McpRequest, userId: string, projects: string[]) => {
+    const g: McpGrant = {
+      ...mcp,
+      projects,
+      id: randomUUID(),
+      userId,
+      expiresAt: Math.floor(now() / 1000) + 30 * 86400,
+    };
+    store.transaction(() => {
+      store.putMcpGrant(g.id, g.userId, JSON.stringify(g));
+      store.addAuditLog({
+        actorUserId: g.userId,
+        action: "mcp.granted",
+        targetType: "mcp_grant",
+        targetId: g.id,
+      });
+    });
+    return complete({ ...core, grantId: g.id }, userId);
+  };
   return {
     projectList,
     grant,
     parse(q: URLSearchParams): McpRequest | null {
       if ([...q.keys()].some((k) => q.getAll(k).length !== 1)) return null;
       const clientId = q.get("client_id") ?? "";
-      const client = config.mcp?.clients.find((c) => c.clientId === clientId);
-      const scopes = [...new Set((q.get("scope") ?? "").split(" ").filter(Boolean))];
+      const client = findClient(clientId);
+      const requested = (q.get("scope") ?? "").split(" ").filter(Boolean);
+      const scopes = [...new Set(requested)];
       if (
         !client ||
         !matchesMcpRedirect(client, q.get("redirect_uri") ?? "") ||
         q.getAll("resource").length !== 1 ||
         q.get("resource") !== config.mcp?.resource ||
-        !scopes.includes("cycle:read") ||
-        scopes.some((s) => !["cycle:read", "cycle:write"].includes(s))
+        !validScopes(scopes)
       )
         return null;
+      if (client.projectAccess === "member")
+        return requested.length === scopes.length && !hasProjects(q)
+          ? { clientId, resource: config.mcp.resource, scopes, projectAccess: client.projectAccess }
+          : null;
       return { clientId, resource: config.mcp.resource, scopes };
     },
-    async consent(req: Request, user: User, core: Core): Promise<Response> {
+    async authorizeUser(req: Request, user: User, core: Core): Promise<Response> {
       if (!config.mcp || !core.mcp) return unavailable();
-      let projects: string[];
-      try {
-        projects = await projectList(user.id);
-      } catch {
-        return unavailable();
+      const client = findClient(core.mcp.clientId);
+      if (!client || client.projectAccess !== core.mcp.projectAccess) return unavailable();
+      const member = core.mcp.projectAccess === "member";
+      let projects: string[] = [];
+      if (!member) {
+        try {
+          projects = await projectList(user.id);
+        } catch {
+          return unavailable();
+        }
       }
       const previous = web(req);
       if (parseCookies(req)[WEB_SESSION_COOKIE] && (!previous || previous.user.id !== user.id))
         return json(409, { error: "account_mismatch" });
+      if (member) return approve(core, core.mcp, user.id, []);
       let session = previous?.session;
       let cookie: string | undefined;
       if (!session) {
@@ -142,8 +187,6 @@ export function createMcpDelegation(
         sessionHash: session.sessionHash,
         expires: now() + 300_000,
       });
-      const client = config.mcp.clients.find((c) => c.clientId === core.mcp?.clientId);
-      if (!client) return unavailable();
       const checks = (name: string, values: string[]) =>
         values
           .map(
@@ -225,11 +268,14 @@ export function createMcpDelegation(
           body.value.resource !== g.resource
         )
           return json(401, { active: false });
-        let visible: string[];
-        try {
-          visible = await projectList(g.userId);
-        } catch {
-          return unavailable();
+        const member = g.projectAccess === "member";
+        let visible: string[] = [];
+        if (!member) {
+          try {
+            visible = await projectList(g.userId);
+          } catch {
+            return unavailable();
+          }
         }
         const user = store.getUserById(g.userId);
         if (
@@ -247,7 +293,8 @@ export function createMcpDelegation(
           scope: g.scopes.join(" "),
           client_id: g.clientId,
           grant_id: g.id,
-          projects: g.projects.filter((p) => visible.includes(p)),
+          ...(member ? { project_access: g.projectAccess } : {}),
+          projects: member ? [] : g.projects.filter((p) => visible.includes(p)),
           user: { id: user.id, name: user.name, role: user.role, status: user.status },
         });
       }
@@ -266,8 +313,12 @@ export function createMcpDelegation(
                 ? "已撤销或会话失效"
                 : g.expiresAt <= now() / 1000
                   ? "已到期"
-                  : "有效";
-            return `<article><h2>${esc(name)}</h2><p>客户端：${esc(g.clientId)}</p><p>权限：${esc(g.scopes.join(" "))}</p><p>项目：${esc(g.projects.join("、") || "无")}</p><p>到期：${esc(new Date(g.expiresAt * 1000).toISOString())} · ${status}</p><form method="post" action="${esc(`${config.baseUrl}/web/mcp/apps/revoke`)}"><input type="hidden" name="csrf" value="${esc(resolved.session.csrfToken)}"><input type="hidden" name="id" value="${esc(g.id)}"><button>撤销此应用授权</button></form></article>`;
+                  : g.projectAccess === "member" && !grant(g.id)
+                    ? "已失效"
+                    : "有效";
+            const projects =
+              g.projectAccess === "member" ? "当前及未来加入的项目" : g.projects.join("、") || "无";
+            return `<article><h2>${esc(name)}</h2><p>客户端：${esc(g.clientId)}</p><p>权限：${esc(g.scopes.join(" "))}</p><p>项目：${esc(projects)}</p><p>到期：${esc(new Date(g.expiresAt * 1000).toISOString())} · ${status}</p><form method="post" action="${esc(`${config.baseUrl}/web/mcp/apps/revoke`)}"><input type="hidden" name="csrf" value="${esc(resolved.session.csrfToken)}"><input type="hidden" name="id" value="${esc(g.id)}"><button>撤销此应用授权</button></form></article>`;
           })
           .join("");
         return new Response(
@@ -333,6 +384,11 @@ export function createMcpDelegation(
             headers: { location: u.href, "cache-control": "no-store" },
           });
         }
+        const mcp = p.core.mcp;
+        if (!mcp) return unavailable();
+        const client = findClient(mcp.clientId);
+        if (!client || client.projectAccess !== undefined || mcp.projectAccess !== undefined)
+          return json(400, { error: "invalid_request" });
         let visible: string[];
         try {
           visible = await projectList(p.userId);
@@ -343,31 +399,13 @@ export function createMcpDelegation(
         const projects = [...new Set(f.getAll("project"))];
         if (
           !scopes.includes("cycle:read") ||
-          scopes.some((s) => !p.core.mcp?.scopes.includes(s)) ||
+          scopes.some((s) => !mcp.scopes.includes(s)) ||
           projects.some((pr) => !p.projects.includes(pr) || !visible.includes(pr)) ||
           p.expires <= now() ||
           !web(req)
         )
           return json(400, { error: "invalid_request" });
-        if (!p.core.mcp) return unavailable();
-        const g: McpGrant = {
-          ...p.core.mcp,
-          scopes,
-          projects,
-          id: randomUUID(),
-          userId: p.userId,
-          expiresAt: Math.floor(now() / 1000) + 30 * 86400,
-        };
-        store.transaction(() => {
-          store.putMcpGrant(g.id, g.userId, JSON.stringify(g));
-          store.addAuditLog({
-            actorUserId: g.userId,
-            action: "mcp.granted",
-            targetType: "mcp_grant",
-            targetId: g.id,
-          });
-        });
-        return complete({ ...p.core, grantId: g.id }, p.userId);
+        return approve(p.core, { ...mcp, scopes }, p.userId, projects);
       }
       if (path === "/web/mcp/grants" && req.method === "GET")
         return json(200, {

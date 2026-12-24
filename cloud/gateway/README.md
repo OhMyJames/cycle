@@ -58,6 +58,14 @@ Cycle 云端控制面网关（CYC-578 / CYC-585）：以机密客户端代理 Au
 
 容器镜像构建、Compose 编排、CI/CD 与回滚脚本见 [`deploy/gateway/RUNBOOK.md`](../../deploy/gateway/RUNBOOK.md)。`infra-sgp` 宿主机回环端口为 **`127.0.0.1:18170`**（`8787` 已被 `clawdotx-cloud` 占用），完整 Caddy 配置见 [`deploy/gateway/cycle.caddy.example`](../../deploy/gateway/cycle.caddy.example)。
 
+## Cycle 成员 MCP OAuth
+
+设置 `CYCLE_GATEWAY_MCP_ENABLED=1` 后，用 `CYCLE_GATEWAY_MCP_CLIENTS_JSON` 注册公开 OAuth 客户端，配置包括 `clientId`、`name` 和 `redirectUris`。默认保留逐用户、逐项目授权。只有受信任的客户端才应配置 `"projectAccess": "member"`，这表示管理员预先批准该客户端按登录用户的实时项目权限访问，不再向用户显示单独的 Cycle 项目授权页。
+
+公开客户端的 `clientId` 不能证明应用身份。为成员模式优先使用由受信任应用控制的固定 HTTPS 回调地址；允许本机回调时，同机其他软件也可能自行发起 OAuth 并监听匹配的回调路径。
+
+成员模式必须请求 `cycle:read`，需要使用写入工具时还须请求 `cycle:write`，且实际操作不能超出用户的当前权限。请求不包含项目名单；授权适用于用户当前所属及以后加入的项目，退出项目后即不能继续访问该项目。已有逐项目授权不会自动升级。用户可撤销授权；移除客户端的成员模式配置也会使该模式下的令牌无法通过在线校验或续期。
+
 ## 在 Cycle Connectors 添加管理员 MCP
 
 1. 以管理员邮箱登录一次（桌面端登录，或浏览器走 `/oauth/authorize`），再用 `POST /v1/tokens`（Bearer 为登录得到的 `access_token`，body `{"label":"admin-mcp"}`）铸造一个 `cyc_gw_...` 令牌，明文只返回一次。
