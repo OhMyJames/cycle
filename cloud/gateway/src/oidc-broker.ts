@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { type GatewayConfig, LOOPBACK } from "./config.ts";
 import * as H from "./http.ts";
 import { type Jwks, jwksOf, type SigningKey, signJwt } from "./keys.ts";
+import { createMcpDelegation, type McpRequest } from "./mcp-delegation.ts";
 import type { GatewayStore, User } from "./store/types.ts";
 
 export const sha256Hex = H.sha256Hex;
@@ -14,6 +15,8 @@ type TxnCore = {
   state: string;
   challenge: string;
   nonce: string;
+  mcp?: McpRequest;
+  grantId?: string;
 };
 type Txn = TxnCore & { upNonce: string; upVerifier: string; expires: number };
 type Code = TxnCore & { userId: string; expires: number };
@@ -105,6 +108,15 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   const audit = (actorUserId: string, action: string, targetType: string, targetId: string) =>
     store.addAuditLog({ actorUserId, action, targetType, targetId });
   const [txns, codes] = [new Map<string, Txn>(), new Map<string, Code>()];
+  const delegated = createMcpDelegation(deps, (core, userId) => {
+    const ac = `cyc_ac_${rnd()}`;
+    prune(codes, now());
+    codes.set(ac, { ...core, userId, expires: now() + 60_000 });
+    const u = new URL(core.redirectUri);
+    u.searchParams.set("state", core.state);
+    u.searchParams.set("code", ac);
+    return redir(u);
+  });
   let upstream: Promise<Endpoints> | undefined;
   const ep = (p: string) => `${config.baseUrl}${p}`;
   const upCb = ep("/oauth/callback");
@@ -115,12 +127,21 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   const d4 = { code_challenge_methods_supported: ["S256"], subject_types_supported: ["public"] };
   const d5 = { id_token_signing_alg_values_supported: ["EdDSA"] };
   const scopes = ["openid", "profile", "email", "offline_access"];
-  const disco = { ...d0, ...d1, ...d2, ...d3, ...d4, ...d5, scopes_supported: scopes };
   const resourceMetadata = {
     resource: config.baseUrl,
     authorization_servers: [config.baseUrl],
     scopes_supported: scopes,
     bearer_methods_supported: ["header"],
+  };
+  const disco = {
+    ...d0,
+    ...d1,
+    ...d2,
+    ...d3,
+    ...d4,
+    ...d5,
+    scopes_supported: config.mcp ? [...scopes, "cycle:read", "cycle:write"] : scopes,
+    token_endpoint_auth_methods_supported: ["none"],
   };
   const discover = (): Promise<Endpoints> => {
     upstream ??= (async () => {
@@ -167,19 +188,35 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
     for (const [k, v] of Object.entries({ ...params, state: t.state })) u.searchParams.set(k, v);
     return redir(u);
   };
+  const legacyClient = (id: string) => id === config.clientId || config.extraClientIds.includes(id);
+  const legacyResource = (params: URLSearchParams) =>
+    !params.has("resource") || params.get("resource") === config.baseUrl;
   const authorize = async (url: URL): Promise<Response> => {
     const q = url.searchParams;
+    if ([...q.keys()].some((k) => q.getAll(k).length !== 1)) return oErr(400, "invalid_request");
     const clientId = q.get("client_id") ?? "";
     const redirectUri = q.get("redirect_uri") ?? "";
-    const isExtra = config.extraClientIds.includes(clientId);
-    const validRedirect =
-      clientId === config.clientId
-        ? desktopRedirect(redirectUri)
-        : isExtra && extraRedirect(redirectUri);
-    if (!validRedirect)
-      return oErr(400, "invalid_request", "redirect_uri is not registered for this client");
+    const mcp = delegated.parse(q);
+    if (!mcp) {
+      const validRedirect =
+        clientId === config.clientId
+          ? desktopRedirect(redirectUri)
+          : config.extraClientIds.includes(clientId) && extraRedirect(redirectUri);
+      if (!validRedirect)
+        return oErr(400, "invalid_request", "redirect_uri is not registered for this client");
+    }
     const [state, challenge] = [q.get("state") ?? "", q.get("code_challenge") ?? ""];
-    if (clientId !== config.clientId && !isExtra) return oErr(400, "invalid_client");
+    if (
+      !mcp &&
+      (!legacyResource(q) || (q.get("scope") ?? "").split(" ").some((s) => s.startsWith("cycle:")))
+    )
+      return oErr(400, "invalid_scope");
+    if (
+      mcp &&
+      (!/^[A-Za-z0-9_-]{43}$/.test(q.get("code_challenge") ?? "") ||
+        (q.get("state") ?? "").length > 1024)
+    )
+      return oErr(400, "invalid_request");
     if (q.get("response_type") !== "code") return oErr(400, "unsupported_response_type");
     if (q.get("code_challenge_method") !== "S256" || !challenge || !state)
       return oErr(400, "invalid_request", "PKCE S256 and state are required");
@@ -192,7 +229,14 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
     }
     const [ts, upState, upVerifier, upNonce] = [now(), rnd(), rnd(), rnd()];
     prune(txns, ts);
-    const tc = { clientId, redirectUri, state, challenge, nonce: q.get("nonce") ?? "" };
+    const tc = {
+      clientId,
+      redirectUri,
+      state,
+      challenge,
+      nonce: q.get("nonce") ?? "",
+      ...(mcp ? { mcp } : {}),
+    };
     txns.set(upState, { ...tc, upNonce, upVerifier, expires: ts + 600_000 });
     const u = new URL(eps.authorization);
     const p0 = { response_type: "code", client_id: config.upstream.clientId, redirect_uri: upCb };
@@ -201,7 +245,7 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
     for (const [k, v] of Object.entries(qp)) u.searchParams.set(k, v);
     return redir(u);
   };
-  const callback = async (url: URL): Promise<Response> => {
+  const callback = async (url: URL, req: Request): Promise<Response> => {
     const q = url.searchParams;
     const upState = q.get("state") ?? "";
     const txn = txns.get(upState);
@@ -247,6 +291,7 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
       audit(user.id, "user.login_denied", "user", user.id);
       return toClient(txn, { error: "access_denied" });
     }
+    if (txn.mcp) return delegated.consent(req, user, txn);
     const [ts, ac] = [now(), `cyc_ac_${rnd()}`];
     prune(codes, ts);
     const { clientId, redirectUri, state, challenge, nonce } = txn;
@@ -284,8 +329,9 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   const tokenEp = async (req: Request): Promise<Response> => {
     const f = await readForm(req);
     if (f instanceof Response) return f;
+    if ([...f.keys()].some((k) => f.getAll(k).length !== 1)) return oErr(400, "invalid_request");
     const clientId = f.get("client_id") ?? "";
-    if (clientId !== config.clientId && !config.extraClientIds.includes(clientId))
+    if (!legacyClient(clientId) && !config.mcp?.clients.some((c) => c.clientId === clientId))
       return oErr(400, "invalid_client");
     const grant = f.get("grant_type");
     if (grant === "authorization_code") {
@@ -299,34 +345,72 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
         e.redirectUri === f.get("redirect_uri") &&
         ver;
       if (!ok || !eq(s256(ver), e.challenge)) return oErr(400, "invalid_grant");
+      if (
+        e.mcp
+          ? clientId !== e.mcp.clientId ||
+            f.get("resource") !== e.mcp.resource ||
+            !/^[A-Za-z0-9._~-]{43,128}$/.test(ver)
+          : !legacyClient(clientId) || !legacyResource(f)
+      )
+        return oErr(400, "invalid_grant");
       const user = store.getUserById(e.userId);
       if (user?.status !== "active") return oErr(400, "invalid_grant");
+      const delegatedGrant = e.mcp ? delegated.grant(e.grantId) : null;
+      if (e.mcp && !delegatedGrant) return oErr(400, "invalid_grant");
       const rt = newRt();
       store.transaction(() => {
-        store.createSession({
+        const session = store.createSession({
           userId: user.id,
           refreshTokenHash: rt.hash,
           expiresAt: rt.expiresAt,
           clientId,
         });
+        if (delegatedGrant) store.bindMcpFamily(session.familyId, delegatedGrant.id);
         audit(user.id, "user.login", "user", user.id);
       });
-      return issue(user, clientId, e.nonce, rt.token);
+      return delegatedGrant
+        ? delegated.issue(delegatedGrant, rt.token)
+        : issue(user, clientId, e.nonce, rt.token);
     }
     if (grant === "refresh_token") {
       const raw = f.get("refresh_token") ?? "";
       if (!raw) return oErr(400, "invalid_grant");
+      const previous = store.getSessionByHash(sha256Hex(raw));
+      const grantId = previous ? store.mcpGrantOfFamily(previous.familyId) : undefined;
+      const delegatedGrant = delegated.grant(grantId);
+      if (
+        grantId
+          ? !delegatedGrant ||
+            delegatedGrant.clientId !== clientId ||
+            f.get("resource") !== delegatedGrant.resource ||
+            (f.has("scope") && f.get("scope") !== delegatedGrant.scopes.join(" "))
+          : !legacyClient(clientId) || !legacyResource(f)
+      )
+        return oErr(400, "invalid_grant");
       const rt = newRt();
       const r0 = { refreshTokenHash: sha256Hex(raw), newRefreshTokenHash: rt.hash, clientId };
       const r = store.rotateRefreshSession({ ...r0, newExpiresAt: rt.expiresAt });
-      return r.ok ? issue(r.user, clientId, "", rt.token) : oErr(400, "invalid_grant");
+      return r.ok
+        ? delegatedGrant
+          ? delegated.issue(delegatedGrant, rt.token)
+          : issue(r.user, clientId, "", rt.token)
+        : oErr(400, "invalid_grant");
     }
     return oErr(400, "unsupported_grant_type");
   };
   const revokeEp = async (req: Request): Promise<Response> => {
     const f = await readForm(req);
     if (f instanceof Response) return f;
+    if ([...f.keys()].some((k) => f.getAll(k).length !== 1)) return oErr(400, "invalid_request");
     const raw = f.get("token") ?? "";
+    const previous = store.getSessionByHash(sha256Hex(raw));
+    const grantId = previous ? store.mcpGrantOfFamily(previous.familyId) : undefined;
+    const g = delegated.grant(grantId);
+    if (grantId) {
+      if (g && f.get("client_id") === g.clientId) store.revokeMcpGrant(g.id, g.userId);
+      return H.empty(200, H.NO_STORE);
+    }
+    delegated.revokeAccess(raw, f.get("client_id") ?? "");
     if (raw)
       store.transaction(() => {
         const s = store.revokeSessionByHash(sha256Hex(raw));
@@ -341,7 +425,6 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
     "/.well-known/oauth-protected-resource": () => H.json(200, resourceMetadata, pub),
     "/.well-known/jwks.json": () => H.json(200, jwksOf(key) satisfies Jwks, pub),
     "/oauth/authorize": authorize,
-    "/oauth/callback": callback,
   };
   const POSTS: Record<string, (r: Request) => Promise<Response>> = {
     "/oauth/token": tokenEp,
@@ -349,6 +432,10 @@ export function createOidcBroker(deps: Core & Hooks): OidcBroker {
   };
   return {
     async handle(req, path) {
+      const delegatedResponse = await delegated.handle(req, path);
+      if (delegatedResponse) return delegatedResponse;
+      if (path === "/oauth/callback")
+        return req.method === "GET" ? callback(new URL(req.url), req) : H.methodNotAllowed("GET");
       const g = Object.hasOwn(GETS, path) ? GETS[path] : undefined;
       if (g) return req.method === "GET" ? g(new URL(req.url)) : H.methodNotAllowed("GET");
       const p = Object.hasOwn(POSTS, path) ? POSTS[path] : undefined;

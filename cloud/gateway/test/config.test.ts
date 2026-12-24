@@ -57,6 +57,18 @@ describe("loadConfig", () => {
     ).toEqual(["codex-mcp", "claude-code-mcp"]);
     expect(() => load({ CYCLE_GATEWAY_EXTRA_CLIENTS: "other-client" })).toThrow(/EXTRA_CLIENTS/);
   });
+  test("delegated clients cannot use an existing identity client id even when it is disabled", () => {
+    for (const clientId of ["cycle-desktop", "codex-mcp", "claude-code-mcp"]) {
+      expect(() =>
+        load({
+          CYCLE_GATEWAY_MCP_ENABLED: "1",
+          CYCLE_GATEWAY_MCP_CLIENTS_JSON: JSON.stringify([
+            { clientId, name: "Fixture", redirectUris: ["http://127.0.0.1:1/callback"] },
+          ]),
+        }),
+      ).toThrow(/invalid MCP client/);
+    }
+  });
   test("CYCLE_GATEWAY_LOOP=off (or false, 0, no, disabled) pauses the Loop; anything else leaves it on", () => {
     for (const off of [" OFF ", "false", "0", "no", "disabled"])
       expect(load({ CYCLE_GATEWAY_LOOP: off }).loopEnabled).toBe(false);

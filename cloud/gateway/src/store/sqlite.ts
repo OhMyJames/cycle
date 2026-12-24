@@ -13,6 +13,7 @@ const MIGRATIONS = [
   "CREATE TABLE document_ticket_links (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, created_by TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), UNIQUE (document_id, ticket_key));",
   "CREATE TABLE document_ticket_pins (project_key TEXT NOT NULL REFERENCES projects(key) ON DELETE CASCADE, ticket_key TEXT NOT NULL, document_id TEXT NOT NULL, pinned_version INTEGER NOT NULL CHECK (pinned_version >= 1), pinned_by TEXT NOT NULL, pinned_at TEXT NOT NULL, PRIMARY KEY (project_key, ticket_key, document_id), FOREIGN KEY (project_key, ticket_key, document_id) REFERENCES document_ticket_links(project_key, ticket_key, document_id) ON DELETE CASCADE, FOREIGN KEY (document_id, pinned_version) REFERENCES document_versions(document_id, version) ON DELETE CASCADE);",
   "ALTER TABLE auth_sessions ADD COLUMN client_id TEXT NOT NULL DEFAULT 'cycle-desktop';",
+  "CREATE TABLE mcp_grants (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL, revoked_at TEXT); CREATE INDEX idx_mcp_grants_user ON mcp_grants(user_id); CREATE TABLE mcp_session_grants (family_id TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES mcp_grants(id) ON DELETE CASCADE);",
 ];
 const pfx = (p: string, s: string) => p + s.replaceAll(",", `,${p}`);
 const UC = `id,email,name,role,status,created_at createdAt,updated_at updatedAt,last_seen_at lastSeenAt`;
@@ -83,6 +84,17 @@ export class SqliteGatewayStore {
     this.#db.run("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     const uv = (this.#db.query("PRAGMA user_version").get() as { user_version: number })
       .user_version;
+    if (
+      uv === 9 &&
+      !this.#db
+        .query("SELECT 1 FROM pragma_table_info('auth_sessions') WHERE name = 'client_id'")
+        .get()
+    ) {
+      this.#db.close();
+      throw new Error(
+        "Gateway schema v9 is not the released client-bound schema; restore a supported backup",
+      );
+    }
     for (let v = uv; v < MIGRATIONS.length; v++) {
       const m = `${MIGRATIONS[v]}; PRAGMA user_version=${v + 1}`;
       this.#db.transaction(() => this.#db.run(m)).immediate();
@@ -181,6 +193,50 @@ export class SqliteGatewayStore {
     return this.transaction(() =>
       this.#putSess(userId, h, expiresAt, this.#ts(), familyId, clientId),
     );
+  }
+  putMcpGrant(id: string, userId: string, data: string) {
+    this.#chg("INSERT INTO mcp_grants(id,user_id,data) VALUES(?,?,?)", id, userId, data);
+  }
+  getMcpGrant(id: string) {
+    return this.#get<{ id: string; userId: string; data: string; revokedAt: string | null }>(
+      "SELECT id,user_id userId,data,revoked_at revokedAt FROM mcp_grants WHERE id=?",
+      id,
+    );
+  }
+  listMcpGrants(uid: string) {
+    return this.#all<{ id: string; data: string; revokedAt: string | null }>(
+      "SELECT id,data,revoked_at revokedAt FROM mcp_grants WHERE user_id=?",
+      uid,
+    );
+  }
+  bindMcpFamily(family: string, grant: string) {
+    this.#chg("INSERT INTO mcp_session_grants VALUES(?,?)", family, grant);
+  }
+  mcpGrantOfFamily(family: string) {
+    return this.#get<{ id: string }>(
+      "SELECT grant_id id FROM mcp_session_grants WHERE family_id=?",
+      family,
+    )?.id;
+  }
+  hasActiveMcpFamily(grant: string) {
+    return !!this.#get(
+      "SELECT s.id FROM auth_sessions s JOIN mcp_session_grants m ON s.family_id=m.family_id WHERE m.grant_id=? AND s.revoked_at IS NULL AND s.rotated_at IS NULL AND s.expires_at>? LIMIT 1",
+      grant,
+      this.#ts(),
+    );
+  }
+  revokeMcpGrant(id: string, uid: string) {
+    return this.transaction(() => {
+      const grant = this.getMcpGrant(id);
+      if (!grant || grant.userId !== uid) return false;
+      this.#chg("UPDATE mcp_grants SET revoked_at=? WHERE id=?", this.#ts(), id);
+      this.#chg(
+        "UPDATE auth_sessions SET revoked_at=? WHERE family_id IN (SELECT family_id FROM mcp_session_grants WHERE grant_id=?)",
+        this.#ts(),
+        id,
+      );
+      return true;
+    });
   }
   getSessionByHash = (h: string) =>
     this.#get<T.AuthSession>(`SELECT ${SC} FROM auth_sessions WHERE refresh_token_hash=?`, h);

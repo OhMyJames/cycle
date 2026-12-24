@@ -109,6 +109,12 @@ export function createGatewayHandler(deps: BaseDeps & HExtra): FetchFn {
   return async (req, server) => {
     try {
       const { pathname } = new URL(req.url);
+      if (pathname === `/.well-known/oauth-authorization-server${basePath}`) {
+        return sec(
+          (await broker.handle(req, "/.well-known/oauth-authorization-server")) ??
+            json(404, { error: "not_found" }),
+        );
+      }
       if (basePath && pathname !== basePath && !pathname.startsWith(`${basePath}/`))
         return sec(json(404, { error: "not_found" }));
       const path = pathname.slice(basePath.length) || "/";
