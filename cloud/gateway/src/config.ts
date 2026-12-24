@@ -9,6 +9,7 @@ import {
   DEFAULT_S3_SESSION_TOKEN_ENV,
 } from "./documents-objects.ts";
 import { trimStr } from "./http.ts";
+import { loadMcpConfig, type McpConfig } from "./mcp-config.ts";
 
 export const DEFAULT_BASE_URL = "https://cycle.ops.shrimpdot.ai/gateway";
 export const DEFAULT_BIFROST_MODELS_TTL_MS = 60_000;
@@ -50,6 +51,7 @@ type AppCfg = {
 };
 export type GatewayConfig = HostCfg &
   AppCfg & {
+    mcp?: McpConfig | undefined;
     bifrost?: BifrostConfig;
     documents?: DocumentsConfig;
     web: WebSessionConfig;
@@ -259,6 +261,7 @@ export function loadConfig(env: Env, opts: { mkdir?: boolean } = {}): GatewayCon
   return {
     ...h,
     ...app,
+    mcp: loadMcpConfig(env, baseUrl, [cid, ...EXTRA_CLIENT_IDS]),
     adminEmails: parseAdminEmails(env[`${P}ADMIN_EMAILS`]),
     ...bOpt,
     ...docsOpt,

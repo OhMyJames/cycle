@@ -68,6 +68,8 @@ describe("migrations", () => {
         "document_versions",
         "documents",
         "gateway_tokens",
+        "mcp_grants",
+        "mcp_session_grants",
         "project_members",
         "projects",
         "user_identities",

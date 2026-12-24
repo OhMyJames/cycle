@@ -7,7 +7,7 @@ import { readWebSessionCookie, resolveWebSession, verifyWebCsrf } from "./web-se
 
 export const GATEWAY_TOKEN_PREFIX = "cyc_gw_";
 export const isPrivilegedLoopScope = (s: string) => s.trim().toLowerCase().startsWith("loop:");
-type Kind = "session" | "gateway_token" | "web_cookie";
+type Kind = "session" | "gateway_token" | "web_cookie" | "mcp_projects";
 export type AuthContext = { user: User; authKind: Kind; tokenId?: number; scopes?: string[] };
 type Fail0 = "missing" | "invalid" | "revoked";
 export type AuthFailureReason = Fail0 | "account_disabled" | "forbidden_scope" | "csrf_failed";
@@ -83,10 +83,17 @@ export function createAuthenticator(deps: AuthDeps): Authenticator {
       audience: ACCESS_TOKEN_AUDIENCE,
       nowSeconds,
     });
-    const user = c?.typ === "access" && typeof c.sub === "string" ? store.getUserById(c.sub) : null;
+    const projects =
+      c?.typ === "cycle_mcp_projects" &&
+      new URL(req.url).pathname === new URL(`${baseUrl}/v1/me`).pathname &&
+      req.method === "GET";
+    const user =
+      (c?.typ === "access" || projects) && typeof c?.sub === "string"
+        ? store.getUserById(c.sub)
+        : null;
     if (!user) return fail("invalid");
     return user.status === "active"
-      ? { ok: true, ctx: { user, authKind: "session" } }
+      ? { ok: true, ctx: { user, authKind: projects ? "mcp_projects" : "session" } }
       : fail("account_disabled");
   };
   const authenticate = (r: Request) => {

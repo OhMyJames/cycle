@@ -41,6 +41,23 @@ describe("routing under /gateway", () => {
     ).json()) as { issuer: string; token_endpoint: string };
     expect(disco.issuer).toBe(`${ORIGIN}/gateway`);
     expect(disco.token_endpoint).toBe(`${ORIGIN}/gateway/oauth/token`);
+    for (const path of [
+      "/.well-known/oauth-authorization-server/gateway",
+      "/gateway/.well-known/oauth-authorization-server",
+    ]) {
+      const response = await handler(new Request(`${ORIGIN}${path}`));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        issuer: `${ORIGIN}/gateway`,
+        token_endpoint: `${ORIGIN}/gateway/oauth/token`,
+        token_endpoint_auth_methods_supported: ["none"],
+      });
+      expect((await handler(new Request(`${ORIGIN}${path}`, { method: "POST" }))).status).toBe(405);
+    }
+    expect(
+      (await handler(new Request(`${ORIGIN}/.well-known/oauth-authorization-server/gatewayx`)))
+        .status,
+    ).toBe(404);
     expect((await handler(new Request(`${ORIGIN}/gateway/nope`))).status).toBe(404);
   });
 
