@@ -1,4 +1,10 @@
-export type McpClient = { clientId: string; name: string; redirectUris: string[] };
+export type McpProjectAccess = "member";
+export type McpClient = {
+  clientId: string;
+  name: string;
+  redirectUris: string[];
+  projectAccess?: McpProjectAccess;
+};
 export type McpConfig = { resource: string; clients: McpClient[] };
 export function loadMcpConfig(
   env: Record<string, string | undefined>,
@@ -31,6 +37,7 @@ export function loadMcpConfig(
       c.name.trim() !== c.name ||
       [...c.name].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) ||
       c.name.length > 200 ||
+      (c.projectAccess !== undefined && c.projectAccess !== "member") ||
       !Array.isArray(c.redirectUris) ||
       !c.redirectUris.length ||
       c.redirectUris.length > 16

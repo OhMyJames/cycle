@@ -7,7 +7,7 @@ import { type MockIdp, startMockIdp } from "@cycle/oidc/mock-idp";
 import { createAuthenticator } from "../src/auth.ts";
 import { type GatewayConfig, loadConfig } from "../src/config.ts";
 import { generateSigningKey, signJwt } from "../src/keys.ts";
-import { matchesMcpRedirect } from "../src/mcp-config.ts";
+import { loadMcpConfig, matchesMcpRedirect } from "../src/mcp-config.ts";
 import { createOidcBroker } from "../src/oidc-broker.ts";
 import { SqliteGatewayStore } from "../src/store/sqlite.ts";
 import { createTokensApi } from "../src/tokens.ts";
@@ -25,6 +25,7 @@ let consentResponse: Response;
 let visible = ["Alpha", "Beta"];
 let projectFailure = false;
 let projectAdvance = 0;
+let projectRequests = 0;
 const must = <T>(value: T | undefined | null): T => {
   if (value === undefined || value === null) throw Error("missing fixture");
   return value;
@@ -44,6 +45,7 @@ const recreate = () => {
     now: () => clock,
     fetch: async (url, init) => {
       if (url === `${base}/cycle/mcp-projects`) {
+        projectRequests++;
         expect(init?.redirect).toBe("error");
         expect(init?.cache).toBe("no-store");
         expect(new Headers(init?.headers).has("cookie")).toBe(false);
@@ -65,6 +67,7 @@ beforeEach(async () => {
   visible = ["Alpha", "Beta"];
   projectFailure = false;
   projectAdvance = 0;
+  projectRequests = 0;
   key = generateSigningKey();
   idp = await startMockIdp({
     user: { sub: "authentik-member", name: "Ada", email: "ada@example.com" },
@@ -160,9 +163,7 @@ async function confirm(p: Awaited<ReturnType<typeof prepare>>, over: Record<stri
     body: f,
   });
 }
-async function login() {
-  const p = await prepare();
-  const res = await confirm(p);
+async function exchange(res: Response, over: Record<string, string> = {}) {
   expect(res.status).toBe(302);
   const u = new URL(must(res.headers.get("location")));
   expect(u.searchParams.get("state")).toBe("safe-state");
@@ -174,14 +175,19 @@ async function login() {
     code_verifier: verifier,
     client_id: "codex",
     resource: must(config.mcp).resource,
+    ...over,
   };
-  const r = await fetch(`${base}/oauth/token`, form(input));
+  return { code, input, response: await fetch(`${base}/oauth/token`, form(input)) };
+}
+async function login() {
+  const p = await prepare();
+  const { code, input, response: r } = await exchange(await confirm(p));
   expect(r.status).toBe(200);
   return {
     p,
     code,
     input,
-    tokens: (await r.json()) as { access_token: string; refresh_token: string },
+    tokens: (await r.json()) as { access_token: string; refresh_token: string; scope: string },
   };
 }
 const check = (token: string, resource = must(config.mcp).resource) =>
@@ -215,6 +221,7 @@ test("real SQLite reopen, stable grant, consented projects, bound rotation and r
     projects: ["Alpha"],
     user: { role: "member", status: "active" },
   });
+  expect(identity).not.toHaveProperty("project_access");
   expect((await fetch(`${base}/oauth/token`, form(input))).status).toBe(400);
   expect((await confirm(p)).status).toBe(403);
   expect((await refresh(tokens.refresh_token, { client_id: "claude" })).status).toBe(400);
@@ -404,4 +411,137 @@ test("preregistered HTTPS exact callbacks, loopback variable port, invalid resou
     { code_challenge_method: "plain" },
   ])
     expect((await fetch(authorizationUrl(over), { redirect: "manual" })).status).toBe(400);
+});
+const setMemberMode = (enabled: boolean) => {
+  const client = must(must(config.mcp).clients[0]);
+  if (enabled) client.projectAccess = "member";
+  else delete client.projectAccess;
+};
+async function memberCallback(scope: string, headers: HeadersInit = {}) {
+  const authorize = await fetch(authorizationUrl({ scope }), { redirect: "manual" });
+  expect(authorize.status).toBe(302);
+  const upstreamUrl = must(authorize.headers.get("location"));
+  expect(new URL(upstreamUrl).searchParams.get("scope")).toBe("openid profile email");
+  const upstream = await fetch(upstreamUrl, { redirect: "manual" });
+  expect(upstream.status).toBe(302);
+  return fetch(must(upstream.headers.get("location")), { redirect: "manual", headers });
+}
+async function memberLogin(scope: string) {
+  const callback = await memberCallback(scope);
+  expect(callback.headers.get("set-cookie")).toBeNull();
+  expect(await callback.clone().text()).toBe("");
+  const { response } = await exchange(callback);
+  expect(response.status).toBe(200);
+  return (await response.json()) as { access_token: string; refresh_token: string; scope: string };
+}
+
+test("MCP client project access must be explicitly configured as member", () => {
+  const load = (projectAccess?: unknown) =>
+    loadMcpConfig(
+      {
+        CYCLE_GATEWAY_MCP_ENABLED: "1",
+        CYCLE_GATEWAY_MCP_CLIENTS_JSON: JSON.stringify([
+          {
+            clientId: "mcp",
+            name: "MCP",
+            redirectUris: ["https://client.example/cb"],
+            projectAccess,
+          },
+        ]),
+      },
+      base,
+      [],
+    );
+  expect(load()?.clients[0]).not.toHaveProperty("projectAccess");
+  expect(load("member")?.clients[0]?.projectAccess).toBe("member");
+  for (const invalid of [null, false, "", "member_read", "all", {}])
+    expect(() => load(invalid)).toThrow("invalid MCP client");
+});
+
+test("member callback skips consent and project lookup without adding write to read scope", async () => {
+  setMemberMode(true);
+  projectFailure = true;
+  const tokens = await memberLogin("cycle:read");
+  expect(tokens.scope).toBe("cycle:read");
+  const response = await check(tokens.access_token);
+  expect(response.status).toBe(200);
+  const identity = await response.json();
+  expect(identity).toMatchObject({
+    active: true,
+    scope: "cycle:read",
+    project_access: "member",
+    projects: [],
+    user: { id: must(store.listUsers({})[0]).id, status: "active" },
+  });
+  expect(JSON.parse(must(store.getMcpGrant(identity.grant_id)).data)).toMatchObject({
+    projectAccess: "member",
+    projects: [],
+    scopes: ["cycle:read"],
+  });
+  expect((await refresh(tokens.refresh_token, { scope: "cycle:read cycle:write" })).status).toBe(
+    400,
+  );
+  const refreshed = await refresh(tokens.refresh_token);
+  expect(refreshed.status).toBe(200);
+  expect(await refreshed.json()).toMatchObject({ scope: "cycle:read" });
+  expect(projectRequests).toBe(0);
+});
+
+test("member OAuth rejects unrequested write, invalid scopes, supplied projects and mismatched cookies", async () => {
+  setMemberMode(true);
+  for (const over of [
+    { scope: "cycle:read offline_access" },
+    { scope: "cycle:write" },
+    { scope: "cycle:read cycle:read" },
+    { project: "Alpha" },
+    { projects: "Alpha" },
+  ])
+    expect((await fetch(authorizationUrl(over), { redirect: "manual" })).status).toBe(400);
+  const rejected = await memberCallback("cycle:read", { cookie: "cycle_web_session=invalid" });
+  expect(rejected.status).toBe(409);
+  expect(await rejected.json()).toEqual({ error: "account_mismatch" });
+  expect(store.listMcpGrants(must(store.listUsers({})[0]).id)).toEqual([]);
+  const { response } = await exchange(await memberCallback("cycle:read"), {
+    scope: "cycle:read cycle:write",
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: "invalid_scope" });
+  expect(projectRequests).toBe(0);
+});
+
+test("member OAuth includes explicitly requested write and remains revocable", async () => {
+  setMemberMode(true);
+  const tokens = await memberLogin("cycle:read cycle:write");
+  expect(tokens.scope).toBe("cycle:read cycle:write");
+  expect(await (await check(tokens.access_token)).json()).toMatchObject({
+    scope: "cycle:read cycle:write",
+    project_access: "member",
+    projects: [],
+  });
+  const revoked = await fetch(
+    `${base}/oauth/revoke`,
+    form({ token: tokens.refresh_token, client_id: "codex" }),
+  );
+  expect(revoked.status).toBe(200);
+  expect((await check(tokens.access_token)).status).toBe(401);
+  expect((await refresh(tokens.refresh_token)).status).toBe(400);
+  expect(projectRequests).toBe(0);
+});
+
+test("client opt-in never widens older grants and removing mode invalidates member grants", async () => {
+  const legacy = await login();
+  setMemberMode(true);
+  expect(await (await check(legacy.tokens.access_token)).json()).toEqual(
+    expect.objectContaining({ projects: ["Alpha"], scope: "cycle:read cycle:write" }),
+  );
+  const member = await memberLogin("cycle:read");
+  setMemberMode(false);
+  recreate();
+  const count = projectRequests;
+  expect((await check(member.access_token)).status).toBe(401);
+  expect((await refresh(member.refresh_token)).status).toBe(400);
+  expect(projectRequests).toBe(count);
+  const legacyCheck = await (await check(legacy.tokens.access_token)).json();
+  expect(legacyCheck).toMatchObject({ projects: ["Alpha"], scope: "cycle:read cycle:write" });
+  expect(legacyCheck).not.toHaveProperty("project_access");
 });
